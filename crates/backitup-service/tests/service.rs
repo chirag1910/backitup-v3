@@ -77,7 +77,12 @@ fn events(rx: &mpsc::Receiver<JobEvent>) -> Vec<JobEvent> {
 #[test]
 fn full_backup_auto_upload_history_and_restore_workflow() {
     let dir = tempfile::tempdir().unwrap();
-    let (svc, source, output, cloud) = fixture(dir.path());
+    // The service stores canonical paths, and a temp folder may be handed out
+    // under another spelling (a short `RUNNER~1` name on GitHub).
+    let root = PathBuf::from(
+        backitup_service::normalize_source_path(&dir.path().to_string_lossy()).unwrap(),
+    );
+    let (svc, source, output, cloud) = fixture(&root);
     configure_plan(&svc, &output);
     let (normalized, added) = svc.add_source(&source.to_string_lossy()).unwrap();
     assert!(added);
@@ -157,7 +162,7 @@ fn full_backup_auto_upload_history_and_restore_workflow() {
         .unwrap();
     assert!(!planned.descriptor.available);
     assert!(planned.status.detail.contains("Planned"));
-    assert_eq!(snapshot.data_dir, dir.path().join("data"));
+    assert_eq!(snapshot.data_dir, root.join("data"));
     assert!(snapshot.db_path.is_file());
 
     let info = svc
@@ -179,7 +184,7 @@ fn full_backup_auto_upload_history_and_restore_workflow() {
         .iter()
         .any(|event| matches!(event, JobEvent::Verify(_))));
 
-    let restore = dir.path().join("restored");
+    let restore = root.join("restored");
     let (tx, rx) = mpsc::channel();
     let extracted = svc
         .extract_archive(

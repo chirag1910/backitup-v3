@@ -1,6 +1,6 @@
 use serde_json::Value;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 fn run(args: &[String]) -> Output {
@@ -48,10 +48,20 @@ fn data_args(dir: &std::path::Path, rest: &[&str]) -> Vec<String> {
     args
 }
 
+/// The app stores paths in their canonical form. A temp folder can be handed
+/// out under another spelling (a short `RUNNER~1` name on GitHub), so tests
+/// start from the same canonical form.
+fn canonical(path: &Path) -> PathBuf {
+    backitup_service::normalize_source_path(&path.to_string_lossy())
+        .unwrap()
+        .into()
+}
+
 #[test]
 fn cli_is_a_complete_backup_control_surface() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
+    let root_path = canonical(dir.path());
+    let root = root_path.as_path();
     let source = root.join("Source");
     let output = root.join("out");
     let override_output = root.join("override-out");
