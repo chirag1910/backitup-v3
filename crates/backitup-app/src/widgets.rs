@@ -329,7 +329,7 @@ pub fn segmented(
 ) -> bool {
     let width = ui.available_width();
     let height = 36.0;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let (rect, track) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let outer = CornerRadius::same(10);
     ui.painter().rect_filled(rect, outer, p.surface_alt);
     ui.painter().rect_stroke(
@@ -352,7 +352,7 @@ pub fn segmented(
         );
         let response = ui.interact(
             cell,
-            ui.id().with(("segmented", options.len(), index)),
+            track.id.with(index),
             if enabled {
                 Sense::click()
             } else {
@@ -494,5 +494,57 @@ pub fn setting_label(ui: &mut Ui, p: &Palette, title: &str, hint: &str) {
             )
             .wrap(),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
+
+    /// Two switches with the same number of options, in sibling cards, once
+    /// shared an ID, so the lower one took the clicks meant for the upper one.
+    #[test]
+    fn switches_in_sibling_cards_keep_their_own_clicks() {
+        let ctx = Context::default();
+        crate::theme::install_fonts(&ctx);
+        let palette = Palette::for_theme(
+            backitup_core::ThemePreference::Dark,
+            backitup_core::WindowMaterial::Solid,
+        );
+        let mut selected = [0usize; 2];
+        let mut first = Pos2::ZERO;
+        let mut frame = |events: Vec<Event>, first: &mut Pos2| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 400.0))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                    for (card, value) in selected.iter_mut().enumerate() {
+                        eframe::egui::Frame::new().show(ui, |ui| {
+                            if card == 0 {
+                                let next = ui.cursor().min;
+                                *first = next + Vec2::new(ui.available_width() * 0.75, 18.0);
+                            }
+                            segmented(ui, &palette, &["One", "Two"], value, true);
+                        });
+                    }
+                });
+            });
+            selected
+        };
+        frame(vec![], &mut first);
+        let pos = first;
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(vec![Event::PointerMoved(pos)], &mut first);
+        frame(vec![button(true)], &mut first);
+        assert_eq!(frame(vec![button(false)], &mut first), [1, 0]);
     }
 }

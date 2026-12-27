@@ -32,4 +32,3 @@ jobs:
 
       - run: cargo fmt --all --check
       - run: cargo test --workspace --locked
-      - run: cargo build --release --locked -p backitup-cli

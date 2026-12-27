@@ -1,6 +1,6 @@
 name: Build and release
 
-# Builds the installer and the portable exe. A release is published when a v*
+# Builds the installer, the only download. A release is published when a v*
 # tag is pushed, or when this workflow is run by hand with "release" ticked,
 # which also creates the tag. Everyday checks are in ci.yml.
 on:
@@ -68,7 +68,6 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force out | Out-Null
           Copy-Item dist\BackItUp-Setup-*.exe out\
-          Copy-Item target\release\backitup.exe out\backitup-portable.exe
           Get-ChildItem out -File | ForEach-Object {
             "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
           } | Set-Content out\SHA256SUMS.txt -Encoding ascii

@@ -17,18 +17,17 @@ A failed or cancelled backup never damages the previous one.
 
 ## Install
 
-Download from the [Releases page](https://github.com/chirag1910/backitup-v3/releases):
+Download the installer from the [Releases page](https://github.com/chirag1910/backitup-v3/releases):
 
 - `BackItUp-Setup-x.y.z.exe`: installs for your user only. No administrator rights needed.
-- `backitup-portable.exe`: a single file you can run from anywhere.
 
 You need Windows 10 or 11 (64-bit). Nothing else has to be installed.
 
-The files are not code-signed, so Windows SmartScreen may warn you the first time.
+The installer is not code-signed, so Windows SmartScreen may warn you the first time.
 
 ## Use the app
 
-Run `backitup.exe`. Add files on **Sources**, choose where to save on **Backup plan**, then press **Run backup now**.
+Open BackItUp from the Start menu. Add files on **Sources**, choose where to save on **Backup plan**, then press **Run backup now**.
 
 ## Use the command line
 

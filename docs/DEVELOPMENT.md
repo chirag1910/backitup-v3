@@ -24,8 +24,8 @@ If the checkout has a `.tools` folder, the Makefile uses the toolchain inside it
 
 ## Automation on GitHub
 
-- `.github/workflows/ci.yml` runs on every push to `main` and on pull requests: formatting, tests, release build.
-- `.github/workflows/release.yml` builds the installer and portable exe. It runs for `v*` tags, or by hand.
+- `.github/workflows/ci.yml` runs on every push to `main` and on pull requests: formatting and tests. Release builds happen only in `release.yml`.
+- `.github/workflows/release.yml` builds the installer. It runs for `v*` tags, or by hand.
 
 ## Make a release
 
@@ -53,7 +53,6 @@ We use **Inno Setup** (`installer/backitup.iss`). It installs to `%LOCALAPPDATA%
 | NSIS | Free and very small. | Harder script language. |
 | WiX (MSI) | Standard for companies. | Much more XML and rules. |
 | MSIX | Store-style install and updates. | Must be signed; limits what a backup app may do. |
-| Portable exe only | Nothing to build. | No shortcuts, uninstall or notification registration. |
 
 ## Runtime libraries
 
