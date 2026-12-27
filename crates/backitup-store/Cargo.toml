@@ -1,0 +1,16 @@
+[package]
+name = "backitup-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+backitup-core = { path = "../backitup-core" }
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+

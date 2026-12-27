@@ -1,0 +1,139 @@
+//! Windows Task Scheduler integration for a daily unattended backup.
+
+use crate::error::{Result, ServiceError};
+use std::path::Path;
+use std::process::Command;
+
+pub const TASK_NAME: &str = "BackItUp";
+
+fn format_time(minutes: u16) -> Result<String> {
+    if minutes >= 24 * 60 {
+        return Err(ServiceError::InvalidInput(
+            "time must be between 00:00 and 23:59".into(),
+        ));
+    }
+    Ok(format!("{:02}:{:02}", minutes / 60, minutes % 60))
+}
+
+/// Build the argument vector for `schtasks.exe`. Kept pure so it can be unit
+/// tested without touching the real Task Scheduler.
+fn create_args(executable: &Path, time_minutes: u16) -> Result<Vec<String>> {
+    let time = format_time(time_minutes)?;
+    let exe = executable.to_string_lossy();
+    if exe.trim().is_empty() {
+        return Err(ServiceError::InvalidInput(
+            "executable path for the scheduled task is empty".into(),
+        ));
+    }
+    let command = format!("\"{exe}\" --auto-backup");
+    Ok(vec![
+        "/Create".into(),
+        "/TN".into(),
+        TASK_NAME.into(),
+        "/TR".into(),
+        command,
+        "/SC".into(),
+        "DAILY".into(),
+        "/ST".into(),
+        time,
+        "/F".into(),
+    ])
+}
+
+/// Create, update or remove the current user's daily BackItUp task.
+#[cfg(windows)]
+pub fn apply_schedule(enabled: bool, time_minutes: u16, executable: &Path) -> Result<String> {
+    let mut command = Command::new("schtasks.exe");
+    if enabled {
+        command.args(create_args(executable, time_minutes)?);
+    } else {
+        command.args(["/Delete", "/TN", TASK_NAME, "/F"]);
+    }
+    let output = command
+        .output()
+        .map_err(|err| ServiceError::Scheduler(format!("could not run schtasks: {err}")))?;
+    if output.status.success() {
+        return Ok(if enabled {
+            format!(
+                "Daily backup scheduled for {} (Windows task \"{TASK_NAME}\").",
+                format_time(time_minutes)?
+            )
+        } else {
+            "Daily backup schedule removed.".into()
+        });
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !enabled
+        && (stderr.to_ascii_lowercase().contains("cannot find")
+            || stdout.to_ascii_lowercase().contains("cannot find"))
+    {
+        return Ok("Daily backup schedule was already disabled.".into());
+    }
+    Err(ServiceError::Scheduler(if stderr.is_empty() {
+        stdout
+    } else {
+        stderr
+    }))
+}
+
+#[cfg(not(windows))]
+pub fn apply_schedule(_enabled: bool, _time_minutes: u16, _executable: &Path) -> Result<String> {
+    Err(ServiceError::Scheduler(
+        "automatic scheduling is currently implemented with Windows Task Scheduler only".into(),
+    ))
+}
+
+#[cfg(windows)]
+pub fn schedule_query() -> Result<String> {
+    let output = Command::new("schtasks.exe")
+        .args(["/Query", "/TN", TASK_NAME, "/FO", "LIST", "/V"])
+        .output()
+        .map_err(|err| ServiceError::Scheduler(format!("could not run schtasks: {err}")))?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    } else {
+        Ok("No BackItUp scheduled task is registered.".into())
+    }
+}
+
+#[cfg(not(windows))]
+pub fn schedule_query() -> Result<String> {
+    Ok("Scheduling is only available on Windows.".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_args_quote_the_executable_and_format_time() {
+        let args = create_args(
+            Path::new("C:\\Program Files\\BackItUp\\backitup.exe"),
+            23 * 60 + 59,
+        )
+        .unwrap();
+        assert_eq!(args[0], "/Create");
+        assert_eq!(args[2], TASK_NAME);
+        assert_eq!(
+            args[4],
+            "\"C:\\Program Files\\BackItUp\\backitup.exe\" --auto-backup"
+        );
+        assert_eq!(args[6], "DAILY");
+        assert_eq!(args[8], "23:59");
+        assert_eq!(args.last().map(String::as_str), Some("/F"));
+        assert_eq!(create_args(Path::new("x.exe"), 0).unwrap()[8], "00:00");
+    }
+
+    #[test]
+    fn invalid_schedule_inputs_are_rejected() {
+        assert!(matches!(
+            create_args(Path::new("x.exe"), 24 * 60),
+            Err(ServiceError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            create_args(Path::new(""), 60),
+            Err(ServiceError::InvalidInput(_))
+        ));
+    }
+}

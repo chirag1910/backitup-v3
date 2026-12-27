@@ -1,0 +1,21 @@
+[package]
+name = "backitup-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+backitup-core = { path = "../backitup-core" }
+walkdir.workspace = true
+globset.workspace = true
+ignore.workspace = true
+zip.workspace = true
+tar.workspace = true
+zstd.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+sha2.workspace = true
+hex.workspace = true

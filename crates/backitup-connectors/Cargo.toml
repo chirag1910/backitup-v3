@@ -1,0 +1,23 @@
+[package]
+name = "backitup-connectors"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+backitup-core = { path = "../backitup-core" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+reqwest.workspace = true
+url.workspace = true
+base64.workspace = true
+rand.workspace = true
+sha2.workspace = true
+hex.workspace = true
+keyring.workspace = true
+chrono.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+

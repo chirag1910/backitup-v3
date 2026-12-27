@@ -1,0 +1,26 @@
+[package]
+name = "backitup-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "backitup_app"
+path = "src/lib.rs"
+
+[dependencies]
+backitup-core = { path = "../backitup-core" }
+backitup-store = { path = "../backitup-store" }
+backitup-engine = { path = "../backitup-engine" }
+backitup-connectors = { path = "../backitup-connectors" }
+backitup-service = { path = "../backitup-service" }
+backitup-shell = { path = "../backitup-shell" }
+eframe.workspace = true
+image.workspace = true
+rfd.workspace = true
+raw-window-handle.workspace = true
+notify-rust.workspace = true
+tray-icon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true

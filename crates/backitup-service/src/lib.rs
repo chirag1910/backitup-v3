@@ -1,0 +1,1559 @@
+//! Shared application service used by the CLI and desktop UI.
+//!
+//! Keeping job orchestration here means both front ends get identical
+//! validation, SQLite history, connector dispatch, hooks and auto-upload.
+
+mod archive_io;
+pub mod error;
+pub mod maintenance;
+pub mod schedule;
+
+pub use archive_io::is_encrypted_archive;
+
+/// Append the archive extension for `format` (plus `.age` when encrypted)
+/// unless the path already ends with it.
+pub fn with_archive_suffix(
+    path: std::path::PathBuf,
+    format: backitup_core::ArchiveFormat,
+    encrypt: bool,
+) -> std::path::PathBuf {
+    let base = format.extension();
+    let expected = if encrypt {
+        format!("{base}.age")
+    } else {
+        base.to_string()
+    };
+    let lower = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if lower.ends_with(&format!(".{expected}")) {
+        return path;
+    }
+    let suffix = if encrypt && lower.ends_with(&format!(".{base}")) {
+        "age"
+    } else {
+        &expected
+    };
+    let mut text = path.into_os_string();
+    text.push(".");
+    text.push(suffix);
+    text.into()
+}
+pub use error::{Result, ServiceError};
+pub use schedule::{apply_schedule, schedule_query, TASK_NAME};
+
+use backitup_connectors::{
+    AuthEvent, CancelFlag, ConnectorRegistry, ConnectorStatus, KeyringVault, MemoryVault,
+    SecretVault, TransferProgress, UploadReceipt, UploadRequest,
+};
+use backitup_core::{
+    AppConfig, DiskFullPolicy, HookConfig, TimestampMs, DATABASE_FILE, DEFAULT_ARCHIVE_NAME,
+};
+use backitup_engine::{
+    extract_archive as engine_extract, inspect_archive as engine_inspect,
+    run_backup as engine_run_backup, verify_archive as engine_verify, ArchiveInfo, BackupOutcome,
+    BackupPhase, BackupPlan, BackupProgress, EngineError, ExtractOutcome, ExtractProgress,
+    JobControl, PreloadConfig, VerifyProgress, VerifyReport,
+};
+use backitup_store::{
+    BackupRun, ConnectorRecord, FinishBackup, FinishTransfer, HistoryFilter, RunStatus,
+    SkippedPath, Store, TransferRecord,
+};
+use chrono::{DateTime, Local};
+use serde::Serialize;
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+/// Windows Credential Manager key under the `BackItUp` service for the
+/// optional password used to encrypt newly produced archives.
+pub const ARCHIVE_PASSWORD_KEY: &str = "archive-password";
+/// Optional process-environment override for the archive password. Useful for
+/// unattended runs that should not persist the password in Credential Manager.
+pub const ARCHIVE_PASSWORD_ENV: &str = "BACKITUP_ARCHIVE_PASSWORD";
+
+#[derive(Clone, Debug)]
+pub enum JobEvent {
+    Backup(BackupProgress),
+    Auth {
+        connector_id: String,
+        event: AuthEvent,
+    },
+    Upload {
+        connector_id: String,
+        progress: TransferProgress,
+    },
+    BackupFinished {
+        run_id: i64,
+        status: RunStatus,
+        archive_path: Option<PathBuf>,
+        error: Option<String>,
+        preload_hit_files: u64,
+        preload_hit_bytes: u64,
+        preloaded_files: u64,
+    },
+    UploadFinished {
+        transfer_id: i64,
+        connector_id: String,
+        status: RunStatus,
+        error: Option<String>,
+        provider_message: Option<String>,
+    },
+    Verify(VerifyProgress),
+    Extract(ExtractProgress),
+    Info(String),
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ConnectorView {
+    pub descriptor: backitup_connectors::ConnectorDescriptor,
+    pub record: Option<ConnectorRecord>,
+    pub status: ConnectorStatus,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AppSnapshot {
+    pub config: AppConfig,
+    pub sources: Vec<String>,
+    pub exclusions: Vec<String>,
+    pub connectors: Vec<ConnectorView>,
+    pub backups: Vec<BackupRun>,
+    pub transfers: Vec<TransferRecord>,
+    pub data_dir: PathBuf,
+    pub db_path: PathBuf,
+    /// Whether an archive-encryption password is currently stored in the
+    /// secret vault. The password itself never appears in a snapshot.
+    pub archive_password_set: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct BackupJobResult {
+    pub run_id: i64,
+    pub status: RunStatus,
+    pub archive_path: Option<PathBuf>,
+    pub error: Option<String>,
+    pub transfer: Option<TransferRecord>,
+    pub upload_error: Option<String>,
+    pub hook_errors: Vec<String>,
+    /// Non-fatal issues such as failure to delete an expired snapshot. The
+    /// backup itself still succeeded when `status` is success.
+    pub warnings: Vec<String>,
+    pub outcome: Option<BackupOutcome>,
+}
+
+#[derive(Clone, Debug)]
+pub struct UploadJobResult {
+    pub transfer_id: i64,
+    pub connector_id: String,
+    pub status: RunStatus,
+    pub error: Option<String>,
+    pub receipt: Option<UploadReceipt>,
+    pub hook_errors: Vec<String>,
+    pub transfer: TransferRecord,
+}
+
+/// Thread-safe, cloneable event sender that can be captured by connector
+/// progress callbacks (which must be `Send + Sync + 'static`).
+#[derive(Clone)]
+struct EventSink {
+    tx: Arc<Mutex<Sender<JobEvent>>>,
+}
+
+impl EventSink {
+    fn new(tx: &Sender<JobEvent>) -> Self {
+        Self {
+            tx: Arc::new(Mutex::new(tx.clone())),
+        }
+    }
+
+    fn send(&self, event: JobEvent) {
+        if let Ok(sender) = self.tx.lock() {
+            let _ = sender.send(event);
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct AppService {
+    data_dir: PathBuf,
+    db_path: PathBuf,
+    registry: Arc<ConnectorRegistry>,
+    vault: Arc<dyn SecretVault>,
+}
+
+impl AppService {
+    pub fn open_default() -> Result<Self> {
+        Self::with_data_dir(default_data_dir())
+    }
+
+    /// Open a data directory using the production Windows Credential Manager
+    /// vault and all built-in connectors.
+    pub fn with_data_dir(data_dir: impl AsRef<Path>) -> Result<Self> {
+        Self::with_vault(data_dir, Arc::new(KeyringVault))
+    }
+
+    pub fn with_vault(data_dir: impl AsRef<Path>, vault: Arc<dyn SecretVault>) -> Result<Self> {
+        let registry = ConnectorRegistry::with_builtins(Arc::clone(&vault))
+            .map_err(ServiceError::Connector)?;
+        Self::with_registry_and_vault(data_dir, registry, vault)
+    }
+
+    /// Fully injectable constructor, useful for embedding and for tests that
+    /// provide a mock connector or an in-memory secret vault.
+    pub fn with_registry(data_dir: impl AsRef<Path>, registry: ConnectorRegistry) -> Result<Self> {
+        Self::with_registry_and_vault(data_dir, registry, Arc::new(MemoryVault::new()))
+    }
+
+    /// Fully injectable constructor with a separate vault for both connector
+    /// credentials and the optional archive-encryption password.
+    pub fn with_registry_and_vault(
+        data_dir: impl AsRef<Path>,
+        registry: ConnectorRegistry,
+        vault: Arc<dyn SecretVault>,
+    ) -> Result<Self> {
+        let raw_dir = data_dir.as_ref();
+        if raw_dir.as_os_str().is_empty() {
+            return Err(ServiceError::Config(
+                "data directory cannot be empty".into(),
+            ));
+        }
+        let absolute = if raw_dir.is_absolute() {
+            raw_dir.to_path_buf()
+        } else {
+            std::env::current_dir()?.join(raw_dir)
+        };
+        std::fs::create_dir_all(&absolute)?;
+        let db_path = absolute.join(DATABASE_FILE);
+        let store = Store::open(&db_path)?;
+        store.recover_interrupted_runs()?;
+        if store.get_meta("initialized")?.is_none() {
+            let config = store.load_config()?;
+            config.validate()?;
+            store.save_config(&config)?;
+            store.set_meta("initialized", &TimestampMs::now().0.to_string())?;
+        }
+        Ok(Self {
+            data_dir: absolute,
+            db_path,
+            registry: Arc::new(registry),
+            vault,
+        })
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    pub fn registry(&self) -> &ConnectorRegistry {
+        &self.registry
+    }
+
+    fn store(&self) -> Result<Store> {
+        Ok(Store::open(&self.db_path)?)
+    }
+
+    pub fn snapshot(&self, filter: HistoryFilter, limit: usize) -> Result<AppSnapshot> {
+        let store = self.store()?;
+        let config = store.load_config()?;
+        let sources = store.list_sources()?;
+        let exclusions = store.list_exclusions()?;
+        let records = store.list_connectors()?;
+        let mut connectors = Vec::new();
+        for descriptor in self.registry.list() {
+            let record = records
+                .iter()
+                .find(|record| record.id == descriptor.id)
+                .cloned();
+            let enabled = record.as_ref().map(|r| r.enabled).unwrap_or(false);
+            let settings = record
+                .as_ref()
+                .map(|r| r.settings.clone())
+                .unwrap_or_else(|| serde_json::json!({}));
+            let status = match self.registry.get(descriptor.id) {
+                Some(connector) => connector.status(&settings, enabled),
+                None => ConnectorStatus {
+                    configured: false,
+                    connected: false,
+                    detail: "Planned connector — not available yet.".into(),
+                },
+            };
+            connectors.push(ConnectorView {
+                descriptor,
+                record,
+                status,
+            });
+        }
+        Ok(AppSnapshot {
+            config,
+            sources,
+            exclusions,
+            connectors,
+            backups: store.list_backups(limit, filter)?,
+            transfers: store.list_transfers_filtered(limit, filter)?,
+            data_dir: self.data_dir.clone(),
+            db_path: self.db_path.clone(),
+            archive_password_set: self.has_archive_password()?,
+        })
+    }
+
+    pub fn load_config(&self) -> Result<AppConfig> {
+        Ok(self.store()?.load_config()?)
+    }
+
+    pub fn save_config(&self, config: &AppConfig) -> Result<()> {
+        Ok(self.store()?.save_config(config)?)
+    }
+
+    pub fn has_archive_password(&self) -> Result<bool> {
+        Ok(self
+            .vault
+            .get(ARCHIVE_PASSWORD_KEY)?
+            .is_some_and(|value| !value.is_empty()))
+    }
+
+    /// Store (or replace) the password used for archive encryption. The
+    /// password is written only to the secret vault, never to SQLite.
+    pub fn set_archive_password(&self, password: &str) -> Result<()> {
+        if password.is_empty() {
+            return Err(ServiceError::InvalidInput(
+                "archive password cannot be empty".into(),
+            ));
+        }
+        self.vault.set(ARCHIVE_PASSWORD_KEY, password)?;
+        Ok(())
+    }
+
+    pub fn clear_archive_password(&self) -> Result<()> {
+        self.vault.delete(ARCHIVE_PASSWORD_KEY)?;
+        Ok(())
+    }
+
+    /// Resolve a password for an archive operation. Explicit input wins, then
+    /// `BACKITUP_ARCHIVE_PASSWORD`, then the stored vault entry.
+    fn resolve_archive_password(&self, explicit: Option<&str>) -> Result<Option<String>> {
+        if let Some(password) = explicit.filter(|value| !value.is_empty()) {
+            return Ok(Some(password.to_string()));
+        }
+        if let Ok(password) = std::env::var(ARCHIVE_PASSWORD_ENV) {
+            let password = password.trim_end_matches(['\r', '\n']);
+            if !password.is_empty() {
+                return Ok(Some(password.to_string()));
+            }
+        }
+        Ok(self
+            .vault
+            .get(ARCHIVE_PASSWORD_KEY)?
+            .filter(|value| !value.is_empty()))
+    }
+
+    /// Normalize and add a source, requiring it to exist.
+    pub fn add_source(&self, raw: &str) -> Result<(String, bool)> {
+        let normalized = normalize_source_path(raw)?;
+        let added = self.store()?.add_source(&normalized)?;
+        Ok((normalized, added))
+    }
+
+    pub fn remove_source(&self, path: &str) -> Result<bool> {
+        Ok(self.store()?.remove_source(path)?)
+    }
+
+    pub fn clear_sources(&self) -> Result<()> {
+        Ok(self.store()?.clear_sources()?)
+    }
+
+    pub fn add_exclusion(&self, raw: &str) -> Result<bool> {
+        let pattern = raw.trim();
+        if pattern.is_empty() {
+            return Err(ServiceError::InvalidInput(
+                "exclusion pattern cannot be empty".into(),
+            ));
+        }
+        Ok(self.store()?.add_exclusion(pattern)?)
+    }
+
+    pub fn remove_exclusion(&self, pattern: &str) -> Result<bool> {
+        Ok(self.store()?.remove_exclusion(pattern)?)
+    }
+
+    pub fn clear_exclusions(&self) -> Result<()> {
+        Ok(self.store()?.clear_exclusions()?)
+    }
+
+    pub fn list_backups(&self, limit: usize, filter: HistoryFilter) -> Result<Vec<BackupRun>> {
+        Ok(self.store()?.list_backups(limit, filter)?)
+    }
+
+    pub fn list_transfers(
+        &self,
+        limit: usize,
+        filter: HistoryFilter,
+    ) -> Result<Vec<TransferRecord>> {
+        Ok(self.store()?.list_transfers_filtered(limit, filter)?)
+    }
+
+    pub fn clear_history(&self) -> Result<()> {
+        Ok(self.store()?.clear_backup_history()?)
+    }
+
+    pub fn connect_connector(
+        &self,
+        id: &str,
+        settings_with_transient_secret: &serde_json::Value,
+        events: &Sender<JobEvent>,
+    ) -> Result<ConnectorRecord> {
+        let connector = self.registry.get(id).ok_or_else(|| {
+            ServiceError::NotFound(format!(
+                "connector \"{id}\" is unknown or not available yet"
+            ))
+        })?;
+        let descriptor = connector.descriptor();
+        let saved_settings = connector.connect(settings_with_transient_secret, &mut |event| {
+            let _ = events.send(JobEvent::Auth {
+                connector_id: descriptor.id.to_string(),
+                event,
+            });
+        })?;
+        let store = self.store()?;
+        let enabled = store
+            .get_connector(descriptor.id)?
+            .map(|record| record.enabled)
+            .unwrap_or(true);
+        store.save_connector(descriptor.id, descriptor.id, enabled, &saved_settings)?;
+        store
+            .get_connector(descriptor.id)?
+            .ok_or_else(|| ServiceError::NotFound("saved connector disappeared".into()))
+    }
+
+    pub fn set_connector_enabled(&self, id: &str, enabled: bool) -> Result<ConnectorRecord> {
+        if self.registry.get(id).is_none() {
+            return Err(ServiceError::NotFound(format!(
+                "connector \"{id}\" is unknown or not available yet"
+            )));
+        }
+        let store = self.store()?;
+        let existing = store.get_connector(id)?.ok_or_else(|| {
+            ServiceError::Config(format!("Configure {id} before making it active."))
+        })?;
+        store.save_connector(id, &existing.kind, enabled, &existing.settings)?;
+        store
+            .get_connector(id)?
+            .ok_or_else(|| ServiceError::NotFound("saved connector disappeared".into()))
+    }
+
+    pub fn test_connector(&self, id: &str) -> Result<String> {
+        let connector = self.registry.get(id).ok_or_else(|| {
+            ServiceError::NotFound(format!(
+                "connector \"{id}\" is unknown or not available yet"
+            ))
+        })?;
+        let record = self
+            .store()?
+            .get_connector(id)?
+            .ok_or_else(|| ServiceError::Config(format!("Configure {id} before testing it.")))?;
+        Ok(connector.test(&record.settings)?)
+    }
+
+    pub fn disconnect_connector(&self, id: &str) -> Result<()> {
+        let connector = self.registry.get(id).ok_or_else(|| {
+            ServiceError::NotFound(format!(
+                "connector \"{id}\" is unknown or not available yet"
+            ))
+        })?;
+        let store = self.store()?;
+        let record = store.get_connector(id)?;
+        let settings = record
+            .as_ref()
+            .map(|r| r.settings.clone())
+            .unwrap_or_else(|| serde_json::json!({}));
+        connector.disconnect(&settings)?;
+        if let Some(record) = record {
+            store.save_connector(id, &record.kind, false, &record.settings)?;
+        }
+        Ok(())
+    }
+
+    /// Run a configured backup, persist its history, invoke hooks and perform
+    /// auto-upload when enabled. Engine failures are recorded as history and
+    /// returned in the result rather than as an `Err`.
+    pub fn run_backup(
+        &self,
+        events: &Sender<JobEvent>,
+        control: Option<Arc<JobControl>>,
+    ) -> Result<BackupJobResult> {
+        let config = self.load_config()?;
+        self.run_backup_with_config(&config, events, control)
+    }
+
+    /// Run a backup using an explicit configuration, for CLI one-off overrides.
+    /// Sources and exclusions still come from SQLite and the supplied config is
+    /// not persisted.
+    pub fn run_backup_with_config(
+        &self,
+        config: &AppConfig,
+        events: &Sender<JobEvent>,
+        control: Option<Arc<JobControl>>,
+    ) -> Result<BackupJobResult> {
+        config.validate()?;
+        let store = self.store()?;
+        let sources = store.list_sources()?;
+        if sources.is_empty() {
+            return Err(ServiceError::NoSources);
+        }
+        let exclusions = store.list_exclusions()?;
+        let encryption_password = if config.backup.encrypt {
+            Some(self.resolve_archive_password(None)?.ok_or_else(|| {
+                ServiceError::Config(
+                    "Archive encryption is enabled but no archive password is available. Store one with `backitup settings set --archive-password-stdin` or set BACKITUP_ARCHIVE_PASSWORD."
+                        .into(),
+                )
+            })?)
+        } else {
+            None
+        };
+        let archive_path = target_archive_path(config);
+        let snapshot_candidates = if config.backup.on_disk_full == DiskFullPolicy::DeleteOldest {
+            snapshot_history_oldest_first(&store, config, Some(&archive_path))?
+        } else {
+            Vec::new()
+        };
+        let run_id = store.begin_backup(
+            TimestampMs::now().0,
+            &config.archive_extension(),
+            &archive_path,
+        )?;
+        let plan = BackupPlan {
+            sources: sources.into_iter().map(PathBuf::from).collect(),
+            exclusions,
+            output_path: archive_path.clone(),
+            format: config.backup.format,
+            compression: config.backup.compression,
+            skip_files_on_error: config.backup.skip_files_on_error,
+            respect_gitignore: config.backup.respect_gitignore,
+            preload: config
+                .backup
+                .allow_file_preload
+                .then(|| PreloadConfig::from_gb(config.backup.preload_cache_gb)),
+        };
+        let control = control.unwrap_or_else(|| Arc::new(JobControl::new()));
+        let started = Instant::now();
+        let mut warnings = Vec::new();
+        let result = run_archive_with_policy(
+            config,
+            &plan,
+            &archive_path,
+            encryption_password.as_deref(),
+            &snapshot_candidates,
+            &control,
+            events,
+            &mut warnings,
+        );
+        let mut hook_errors = Vec::new();
+        let mut outcome_opt = None;
+        let status;
+        let mut error = None;
+        let finish = match result {
+            Ok(mut outcome) => {
+                // Include encryption time and any disk-full retry in the
+                // duration reported to history/UI.
+                outcome.duration = started.elapsed();
+                status = RunStatus::Success;
+                let skipped = outcome
+                    .skipped
+                    .iter()
+                    .map(|item| SkippedPath {
+                        path: item.path.to_string_lossy().to_string(),
+                        reason: item.reason.clone(),
+                    })
+                    .collect::<Vec<_>>();
+                let finish = FinishBackup {
+                    finished_at: TimestampMs::now().0,
+                    status,
+                    total_files: outcome.total_files,
+                    backed_up_files: outcome.backed_up_files,
+                    bytes_total: outcome.bytes_total,
+                    bytes_processed: outcome.bytes_processed,
+                    archive_bytes: outcome.archive_bytes,
+                    duration_ms: outcome.duration.as_millis() as u64,
+                    error: None,
+                    skipped,
+                    preload_hit_files: outcome.preload.hit_files,
+                    preload_hit_bytes: outcome.preload.hit_bytes,
+                };
+                outcome_opt = Some(outcome);
+                finish
+            }
+            Err(err) => {
+                status = if err.is_cancelled() {
+                    RunStatus::Cancelled
+                } else {
+                    RunStatus::Failed
+                };
+                error = Some(err.to_string());
+                FinishBackup {
+                    finished_at: TimestampMs::now().0,
+                    status,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    error: error.clone(),
+                    ..Default::default()
+                }
+            }
+        };
+        store.finish_backup(run_id, &finish)?;
+        if finish.status == RunStatus::Failed {
+            self.log_error(
+                "backup",
+                finish.error.as_deref().unwrap_or("The backup failed."),
+            );
+        }
+        if status == RunStatus::Success {
+            let current = outcome_opt
+                .as_ref()
+                .map(|outcome| outcome.archive_path.as_path());
+            if let Err(err) = prune_snapshots(&store, config, current, events, &mut warnings) {
+                let message = format!("Could not apply snapshot retention: {err}");
+                let _ = events.send(JobEvent::Info(message.clone()));
+                warnings.push(message);
+            }
+        }
+        let hook = if status == RunStatus::Success {
+            &config.backup.on_success
+        } else {
+            &config.backup.on_failure
+        };
+        if let Err(hook_error) = run_hook(hook) {
+            let message = format!("Backup hook failed: {hook_error}");
+            let _ = events.send(JobEvent::Info(message.clone()));
+            hook_errors.push(message);
+        }
+        let archive_result_path = outcome_opt
+            .as_ref()
+            .map(|outcome| outcome.archive_path.clone());
+        let _ = events.send(JobEvent::BackupFinished {
+            run_id,
+            status,
+            archive_path: archive_result_path.clone(),
+            error: error.clone(),
+            preload_hit_files: finish.preload_hit_files,
+            preload_hit_bytes: finish.preload_hit_bytes,
+            preloaded_files: outcome_opt
+                .as_ref()
+                .map(|outcome| outcome.preload.preloaded_files)
+                .unwrap_or(0),
+        });
+
+        let mut transfer = None;
+        let mut upload_error = None;
+        if status == RunStatus::Success && config.upload.auto_upload {
+            match config.upload.connector_id.clone() {
+                None => {
+                    upload_error =
+                        Some("Auto-upload is enabled, but no upload connector is selected.".into());
+                }
+                Some(connector_id) => match self.run_upload_internal(
+                    connector_id,
+                    Some(run_id),
+                    archive_result_path.clone(),
+                    &config,
+                    events,
+                    CancelFlag::new(),
+                ) {
+                    Ok(result) => {
+                        if result.status != RunStatus::Success {
+                            upload_error = result.error.clone();
+                        }
+                        transfer = Some(result.transfer);
+                    }
+                    Err(err) => {
+                        upload_error = Some(err.to_string());
+                        let _ = events.send(JobEvent::Info(format!(
+                            "Automatic upload could not start: {err}"
+                        )));
+                    }
+                },
+            }
+        }
+        Ok(BackupJobResult {
+            run_id,
+            status,
+            archive_path: if status == RunStatus::Success {
+                archive_result_path
+            } else {
+                None
+            },
+            error,
+            transfer,
+            upload_error,
+            hook_errors,
+            warnings,
+            outcome: outcome_opt,
+        })
+    }
+
+    /// Create a one-off archive from arbitrary files/folders for the
+    /// standalone Zip utility and Explorer "Compress selection" verbs. This is
+    /// intentionally not a backup-plan run: it creates no history row, does
+    /// not run backup hooks and is not governed by snapshot retention.
+    #[allow(clippy::too_many_arguments)]
+    pub fn quick_archive(
+        &self,
+        sources: &[PathBuf],
+        output: &Path,
+        format: backitup_core::ArchiveFormat,
+        compression: backitup_core::CompressionLevel,
+        encrypt: bool,
+        events: &Sender<JobEvent>,
+        control: Arc<JobControl>,
+    ) -> Result<BackupOutcome> {
+        let mut seen = HashSet::new();
+        let mut normalized = Vec::new();
+        for source in sources {
+            let text = normalize_source_path(&source.to_string_lossy())?;
+            if seen.insert(text.to_ascii_lowercase()) {
+                normalized.push(PathBuf::from(text));
+            }
+        }
+        if normalized.is_empty() {
+            return Err(ServiceError::InvalidInput(
+                "select at least one file or folder to compress".into(),
+            ));
+        }
+        let password = if encrypt {
+            Some(self.resolve_archive_password(None)?.ok_or_else(|| {
+                ServiceError::Config(
+                    "Archive encryption is enabled but no archive password is available. Store one with `backitup settings set --archive-password-stdin` or set BACKITUP_ARCHIVE_PASSWORD."
+                        .into(),
+                )
+            })?)
+        } else {
+            None
+        };
+        let plan = BackupPlan {
+            sources: normalized,
+            exclusions: Vec::new(),
+            output_path: output.to_path_buf(),
+            format,
+            compression,
+            skip_files_on_error: false,
+            respect_gitignore: false,
+            preload: None,
+        };
+        let outcome = run_archive_once(&plan, output, password.as_deref(), &control, events)?;
+        Ok(outcome)
+    }
+
+    /// Manually upload the most recent finished archive (or the configured
+    /// archive if its history was cleared).
+    pub fn run_upload_latest(
+        &self,
+        connector_id: Option<&str>,
+        events: &Sender<JobEvent>,
+        cancel: CancelFlag,
+    ) -> Result<UploadJobResult> {
+        let config = self.load_config()?;
+        config.validate()?;
+        let connector_id = connector_id
+            .map(str::to_string)
+            .or_else(|| config.upload.connector_id.clone())
+            .ok_or_else(|| {
+                ServiceError::Config(
+                    "Choose an upload connector in Settings or pass --connector.".into(),
+                )
+            })?;
+        let store = self.store()?;
+        let mut source = None;
+        let mut backup_run_id = None;
+        for run in store.list_backups(200, HistoryFilter::Success)? {
+            if let Some(path) = run.archive_path.as_deref() {
+                let path = PathBuf::from(path);
+                if path.is_file() {
+                    source = Some(path);
+                    backup_run_id = Some(run.id);
+                    break;
+                }
+            }
+        }
+        if source.is_none() {
+            source = latest_local_archive(&config);
+        }
+        let source = source.ok_or_else(|| {
+            ServiceError::NotFound(
+                "No completed backup archive was found. Run a backup first.".into(),
+            )
+        })?;
+        self.run_upload_internal(
+            connector_id,
+            backup_run_id,
+            Some(source),
+            &config,
+            events,
+            cancel,
+        )
+    }
+
+    fn run_upload_internal(
+        &self,
+        connector_id: String,
+        backup_run_id: Option<i64>,
+        source: Option<PathBuf>,
+        config: &AppConfig,
+        events: &Sender<JobEvent>,
+        cancel: CancelFlag,
+    ) -> Result<UploadJobResult> {
+        let source = source.ok_or_else(|| {
+            ServiceError::NotFound("No backup archive is available to upload.".into())
+        })?;
+        let connector = self.registry.get(&connector_id).ok_or_else(|| {
+            ServiceError::Config(format!(
+                "Connector \"{connector_id}\" is unknown or not available yet."
+            ))
+        })?;
+        let descriptor = connector.descriptor();
+        let store = self.store()?;
+        let record = store.get_connector(&connector_id)?.ok_or_else(|| {
+            ServiceError::Config(format!("Configure {} before uploading.", descriptor.name))
+        })?;
+        if !record.enabled {
+            return Err(ServiceError::Config(format!(
+                "{} is disabled. Enable it before uploading.",
+                descriptor.name
+            )));
+        }
+        let status = connector.status(&record.settings, record.enabled);
+        if !status.connected {
+            return Err(ServiceError::Config(format!(
+                "{} is not ready: {}",
+                descriptor.name, status.detail
+            )));
+        }
+        let metadata = std::fs::metadata(&source)?;
+        if !metadata.is_file() {
+            return Err(ServiceError::NotFound(format!(
+                "Backup archive not found: {}",
+                source.display()
+            )));
+        }
+        let remote_name = remote_file_name_for_source(config, &source)?;
+        let transfer_id = store.begin_transfer(
+            backup_run_id,
+            &connector_id,
+            &source,
+            &remote_name,
+            metadata.len(),
+        )?;
+        let sink = EventSink::new(events);
+        let cid_for_progress = connector_id.clone();
+        let progress: Arc<dyn Fn(TransferProgress) + Send + Sync> = Arc::new(move |p| {
+            sink.send(JobEvent::Upload {
+                connector_id: cid_for_progress.clone(),
+                progress: p,
+            });
+        });
+        let request = UploadRequest {
+            source: source.clone(),
+            remote_name,
+            settings: record.settings.clone(),
+        };
+        let started = Instant::now();
+        let result = connector.upload(&request, &cancel, progress);
+        let mut hook_errors = Vec::new();
+        let (run_status, error, receipt) = match result {
+            Ok(receipt) => (RunStatus::Success, None, Some(receipt)),
+            Err(err) => {
+                let status = if matches!(err, backitup_connectors::ConnectorError::Cancelled) {
+                    RunStatus::Cancelled
+                } else {
+                    RunStatus::Failed
+                };
+                (status, Some(err.to_string()), None)
+            }
+        };
+        store.finish_transfer(
+            transfer_id,
+            &FinishTransfer {
+                finished_at: TimestampMs::now().0,
+                status: run_status,
+                remote_id: receipt.as_ref().and_then(|r| r.remote_id.clone()),
+                remote_url: receipt.as_ref().and_then(|r| r.remote_url.clone()),
+                bytes_sent: receipt.as_ref().map(|r| r.bytes_sent).unwrap_or(0),
+                duration_ms: started.elapsed().as_millis() as u64,
+                error: error.clone(),
+            },
+        )?;
+        let hook = if run_status == RunStatus::Success {
+            &config.upload.on_success
+        } else {
+            &config.upload.on_failure
+        };
+        if let Err(hook_error) = run_hook(hook) {
+            let message = format!("Upload hook failed: {hook_error}");
+            let _ = events.send(JobEvent::Info(message.clone()));
+            hook_errors.push(message);
+        }
+        if let Some(account) = self
+            .registry()
+            .get(&connector_id)
+            .and_then(|connector| connector.account_label())
+        {
+            store.set_transfer_account(transfer_id, &account)?;
+        }
+        if run_status == RunStatus::Failed {
+            self.log_error("upload", error.as_deref().unwrap_or("The upload failed."));
+        }
+        let provider_message = receipt.as_ref().and_then(|r| r.provider_message.clone());
+        let _ = events.send(JobEvent::UploadFinished {
+            transfer_id,
+            connector_id: connector_id.clone(),
+            status: run_status,
+            error: error.clone(),
+            provider_message: provider_message.clone(),
+        });
+        let transfer = store
+            .list_transfers(50)?
+            .into_iter()
+            .find(|transfer| transfer.id == transfer_id)
+            .ok_or_else(|| ServiceError::NotFound("saved transfer disappeared".into()))?;
+        Ok(UploadJobResult {
+            transfer_id,
+            connector_id,
+            status: run_status,
+            error,
+            receipt,
+            hook_errors,
+            transfer,
+        })
+    }
+
+    pub fn inspect_archive(&self, path: impl AsRef<Path>) -> Result<ArchiveInfo> {
+        self.inspect_archive_with_password(path, None)
+    }
+
+    pub fn inspect_archive_with_password(
+        &self,
+        path: impl AsRef<Path>,
+        password: Option<&str>,
+    ) -> Result<ArchiveInfo> {
+        let path = path.as_ref();
+        let prepared = self.prepare_archive_for_read(path, password)?;
+        let mut info = engine_inspect(&prepared.path)?;
+        // Report the on-disk container size, not the temporary plaintext's.
+        info.archive_bytes = fs::metadata(path)?.len();
+        Ok(info)
+    }
+
+    pub fn verify_archive(
+        &self,
+        path: impl AsRef<Path>,
+        events: &Sender<JobEvent>,
+        control: Arc<JobControl>,
+    ) -> Result<VerifyReport> {
+        self.verify_archive_with_password(path, None, events, control)
+    }
+
+    pub fn verify_archive_with_password(
+        &self,
+        path: impl AsRef<Path>,
+        password: Option<&str>,
+        events: &Sender<JobEvent>,
+        control: Arc<JobControl>,
+    ) -> Result<VerifyReport> {
+        let path = path.as_ref();
+        let prepared = self.prepare_archive_for_read(path, password)?;
+        let sink = EventSink::new(events);
+        let mut report = engine_verify(&prepared.path, control.as_ref(), &mut |progress| {
+            sink.send(JobEvent::Verify(progress));
+        })?;
+        report.info.archive_bytes = fs::metadata(path)?.len();
+        Ok(report)
+    }
+
+    pub fn extract_archive(
+        &self,
+        archive: impl AsRef<Path>,
+        destination: impl AsRef<Path>,
+        overwrite: bool,
+        events: &Sender<JobEvent>,
+        control: Arc<JobControl>,
+    ) -> Result<ExtractOutcome> {
+        self.extract_archive_with_password(archive, destination, overwrite, None, events, control)
+    }
+
+    pub fn extract_archive_with_password(
+        &self,
+        archive: impl AsRef<Path>,
+        destination: impl AsRef<Path>,
+        overwrite: bool,
+        password: Option<&str>,
+        events: &Sender<JobEvent>,
+        control: Arc<JobControl>,
+    ) -> Result<ExtractOutcome> {
+        let archive = archive.as_ref();
+        let prepared = self.prepare_archive_for_read(archive, password)?;
+        let sink = EventSink::new(events);
+        Ok(engine_extract(
+            &prepared.path,
+            destination,
+            overwrite,
+            control.as_ref(),
+            &mut |progress| {
+                sink.send(JobEvent::Extract(progress));
+            },
+        )?)
+    }
+
+    fn prepare_archive_for_read(
+        &self,
+        path: &Path,
+        password: Option<&str>,
+    ) -> Result<archive_io::PreparedArchive> {
+        let resolved = self.resolve_archive_password(password)?;
+        archive_io::prepare_for_read(path, resolved.as_deref())
+    }
+
+    /// Apply the daily Windows scheduled task and save the corresponding
+    /// schedule in SQLite only when the OS accepted the change.
+    pub fn configure_schedule(
+        &self,
+        enabled: bool,
+        time_minutes: u16,
+        executable: &Path,
+    ) -> Result<String> {
+        if time_minutes >= 24 * 60 {
+            return Err(ServiceError::InvalidInput(
+                "time must be between 00:00 and 23:59".into(),
+            ));
+        }
+        let message = apply_schedule(enabled, time_minutes, executable)?;
+        let store = self.store()?;
+        let mut config = store.load_config()?;
+        config.schedule.enabled = enabled;
+        config.schedule.time_minutes = time_minutes;
+        store.save_config(&config)?;
+        Ok(message)
+    }
+
+    pub fn scheduled_backup(&self, events: &Sender<JobEvent>) -> Result<BackupJobResult> {
+        self.run_backup(events, None)
+    }
+}
+
+fn target_archive_path(config: &AppConfig) -> PathBuf {
+    if config.backup.keep_snapshots <= 1 {
+        config.archive_path()
+    } else {
+        next_snapshot_path(config, &Local::now())
+    }
+}
+
+fn next_snapshot_path(config: &AppConfig, now: &DateTime<Local>) -> PathBuf {
+    let stem = config.archive_stem();
+    let extension = config.archive_extension();
+    let stamp = now.format("%Y%m%d-%H%M%S");
+    let mut suffix = 1u32;
+    loop {
+        let candidate = if suffix == 1 {
+            config
+                .backup
+                .save_location
+                .join(format!("{stem} {stamp}.{extension}"))
+        } else {
+            config
+                .backup
+                .save_location
+                .join(format!("{stem} {stamp}-{suffix}.{extension}"))
+        };
+        if !candidate.exists() {
+            return candidate;
+        }
+        suffix = suffix.saturating_add(1);
+    }
+}
+
+fn path_key(path: &Path) -> String {
+    path.to_string_lossy().to_ascii_lowercase()
+}
+
+fn is_snapshot_stamp(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() < 15 {
+        return false;
+    }
+    let digits =
+        |range: std::ops::Range<usize>| bytes[range].iter().all(|byte| byte.is_ascii_digit());
+    if !digits(0..8) || bytes[8] != b'-' || !digits(9..15) {
+        return false;
+    }
+    bytes.len() == 15 || (bytes[15] == b'-' && bytes.len() > 16 && digits(16..bytes.len()))
+}
+
+/// True for a timestamped snapshot produced by this app for the same archive
+/// base in the currently configured save folder. We never treat arbitrary
+/// third-party `.zip` files as ours to delete.
+fn is_managed_snapshot(config: &AppConfig, path: &Path) -> bool {
+    if path.parent() != Some(config.backup.save_location.as_path()) {
+        return false;
+    }
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let lower_name = name.to_ascii_lowercase();
+    let prefix = format!("{} ", config.archive_stem().to_ascii_lowercase());
+    let Some(rest) = lower_name.strip_prefix(&prefix) else {
+        return false;
+    };
+    const SUFFIXES: [&str; 6] = [
+        ".tar.zst.age",
+        ".tar.zstd.age",
+        ".zip.age",
+        ".tar.zst",
+        ".tar.zstd",
+        ".zip",
+    ];
+    SUFFIXES
+        .iter()
+        .find_map(|suffix| rest.strip_suffix(suffix))
+        .is_some_and(is_snapshot_stamp)
+}
+
+/// Existing managed snapshots for the current archive base, oldest first.
+/// `exclude` prevents deletion of the file currently being produced/kept.
+fn snapshot_history_oldest_first(
+    store: &Store,
+    config: &AppConfig,
+    exclude: Option<&Path>,
+) -> Result<Vec<PathBuf>> {
+    let excluded = exclude.map(path_key);
+    let mut seen = HashSet::new();
+    let mut snapshots = Vec::new();
+    for run in store.list_backups(10_000, HistoryFilter::Success)? {
+        let Some(raw) = run.archive_path.as_deref() else {
+            continue;
+        };
+        let path = PathBuf::from(raw);
+        if !path.is_file() || !is_managed_snapshot(config, &path) {
+            continue;
+        }
+        let key = path_key(&path);
+        if excluded.as_deref() == Some(key.as_str()) || !seen.insert(key) {
+            continue;
+        }
+        snapshots.push(path);
+    }
+    snapshots.reverse();
+    Ok(snapshots)
+}
+
+fn emit_info(events: &Sender<JobEvent>, message: String) {
+    let _ = events.send(JobEvent::Info(message));
+}
+
+fn prune_snapshots(
+    store: &Store,
+    config: &AppConfig,
+    current: Option<&Path>,
+    events: &Sender<JobEvent>,
+    warnings: &mut Vec<String>,
+) -> Result<()> {
+    let keep_older =
+        (config.backup.keep_snapshots as usize).saturating_sub(usize::from(current.is_some()));
+    let mut snapshots = snapshot_history_oldest_first(store, config, current)?;
+    while snapshots.len() > keep_older {
+        let oldest = snapshots.remove(0);
+        match fs::remove_file(&oldest) {
+            Ok(()) => emit_info(
+                events,
+                format!("Retention removed old snapshot: {}", oldest.display()),
+            ),
+            Err(err) => {
+                let message = format!("Could not remove old snapshot {}: {err}", oldest.display());
+                emit_info(events, message.clone());
+                warnings.push(message);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn latest_local_archive(config: &AppConfig) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    let fixed = config.archive_path();
+    if fixed.is_file() {
+        candidates.push(fixed);
+    }
+    if let Ok(entries) = fs::read_dir(&config.backup.save_location) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() && is_managed_snapshot(config, &path) {
+                candidates.push(path);
+            }
+        }
+    }
+    candidates.into_iter().max_by_key(|path| {
+        fs::metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_archive_once(
+    plan: &BackupPlan,
+    target: &Path,
+    password: Option<&str>,
+    control: &Arc<JobControl>,
+    events: &Sender<JobEvent>,
+) -> std::result::Result<BackupOutcome, EngineError> {
+    let parent = target
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut progress = |mut progress: BackupProgress| {
+        if password.is_some() && progress.phase == BackupPhase::Completed {
+            // The plaintext archive is complete, but the encrypted container
+            // still has to be written and atomically moved into place.
+            progress.phase = BackupPhase::Finalizing;
+        }
+        let _ = events.send(JobEvent::Backup(progress));
+    };
+
+    if let Some(password) = password {
+        let plaintext = archive_io::WorkPath::new(parent, plan.format.extension())?;
+        let mut inner_plan = plan.clone();
+        inner_plan.output_path = plaintext.path().to_path_buf();
+        let mut outcome = engine_run_backup(&inner_plan, Arc::clone(control), &mut progress)?;
+        control.checkpoint()?;
+        archive_io::encrypt_file(plaintext.path(), target, password).map_err(EngineError::Io)?;
+        // `plaintext` drops here and deletes the temporary unencrypted copy.
+        outcome.archive_path = target.to_path_buf();
+        outcome.archive_bytes = fs::metadata(target)?.len();
+        Ok(outcome)
+    } else {
+        let mut inner_plan = plan.clone();
+        inner_plan.output_path = target.to_path_buf();
+        engine_run_backup(&inner_plan, Arc::clone(control), &mut progress)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_archive_with_policy(
+    config: &AppConfig,
+    plan: &BackupPlan,
+    target: &Path,
+    password: Option<&str>,
+    candidates: &[PathBuf],
+    control: &Arc<JobControl>,
+    events: &Sender<JobEvent>,
+    warnings: &mut Vec<String>,
+) -> std::result::Result<BackupOutcome, EngineError> {
+    let mut candidates: std::collections::VecDeque<PathBuf> = candidates.iter().cloned().collect();
+    run_with_disk_full_policy(
+        config.backup.on_disk_full,
+        &mut candidates,
+        || run_archive_once(plan, target, password, control, events),
+        events,
+        warnings,
+    )
+}
+
+/// Retry an archive-producing attempt after a storage-full error by deleting
+/// the oldest managed snapshot one at a time. The retry loop is generic over
+/// the attempt so its policy can be tested deterministically without filling
+/// a real disk.
+fn run_with_disk_full_policy<T>(
+    policy: DiskFullPolicy,
+    candidates: &mut std::collections::VecDeque<PathBuf>,
+    mut attempt: impl FnMut() -> std::result::Result<T, EngineError>,
+    events: &Sender<JobEvent>,
+    warnings: &mut Vec<String>,
+) -> std::result::Result<T, EngineError> {
+    loop {
+        match attempt() {
+            Ok(outcome) => return Ok(outcome),
+            Err(err) if err.is_storage_full() && policy == DiskFullPolicy::DeleteOldest => {
+                let Some(oldest) = candidates.pop_front() else {
+                    return Err(err);
+                };
+                match fs::remove_file(&oldest) {
+                    Ok(()) => {
+                        let message = format!(
+                            "Storage full; removed the oldest snapshot {} and retrying.",
+                            oldest.display()
+                        );
+                        emit_info(events, message.clone());
+                        warnings.push(message);
+                    }
+                    Err(remove_error) => {
+                        let message = format!(
+                            "Storage full, and the oldest snapshot {} could not be removed: {remove_error}",
+                            oldest.display()
+                        );
+                        emit_info(events, message.clone());
+                        warnings.push(message);
+                        return Err(err);
+                    }
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Default persistent data folder. `BACKITUP_DATA_DIR` overrides it for
+/// portable installs and automated tests.
+pub fn default_data_dir() -> PathBuf {
+    if let Ok(custom) = std::env::var("BACKITUP_DATA_DIR") {
+        if !custom.trim().is_empty() {
+            return PathBuf::from(custom);
+        }
+    }
+    // Portable mode: place `backitup-data-dir.txt` next to the executable
+    // containing an absolute path or a path relative to the executable folder.
+    if let Ok(executable) = std::env::current_exe() {
+        if let Some(folder) = executable.parent() {
+            if let Ok(raw) = std::fs::read_to_string(folder.join("backitup-data-dir.txt")) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    let path = PathBuf::from(trimmed);
+                    return if path.is_absolute() {
+                        path
+                    } else {
+                        folder.join(path)
+                    };
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        if !local.trim().is_empty() {
+            return PathBuf::from(local).join("BackItUp").join("data");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home).join(".local/share/backitup");
+    }
+    std::env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join("backitup-data")
+}
+
+/// Resolve a user supplied source path, require that it exists, and strip the
+/// Windows verbatim prefix for clean display in SQLite and the UI.
+pub fn normalize_source_path(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return Err(ServiceError::InvalidInput(
+            "source path cannot be empty".into(),
+        ));
+    }
+    let absolute = std::path::absolute(trimmed)?;
+    if !absolute.exists() {
+        return Err(ServiceError::InvalidInput(format!(
+            "path does not exist: {}",
+            absolute.display()
+        )));
+    }
+    let canonical = std::fs::canonicalize(&absolute).unwrap_or(absolute);
+    Ok(strip_verbatim_prefix(&canonical))
+}
+
+fn strip_verbatim_prefix(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{rest}");
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return rest.to_string();
+        }
+    }
+    text.to_string()
+}
+
+/// Choose the remote archive extension from the actual file being uploaded.
+/// Automatic uploads use the configured format, while a one-off CLI override
+/// (for example `backup --format zip`) can leave a differently shaped latest
+/// archive; the remote copy must still have an honest extension.
+fn remote_file_name_for_source(config: &AppConfig, source: &Path) -> Result<String> {
+    config.validate()?;
+    let base = backitup_core::strip_archive_extensions(config.upload.remote_name.trim());
+    let file_name = source
+        .file_name()
+        .map(|name| name.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let (inner, encrypted) = match file_name.strip_suffix(".age") {
+        Some(inner) => (inner, true),
+        None => (file_name.as_str(), false),
+    };
+    let extension = if inner.ends_with(".tar.zst") {
+        "tar.zst"
+    } else if inner.ends_with(".tar.zstd") {
+        "tar.zstd"
+    } else if inner.ends_with(".zip") {
+        "zip"
+    } else {
+        config.backup.format.extension()
+    };
+    Ok(if encrypted {
+        format!("{base}.{extension}.age")
+    } else {
+        format!("{base}.{extension}")
+    })
+}
+
+fn run_hook(hook: &HookConfig) -> std::result::Result<(), String> {
+    if !hook.is_configured() {
+        return Ok(());
+    }
+    let program = hook.program.trim();
+    let args = shell_words::split(&hook.args)
+        .map_err(|err| format!("could not parse arguments for {program}: {err}"))?;
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+        .spawn()
+        .map(|_child| ())
+        .map_err(|err| format!("could not start {program}: {err}"))
+}
+
+/// Default archive name re-exported for front ends that build config drafts.
+pub fn default_archive_name() -> &'static str {
+    DEFAULT_ARCHIVE_NAME
+}
+
+#[cfg(test)]
+mod retention_tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::mpsc;
+
+    fn storage_full() -> EngineError {
+        EngineError::Io(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
+            "simulated full disk",
+        ))
+    }
+
+    #[test]
+    fn delete_oldest_retries_only_after_a_real_storage_full_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let oldest = dir.path().join("oldest.zip");
+        let next = dir.path().join("next.zip");
+        fs::write(&oldest, b"oldest").unwrap();
+        fs::write(&next, b"next").unwrap();
+        let mut candidates = VecDeque::from([oldest.clone(), next.clone()]);
+        let (tx, rx) = mpsc::channel();
+        let mut warnings = Vec::new();
+        let mut attempts = 0;
+        let result = run_with_disk_full_policy(
+            DiskFullPolicy::DeleteOldest,
+            &mut candidates,
+            || {
+                attempts += 1;
+                if attempts == 1 {
+                    Err(storage_full())
+                } else {
+                    Ok("written")
+                }
+            },
+            &tx,
+            &mut warnings,
+        );
+        assert_eq!(result.unwrap(), "written");
+        assert_eq!(attempts, 2);
+        assert!(!oldest.exists());
+        assert!(next.exists());
+        assert_eq!(warnings.len(), 1);
+        assert!(matches!(rx.try_recv().unwrap(), JobEvent::Info(_)));
+    }
+
+    #[test]
+    fn fail_policy_never_deletes_and_an_empty_candidate_list_still_fails() {
+        for (policy, with_candidate) in [
+            (DiskFullPolicy::Fail, true),
+            (DiskFullPolicy::Fail, false),
+            (DiskFullPolicy::DeleteOldest, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let candidate = dir.path().join("old.zip");
+            fs::write(&candidate, b"old").unwrap();
+            let mut candidates = if with_candidate {
+                VecDeque::from([candidate.clone()])
+            } else {
+                VecDeque::new()
+            };
+            let (tx, _rx) = mpsc::channel();
+            let mut warnings = Vec::new();
+            let mut attempts = 0;
+            let result: std::result::Result<&str, EngineError> = run_with_disk_full_policy(
+                policy,
+                &mut candidates,
+                || {
+                    attempts += 1;
+                    Err(storage_full())
+                },
+                &tx,
+                &mut warnings,
+            );
+            assert!(result.is_err());
+            assert_eq!(attempts, 1);
+            assert!(candidate.exists());
+            assert!(warnings.is_empty());
+        }
+    }
+
+    #[test]
+    fn snapshot_name_matching_is_strict_and_format_independent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = AppConfig::default();
+        config.backup.save_location = dir.path().to_path_buf();
+        config.backup.archive_name = "Nightly backup".into();
+        for name in [
+            "Nightly backup 20261227-170102.zip",
+            "Nightly backup 20261227-170102-2.tar.zst",
+            "Nightly backup 20261227-170102.zip.age",
+        ] {
+            assert!(
+                is_managed_snapshot(&config, &dir.path().join(name)),
+                "{name}"
+            );
+        }
+        for name in [
+            "Nightly backup.zip",
+            "Nightly backup notes 20261227-170102.zip",
+            "Other 20261227-170102.zip",
+            "Nightly backup bad-timestamp.zip",
+            "Nightly backup 20261227-170102.txt",
+        ] {
+            assert!(
+                !is_managed_snapshot(&config, &dir.path().join(name)),
+                "{name}"
+            );
+        }
+        let outside = dir
+            .path()
+            .join("elsewhere")
+            .join("Nightly backup 20261227-170102.zip");
+        assert!(!is_managed_snapshot(&config, &outside));
+    }
+}

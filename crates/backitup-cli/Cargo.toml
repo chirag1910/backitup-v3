@@ -1,0 +1,25 @@
+[package]
+name = "backitup-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "backitup"
+path = "src/main.rs"
+
+[dependencies]
+backitup-shell = { path = "../backitup-shell" }
+backitup-core = { path = "../backitup-core" }
+backitup-store = { path = "../backitup-store" }
+backitup-engine = { path = "../backitup-engine" }
+backitup-connectors = { path = "../backitup-connectors" }
+backitup-service = { path = "../backitup-service" }
+backitup-app = { path = "../backitup-app" }
+clap.workspace = true
+serde_json.workspace = true
+ctrlc.workspace = true
+chrono.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

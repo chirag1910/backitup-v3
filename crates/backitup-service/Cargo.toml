@@ -1,0 +1,23 @@
+[package]
+name = "backitup-service"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+backitup-core = { path = "../backitup-core" }
+backitup-store = { path = "../backitup-store" }
+backitup-engine = { path = "../backitup-engine" }
+backitup-connectors = { path = "../backitup-connectors" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+chrono.workspace = true
+shell-words.workspace = true
+reqwest.workspace = true
+age.workspace = true
+tempfile.workspace = true
+
+[dev-dependencies]
+sha2.workspace = true
+hex.workspace = true

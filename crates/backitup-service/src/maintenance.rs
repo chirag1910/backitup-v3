@@ -1,0 +1,198 @@
+//! Error log, settings reset, damaged-database recovery and update checks.
+
+use crate::{AppService, Result, ServiceError};
+use backitup_core::{AppConfig, DATABASE_FILE};
+use serde::Serialize;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const ERROR_LOG_FILE: &str = "error.log";
+const ERROR_LOG_LIMIT: u64 = 1024 * 1024;
+
+pub fn error_log_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(ERROR_LOG_FILE)
+}
+
+/// Append one line to the error log. Best effort: logging never fails a job.
+/// One previous file is kept once the log passes 1 MB.
+pub fn append_error(data_dir: &Path, context: &str, message: &str) {
+    let _ = fs::create_dir_all(data_dir);
+    let path = error_log_path(data_dir);
+    if fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > ERROR_LOG_LIMIT {
+        let _ = fs::rename(&path, data_dir.join("error.log.old"));
+    }
+    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+        let line = message.split_whitespace().collect::<Vec<_>>().join(" ");
+        let _ = writeln!(file, "[{now}] {context}: {line}");
+    }
+}
+
+/// Move a database that cannot be opened out of the way so a new one can be
+/// created. Nothing is deleted. Returns the new name of the database file.
+pub fn set_database_aside(data_dir: &Path) -> std::io::Result<PathBuf> {
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let target = data_dir.join(format!("{DATABASE_FILE}.broken-{stamp}"));
+    fs::rename(data_dir.join(DATABASE_FILE), &target)?;
+    for side in ["-wal", "-shm"] {
+        let from = data_dir.join(format!("{DATABASE_FILE}{side}"));
+        if from.exists() {
+            let mut to = target.clone().into_os_string();
+            to.push(side);
+            fs::rename(from, to)?;
+        }
+    }
+    Ok(target)
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct UpdateStatus {
+    pub current: String,
+    pub latest: String,
+    pub newer: bool,
+    pub release_url: String,
+}
+
+/// Accept `owner/name` only, so the value cannot change the request's host or path.
+pub fn valid_repo(repo: &str) -> bool {
+    let part = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    matches!(repo.split_once('/'), Some((owner, name)) if part(owner) && part(name))
+}
+
+/// The configured repository, else the one this program was built from.
+pub fn update_repo(config: &AppConfig) -> Option<String> {
+    let configured = config.general.update_repo.trim();
+    let chosen = if configured.is_empty() {
+        option_env!("BACKITUP_UPDATE_REPO")
+            .or(option_env!("GITHUB_REPOSITORY"))
+            .unwrap_or("")
+    } else {
+        configured
+    };
+    valid_repo(chosen).then(|| chosen.to_string())
+}
+
+fn version_parts(tag: &str) -> Option<[u64; 3]> {
+    let core = tag.trim().trim_start_matches(['v', 'V']);
+    let core = core.split(['-', '+']).next()?;
+    let mut parts = [0u64; 3];
+    for (index, piece) in core.split('.').enumerate() {
+        *parts.get_mut(index)? = piece.parse().ok()?;
+    }
+    Some(parts)
+}
+
+pub fn is_newer(latest: &str, current: &str) -> bool {
+    matches!((version_parts(latest), version_parts(current)), (Some(l), Some(c)) if l > c)
+}
+
+/// Ask GitHub for the latest published release. Blocks; call off the UI thread.
+pub fn check_for_update(repo: &str) -> Result<UpdateStatus> {
+    if !valid_repo(repo) {
+        return Err(ServiceError::InvalidInput(
+            "the release repository must look like owner/name".into(),
+        ));
+    }
+    let failed = |err: reqwest::Error| ServiceError::Config(format!("update check failed: {err}"));
+    let response = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .user_agent("BackItUp-update-check")
+        .build()
+        .map_err(failed)?
+        .get(format!(
+            "https://api.github.com/repos/{repo}/releases/latest"
+        ))
+        .send()
+        .map_err(failed)?;
+    if response.status().as_u16() == 404 {
+        return Err(ServiceError::NotFound(format!(
+            "no public release was found for {repo}"
+        )));
+    }
+    let body: serde_json::Value = response
+        .error_for_status()
+        .map_err(failed)?
+        .json()
+        .map_err(failed)?;
+    let latest = body["tag_name"]
+        .as_str()
+        .ok_or_else(|| ServiceError::Config("the release has no tag".into()))?;
+    let current = env!("CARGO_PKG_VERSION");
+    Ok(UpdateStatus {
+        current: current.into(),
+        latest: latest.into(),
+        newer: is_newer(latest, current),
+        release_url: format!("https://github.com/{repo}/releases/latest"),
+    })
+}
+
+impl AppService {
+    pub fn log_error(&self, context: &str, message: &str) {
+        append_error(self.data_dir(), context, message);
+    }
+
+    /// Return every setting to its default. Sources, exclusions, connectors,
+    /// history and the stored archive password are kept. A registered daily
+    /// task is removed first, so the settings never disagree with Windows.
+    pub fn reset_settings(&self) -> Result<()> {
+        let current = self.load_config()?;
+        if current.schedule.enabled {
+            let exe = std::env::current_exe()
+                .map_err(|err| ServiceError::Config(format!("cannot locate the program: {err}")))?;
+            self.configure_schedule(false, current.schedule.time_minutes, &exe)?;
+        }
+        self.save_config(&AppConfig::default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_compare_numerically() {
+        assert!(is_newer("v0.10.0", "0.9.9"));
+        assert!(is_newer("1.0", "0.9.0"));
+        assert!(!is_newer("v0.1.0", "0.1.0"));
+        assert!(!is_newer("nightly", "0.1.0"));
+    }
+
+    #[test]
+    fn repo_names_cannot_escape_the_url() {
+        assert!(valid_repo("someone/back.it-up"));
+        for bad in ["", "a", "a/b/c", "../b", "a/..", "a/b?x=1", "a b/c"] {
+            assert!(!valid_repo(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn error_log_appends_and_rotates() {
+        let dir = tempfile::tempdir().unwrap();
+        append_error(dir.path(), "backup", "first\nline");
+        let log = error_log_path(dir.path());
+        assert!(fs::read_to_string(&log)
+            .unwrap()
+            .contains("backup: first line"));
+        fs::write(&log, vec![b'x'; ERROR_LOG_LIMIT as usize + 1]).unwrap();
+        append_error(dir.path(), "backup", "second");
+        assert!(dir.path().join("error.log.old").is_file());
+        assert!(fs::read_to_string(&log).unwrap().contains("second"));
+    }
+
+    #[test]
+    fn a_damaged_database_is_renamed_not_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(DATABASE_FILE), b"junk").unwrap();
+        let moved = set_database_aside(dir.path()).unwrap();
+        assert_eq!(fs::read(moved).unwrap(), b"junk");
+        assert!(!dir.path().join(DATABASE_FILE).exists());
+    }
+}
