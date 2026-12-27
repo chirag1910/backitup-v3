@@ -11,14 +11,33 @@ use windows_core::HSTRING;
 
 use crate::{CLSID_TEXT, VERB_ADD_EXCLUSION, VERB_ADD_INCLUSION, VERB_COMPRESS, VERB_DECOMPRESS};
 
+/// The one entry in the right-click menu; the verbs are its submenu.
+const MENU_KEY: &str = r"Software\Classes\AllFilesystemObjects\shell\BackItUp";
+
 const VERBS: [(&str, &str); 4] = [
-    (VERB_ADD_INCLUSION, "BackItUp: add to backup"),
-    (VERB_ADD_EXCLUSION, "BackItUp: exclude from backup"),
-    (VERB_COMPRESS, "BackItUp: compress now"),
-    (VERB_DECOMPRESS, "BackItUp: decompress here"),
+    (VERB_ADD_INCLUSION, "Add to backup"),
+    (VERB_ADD_EXCLUSION, "Exclude from backup"),
+    (VERB_COMPRESS, "Compress"),
+    (VERB_DECOMPRESS, "Extract here"),
+];
+
+/// Windows shows "Extract here" only when this matches.
+const ARCHIVES_ONLY: &str = "System.FileExtension:=.zip OR System.FileExtension:=.zst OR \
+                             System.FileExtension:=.zstd OR System.FileExtension:=.age";
+
+/// Separate entries made by version 0.2.0 and earlier.
+const EARLIER_VERBS: [&str; 4] = [
+    "BackItUp.AddToInclusion",
+    "BackItUp.AddToExclusion",
+    "BackItUp.Compress",
+    "BackItUp.Decompress",
 ];
 
 fn verb_key(verb: &str) -> String {
+    format!(r"{MENU_KEY}\shell\{verb}")
+}
+
+fn earlier_verb_key(verb: &str) -> String {
     format!(r"Software\Classes\AllFilesystemObjects\shell\{verb}")
 }
 
@@ -35,13 +54,24 @@ fn plan(exe: &str) -> Vec<(String, &'static str, String)> {
             "",
             format!("\"{exe}\""),
         ),
+        (MENU_KEY.to_string(), "MUIVerb", "BackItUp".to_string()),
+        (MENU_KEY.to_string(), "Icon", format!("\"{exe}\",0")),
+        // Empty: the entries are the keys under this one's `shell`.
+        (MENU_KEY.to_string(), "SubCommands", String::new()),
+        (
+            MENU_KEY.to_string(),
+            "MultiSelectModel",
+            "Player".to_string(),
+        ),
     ];
     for (verb, label) in VERBS {
         let key = verb_key(verb);
         values.push((key.clone(), "MUIVerb", label.to_string()));
-        values.push((key.clone(), "Icon", format!("\"{exe}\",0")));
         values.push((key.clone(), "MultiSelectModel", "Player".to_string()));
         values.push((key.clone(), "NeverDefault", String::new()));
+        if verb == VERB_DECOMPRESS {
+            values.push((key.clone(), "AppliesTo", ARCHIVES_ONLY.to_string()));
+        }
         values.push((
             format!(r"{key}\command"),
             "DelegateExecute",
@@ -90,25 +120,30 @@ fn set_string(path: &str, name: &str, data: &str) -> Result<(), String> {
 
 pub(crate) fn install(exe: &Path) -> Result<(), String> {
     let exe = std::path::absolute(exe).map_err(|err| err.to_string())?;
+    for verb in EARLIER_VERBS {
+        delete_tree(&earlier_verb_key(verb))?;
+    }
     for (key, name, data) in plan(&exe.to_string_lossy()) {
         set_string(&key, name, &data)?;
     }
     Ok(())
 }
 
-pub(crate) fn uninstall() -> Result<(), String> {
-    let keys = VERBS
-        .iter()
-        .map(|(verb, _)| verb_key(verb))
-        .chain(std::iter::once(clsid_key()));
-    for key in keys {
-        // SAFETY: deletes only the subtrees this module creates.
-        let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(key.as_str())) };
-        if status != ERROR_FILE_NOT_FOUND {
-            check(status, "Removing a registry key")?;
-        }
+fn delete_tree(key: &str) -> Result<(), String> {
+    // SAFETY: deletes only the subtrees this module creates.
+    let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(key)) };
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(());
     }
-    Ok(())
+    check(status, "Removing a registry key")
+}
+
+pub(crate) fn uninstall() -> Result<(), String> {
+    for verb in EARLIER_VERBS {
+        delete_tree(&earlier_verb_key(verb))?;
+    }
+    delete_tree(MENU_KEY)?;
+    delete_tree(&clsid_key())
 }
 
 pub(crate) fn installed() -> Result<bool, String> {
@@ -139,6 +174,16 @@ mod tests {
     #[test]
     fn plan_registers_every_verb_with_delegate_execute() {
         let plan = plan(r"C:\Program Files\BackItUp\backitup.exe");
+        assert!(plan
+            .iter()
+            .any(|(key, name, _)| key == MENU_KEY && *name == "SubCommands"));
+        // Only "Extract here" is limited to archives.
+        let limited: Vec<_> = plan
+            .iter()
+            .filter(|(_, name, _)| *name == "AppliesTo")
+            .collect();
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].0, verb_key(VERB_DECOMPRESS));
         for (verb, _) in VERBS {
             let command = format!(r"{}\command", verb_key(verb));
             assert!(plan.iter().any(|(key, name, data)| key == &command

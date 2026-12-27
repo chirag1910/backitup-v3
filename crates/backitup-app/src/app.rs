@@ -150,7 +150,8 @@ enum WorkerDone {
         result: std::result::Result<ConnectorRecord, String>,
     },
     Schedule(std::result::Result<String, String>),
-    QuickArchive(std::result::Result<QuickResult, String>),
+    /// A failure carries the title for its progress screen.
+    QuickArchive(std::result::Result<QuickResult, (&'static str, String)>),
 }
 
 struct QuickResult {
@@ -161,6 +162,8 @@ struct QuickResult {
     /// False when part of the job failed, so the app stays open.
     clean: bool,
 }
+
+type Inspecting = (String, mpsc::Receiver<Result<ArchiveInfo, String>>);
 
 type Picked = Box<dyn FnOnce(&mut BackitupApp, &Context, Vec<PathBuf>)>;
 
@@ -252,6 +255,8 @@ pub struct BackitupApp {
     restore_dest_draft: String,
     overwrite_restore: bool,
     archive_info: Option<ArchiveInfo>,
+    /// The backup whose contents are being listed, and where the list arrives.
+    inspecting: Option<Inspecting>,
     archive_result: Option<ArchiveOpResult>,
 
     history_filter: HistoryFilter,
@@ -270,7 +275,12 @@ pub struct BackitupApp {
     /// Set when a tray or close request should show or hide the window.
     want_shown: Option<bool>,
     /// True once the app really means to exit, not just close to the tray.
+    probe: probe::Probe,
+    /// Smaller windows already given the current corners and backdrop.
+    styled: Vec<(isize, bool, WindowMaterial)>,
     quitting: bool,
+    /// Set when Quit waits for the running job to stop and tidy up.
+    quit_when_stopped: Option<Instant>,
     told_about_tray: bool,
     finished: Option<Finished>,
     /// Title bar theme already given to the progress window.
@@ -360,6 +370,7 @@ impl BackitupApp {
             restore_dest_draft: restore_dest.to_string_lossy().to_string(),
             overwrite_restore: false,
             archive_info: None,
+            inspecting: None,
             archive_result: None,
             history_filter: HistoryFilter::All,
             activity_tab: ActivityTab::Backups,
@@ -373,7 +384,10 @@ impl BackitupApp {
             tray_icon: None,
             stash: Default::default(),
             want_shown: None,
+            probe: Default::default(),
+            styled: Vec::new(),
             quitting: false,
+            quit_when_stopped: None,
             told_about_tray: false,
             finished: None,
             job_theme: None,
@@ -460,6 +474,7 @@ impl BackitupApp {
     }
 
     fn reload(&mut self) -> std::result::Result<(), String> {
+        self.probe.refresh();
         let snapshot = self
             .service
             .snapshot(self.history_filter, HISTORY_LIMIT)
@@ -774,7 +789,8 @@ impl BackitupApp {
         if self.is_busy() || !self.flush_drafts() {
             return;
         }
-        let connector = connector_id.or_else(|| self.snapshot.config.upload.connector_id.clone());
+        let connector =
+            connector_id.or_else(|| self.snapshot.config.upload.connector_ids.first().cloned());
         let Some(connector) = connector else {
             self.toast(ToastKind::Warning, "Choose a destination first.");
             self.page = Page::Destinations;
@@ -786,6 +802,7 @@ impl BackitupApp {
         let cancel = CancelFlag::new();
         let worker_cancel = cancel.clone();
         let worker_connector = connector.clone();
+        let worker_name = connector.clone();
         let spawned = std::thread::Builder::new()
             .name("backitup-upload".into())
             .spawn(move || {
@@ -806,11 +823,12 @@ impl BackitupApp {
                 self.send_notification(
                     "Upload started",
                     &format!(
-                        "Sending the latest archive via {}.",
-                        self.upload_draft
-                            .connector_id
-                            .as_deref()
-                            .unwrap_or("the selected connector")
+                        "Sending your latest backup to {}.",
+                        if worker_name == "google-drive" {
+                            "Google Drive"
+                        } else {
+                            "the folder"
+                        }
                     ),
                 );
             }
@@ -995,15 +1013,55 @@ impl BackitupApp {
         }
     }
 
+    /// Listing a large TAR.ZST means unpacking all of it, so it runs on its
+    /// own thread.
     fn inspect_current_archive(&mut self) {
-        let path = self.archive_path_draft.trim();
+        let path = self.archive_path_draft.trim().to_string();
         if path.is_empty() {
             self.toast(ToastKind::Error, "Choose a backup file first.");
             return;
         }
-        match self.service.inspect_archive(path) {
-            Ok(info) => self.archive_info = Some(info),
+        if matches!(&self.inspecting, Some((reading, _)) if *reading == path) {
+            return;
+        }
+        let service = self.service.clone();
+        let (tx, rx) = mpsc::channel();
+        let target = path.clone();
+        let spawned = std::thread::Builder::new()
+            .name("backitup-inspect".into())
+            .spawn(move || {
+                let result = service
+                    .inspect_archive(&target)
+                    .map_err(|err| err.to_string());
+                let _ = tx.send(result);
+            });
+        match spawned {
+            Ok(_) => self.inspecting = Some((path, rx)),
             Err(err) => self.toast(ToastKind::Error, format!("Couldn't read that file. {err}")),
+        }
+    }
+
+    fn poll_inspect(&mut self, ctx: &Context) {
+        let Some((path, rx)) = &self.inspecting else {
+            return;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                return;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => Err("The file could not be read.".into()),
+        };
+        // Another file may have been chosen in the meantime.
+        let current = *path == self.archive_path_draft.trim();
+        self.inspecting = None;
+        match result {
+            Ok(info) if current => self.archive_info = Some(info),
+            Err(err) if current => {
+                self.toast(ToastKind::Error, format!("Couldn't read that file. {err}"))
+            }
+            _ => {}
         }
     }
 
@@ -1094,10 +1152,25 @@ impl BackitupApp {
     }
 
     /// Really exit, asking first if a job would be cut short.
+    /// Close once the cancelled job has removed its partial file. Some steps,
+    /// such as waiting for a sign-in, can't be stopped, hence the limit.
+    fn poll_quit(&mut self, ctx: &Context) {
+        let Some(asked) = self.quit_when_stopped else {
+            return;
+        };
+        if self.active_job.is_none() || asked.elapsed() > Duration::from_secs(10) {
+            self.quit_when_stopped = None;
+            self.quitting = true;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    }
+
     fn quit(&mut self, ctx: &Context) {
         if self.is_busy() {
             self.confirm = Some(ConfirmAction::Quit);
-            self.show_window(ctx);
+            ctx.request_repaint();
         } else {
             self.quitting = true;
             ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -1356,7 +1429,7 @@ impl BackitupApp {
                             outcome.archive_path.display()
                         ),
                     })
-                    .map_err(|err| err.to_string());
+                    .map_err(|err| ("Compression failed", err.to_string()));
                 let _ = done_tx.send(WorkerDone::QuickArchive(result));
             });
         match spawned {
@@ -1449,14 +1522,19 @@ impl BackitupApp {
                                 cancelled = true;
                                 break;
                             }
-                            failures.push(format!("{}: {err}", archive.display()));
+                            let name = archive.file_name().unwrap_or(archive.as_os_str());
+                            failures.push(format!(
+                                "{}: {}",
+                                name.to_string_lossy(),
+                                friendly(&err.to_string())
+                            ));
                         }
                     }
                 }
                 let result = if cancelled {
-                    Err("Cancelled. Files already extracted were kept.".into())
+                    Err(("Extraction failed", "cancelled".to_string()))
                 } else if archives_done == 0 && !failures.is_empty() {
-                    Err(failures.join("; "))
+                    Err(("Extraction failed", failures.join("; ")))
                 } else {
                     let files = plural(files_done as usize, "file");
                     let mut body = if count == 1 {
@@ -1747,10 +1825,19 @@ impl BackitupApp {
                         self.close_after_task(ctx, folder);
                     }
                 }
-                Err(err) => {
-                    let error = friendly(&err);
-                    self.send_notification("BackItUp couldn't finish", &error);
-                    self.finished = Some(ended(RunStatus::Failed, "Stopped", &error));
+                Err((title, err)) => {
+                    self.finished = Some(if err.contains("cancel") {
+                        let kept = if title.starts_with("Extract") {
+                            "Files already extracted were kept."
+                        } else {
+                            "Nothing was saved."
+                        };
+                        ended(RunStatus::Cancelled, "Cancelled", kept)
+                    } else {
+                        let error = friendly(&err);
+                        self.send_notification(title, &error);
+                        ended(RunStatus::Failed, title, &error)
+                    });
                 }
             },
         }
@@ -1761,8 +1848,7 @@ impl BackitupApp {
         match action {
             ConfirmAction::Quit => {
                 self.cancel_active();
-                self.quitting = true;
-                ctx.send_viewport_cmd(ViewportCommand::Close);
+                self.quit_when_stopped = Some(Instant::now());
             }
             ConfirmAction::ClearHistory => match self.service.clear_history() {
                 Ok(()) => {
@@ -1800,8 +1886,8 @@ impl BackitupApp {
                         if let Err(err) = self.reload() {
                             self.toast(ToastKind::Error, err);
                         }
-                        if self.upload_draft.connector_id.as_deref() == Some(id.as_str()) {
-                            self.upload_draft.auto_upload = false;
+                        if self.upload_draft.copies_to(&id) {
+                            self.upload_draft.set_copy(&id, false);
                         }
                         self.load_connector_draft();
                         self.toast(ToastKind::Success, format!("Disconnected from {name}."));
@@ -1862,7 +1948,9 @@ impl eframe::App for BackitupApp {
             .filter(|_| !self.stash.hidden())
             .unwrap_or_default();
         self.poll_picker(ctx);
+        self.poll_inspect(ctx);
         self.poll_workers(ctx);
+        self.poll_quit(ctx);
         self.poll_auxiliary_signals(ctx);
         if let Some(result) = self.update_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.update_rx = None;
@@ -1999,6 +2087,21 @@ fn clock(minutes: u16) -> String {
 
 /// Turn the errors people actually hit into something they can act on.
 fn friendly(error: &str) -> String {
+    const DAMAGED: [&str; 4] = [
+        "invalid Zip archive",
+        "archive is damaged",
+        "unsupported archive format",
+        "Unknown frame descriptor",
+    ];
+    if DAMAGED.iter().any(|mark| error.contains(mark)) {
+        // Keep the file's name when a list of failures put one in front.
+        let name = error.split_once(": ").map(|(name, _)| name);
+        let reason = "This file is damaged or isn't a backup archive.";
+        return match name.filter(|name| name.ends_with(".zip") || name.ends_with(".zst")) {
+            Some(name) => format!("{name}: {reason}"),
+            None => reason.into(),
+        };
+    }
     if error.contains("os error 5") || error.contains("Access is denied") {
         "Windows blocked access to a file or folder. Pick another one, or turn on \u{201c}Skip files that can't be read\u{201d} in Backup.".into()
     } else {
@@ -2081,6 +2184,8 @@ fn open_folder(path: &Path) -> std::io::Result<()> {
     crate::platform::open_path(path)
 }
 
+#[path = "probe.rs"]
+mod probe;
 #[path = "views.rs"]
 mod views;
 use views::plural;

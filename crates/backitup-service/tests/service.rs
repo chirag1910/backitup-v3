@@ -47,7 +47,7 @@ fn configure_plan(svc: &AppService, output: &Path) {
     config.backup.on_failure = HookConfig::default();
     config.upload = UploadConfig {
         auto_upload: true,
-        connector_id: Some("local-folder".into()),
+        connector_ids: vec!["local-folder".into()],
         remote_name: "Cloud Copy".into(),
         ..Default::default()
     };
@@ -102,7 +102,7 @@ fn full_backup_auto_upload_history_and_restore_workflow() {
     assert_eq!(outcome.backed_up_files, 2);
     assert_eq!(outcome.preload.hit_files, 2);
     assert!(outcome.archive_path.ends_with("Service Test.tar.zst"));
-    let transfer = result.transfer.as_ref().unwrap();
+    let transfer = &result.transfers[0];
     assert_eq!(transfer.status, RunStatus::Success);
     assert_eq!(transfer.connector_id, "local-folder");
     assert!(cloud.join("Cloud Copy.tar.zst").is_file());
@@ -211,7 +211,7 @@ fn manual_upload_handles_no_archive_disabled_and_unconfigured_connectors() {
     connect_local(&svc, &cloud);
     svc.add_source(&source.to_string_lossy()).unwrap();
     let mut config = svc.load_config().unwrap();
-    config.upload.connector_id = Some("local-folder".into());
+    config.upload.connector_ids = vec!["local-folder".into()];
     svc.save_config(&config).unwrap();
     // Auto-upload settings exist, but no archive has been produced.
     let (tx, _rx) = mpsc::channel();
@@ -222,7 +222,7 @@ fn manual_upload_handles_no_archive_disabled_and_unconfigured_connectors() {
     config = svc.load_config().unwrap();
     config.backup.save_location = output.clone();
     // No upload connector selected anywhere.
-    config.upload.connector_id = None;
+    config.upload.connector_ids.clear();
     svc.save_config(&config).unwrap();
     assert!(matches!(
         svc.run_upload_latest(None, &tx, Default::default()),
@@ -235,7 +235,7 @@ fn manual_upload_handles_no_archive_disabled_and_unconfigured_connectors() {
     svc.save_config(&config).unwrap();
     let backup = svc.run_backup(&tx, None).unwrap();
     assert_eq!(backup.status, RunStatus::Success);
-    assert!(backup.transfer.is_none());
+    assert!(backup.transfers.is_empty());
     // Manual upload succeeds without auto-upload.
     let uploaded = svc
         .run_upload_latest(Some("local-folder"), &tx, Default::default())
@@ -274,7 +274,7 @@ fn auto_upload_without_selected_connector_is_reported_without_failing_backup() {
     let (svc, source, output, _cloud) = fixture(dir.path());
     configure_plan(&svc, &output);
     let mut config = svc.load_config().unwrap();
-    config.upload.connector_id = None;
+    config.upload.connector_ids.clear();
     svc.save_config(&config).unwrap();
     svc.add_source(&source.to_string_lossy()).unwrap();
     let (tx, rx) = mpsc::channel();
@@ -296,7 +296,7 @@ fn auto_upload_without_selected_connector_is_reported_without_failing_backup() {
     )));
 
     // Auto-upload pointing to a connector with no stored configuration.
-    config.upload.connector_id = Some("local-folder".into());
+    config.upload.connector_ids = vec!["local-folder".into()];
     svc.save_config(&config).unwrap();
     let (tx, _rx) = mpsc::channel();
     let result = svc.run_backup(&tx, None).unwrap();
@@ -307,7 +307,7 @@ fn auto_upload_without_selected_connector_is_reported_without_failing_backup() {
         .unwrap()
         .contains("Configure"));
     // Auto-upload pointing to a planned connector.
-    config.upload.connector_id = Some("onedrive".into());
+    config.upload.connector_ids = vec!["onedrive".into()];
     svc.save_config(&config).unwrap();
     let result = svc.run_backup(&tx, None).unwrap();
     assert!(result
@@ -777,4 +777,34 @@ fn timestamped_snapshots_are_pruned_to_the_configured_count() {
     for path in &remaining {
         svc.inspect_archive(path).unwrap();
     }
+}
+
+#[test]
+fn one_failing_destination_does_not_stop_the_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let (svc, source, output, _cloud) = fixture(dir.path());
+    configure_plan(&svc, &output);
+    let second = dir.path().join("second-copy");
+    svc.connect_connector(
+        "local-folder",
+        &serde_json::json!({"destination_dir": second.to_string_lossy()}),
+        &mpsc::channel().0,
+    )
+    .unwrap();
+    let mut config = svc.load_config().unwrap();
+    config.upload.auto_upload = true;
+    config.upload.connector_ids = vec!["google-drive".into(), "local-folder".into()];
+    svc.save_config(&config).unwrap();
+    svc.add_source(&source.to_string_lossy()).unwrap();
+    let result = svc.run_backup(&mpsc::channel().0, None).unwrap();
+    assert_eq!(result.status, RunStatus::Success);
+    assert!(result
+        .upload_error
+        .as_deref()
+        .unwrap()
+        .starts_with("Google Drive: "));
+    assert!(result
+        .transfers
+        .iter()
+        .any(|copy| copy.connector_id == "local-folder" && copy.status == RunStatus::Success));
 }

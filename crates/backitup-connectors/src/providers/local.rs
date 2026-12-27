@@ -96,7 +96,11 @@ impl Connector for LocalFolderConnector {
     fn status(&self, settings: &serde_json::Value, _enabled: bool) -> ConnectorStatus {
         let parsed = parse_settings(settings).unwrap_or_default();
         let configured = !parsed.destination_dir.trim().is_empty();
-        let directory_ready = configured && Path::new(parsed.destination_dir.trim()).is_dir();
+        // A network share is not looked at here: one that is away takes many
+        // seconds to answer, and copying reports it anyway.
+        let directory = parsed.destination_dir.trim();
+        let directory_ready =
+            configured && (directory.starts_with(r"\\") || Path::new(directory).is_dir());
         let detail = if !configured {
             "Choose a destination folder.".into()
         } else if directory_ready {

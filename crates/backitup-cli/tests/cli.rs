@@ -146,7 +146,7 @@ fn cli_is_a_complete_backup_control_surface() {
     assert_eq!(config["backup"]["preload_cache_gb"], 0.25);
     assert_eq!(config["backup"]["compression"], "fast");
     assert_eq!(config["schedule"]["time_minutes"], 195);
-    assert_eq!(config["upload"]["connector_id"], "local-folder");
+    assert_eq!(config["upload"]["connector_ids"][0], "local-folder");
     assert_eq!(config["upload"]["remote_name"], "CLI Cloud");
 
     let connected = run_json(&data_args(
@@ -168,7 +168,7 @@ fn cli_is_a_complete_backup_control_surface() {
     assert_eq!(backup["status"], "success");
     assert_eq!(backup["outcome"]["backed_up_files"], 2);
     assert_eq!(backup["outcome"]["preload"]["hit_files"], 2);
-    assert_eq!(backup["transfer"]["status"], "success");
+    assert_eq!(backup["transfers"][0]["status"], "success");
     assert!(backup["upload_error"].is_null());
     let archive = output.join("CLI Backup.tar.zst");
     assert!(archive.is_file());
@@ -195,7 +195,7 @@ fn cli_is_a_complete_backup_control_surface() {
     ));
     assert_eq!(override_backup["status"], "success");
     assert_eq!(override_backup["outcome"]["format"], "Zip");
-    assert!(override_backup["transfer"].is_null());
+    assert!(override_backup["transfers"][0].is_null());
     let override_archive = override_output.join("Override.zip");
     assert!(override_archive.is_file());
     let unchanged = run_json(&data_args(root, &["settings", "show"]));
@@ -343,7 +343,7 @@ fn cli_is_a_complete_backup_control_surface() {
             "false",
         ],
     ));
-    assert!(cleared["upload"]["connector_id"].is_null());
+    assert!(cleared["upload"]["connector_ids"][0].is_null());
 
     // Headless scheduler entry point runs the saved plan without a UI.
     let headless = run(&[

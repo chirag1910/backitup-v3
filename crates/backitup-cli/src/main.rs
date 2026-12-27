@@ -299,8 +299,9 @@ struct SettingsSetArgs {
     #[arg(long)]
     auto_upload: Option<bool>,
     /// Connector id to use for uploads (for example google-drive or local-folder)
-    #[arg(long)]
-    upload_connector: Option<String>,
+    /// Repeat, or separate with commas, to copy to several places
+    #[arg(long, value_delimiter = ',')]
+    upload_connector: Vec<String>,
     #[arg(long, conflicts_with = "upload_connector")]
     clear_upload_connector: bool,
     #[arg(long)]
@@ -851,12 +852,7 @@ fn auto_backup(service: &AppService, cli: &Cli) -> CliResult<u8> {
 }
 
 fn append_auto_log(data_dir: &Path, line: &str) {
-    let _ = fs::create_dir_all(data_dir);
-    let path = data_dir.join("auto-backup.log");
-    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
-        let now = Local::now().format("%Y-%m-%d %H:%M:%S");
-        let _ = writeln!(file, "[{now}] {line}");
-    }
+    maintenance::append_log(data_dir, "auto-backup.log", line);
 }
 
 fn run_with_events<T>(quiet: bool, call: impl FnOnce(&mpsc::Sender<JobEvent>) -> T) -> T {
@@ -1084,7 +1080,7 @@ fn backup_summary(result: &BackupJobResult) -> Value {
         "upload_error": result.upload_error,
         "hook_errors": result.hook_errors,
         "warnings": result.warnings,
-        "transfer": result.transfer,
+        "transfers": result.transfers,
         "outcome": outcome,
     })
 }
@@ -1131,7 +1127,7 @@ fn emit_backup_result(
                 }
             }
         }
-        if let Some(transfer) = &result.transfer {
+        for transfer in &result.transfers {
             if transfer.status == RunStatus::Success {
                 println!(
                     "  Upload: {} via {} ({} in {})",
@@ -1734,11 +1730,15 @@ fn cmd_settings(service: &AppService, cli: &Cli, command: SettingsCmd) -> CliRes
             if let Some(value) = args.auto_upload {
                 config.upload.auto_upload = value;
             }
-            if let Some(connector) = args.upload_connector {
-                config.upload.connector_id = Some(connector.trim().to_string());
+            if !args.upload_connector.is_empty() {
+                config.upload.connector_ids = args
+                    .upload_connector
+                    .iter()
+                    .map(|id| id.trim().to_string())
+                    .collect();
             }
             if args.clear_upload_connector {
-                config.upload.connector_id = None;
+                config.upload.connector_ids.clear();
             }
             if let Some(name) = args.remote_name {
                 config.upload.remote_name = name;

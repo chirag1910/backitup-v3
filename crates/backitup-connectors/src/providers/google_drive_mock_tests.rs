@@ -859,7 +859,7 @@ fn progress_reader_emits_progress_and_observes_cancellation() {
     assert_eq!(recorded.last().unwrap().phase, "Uploading");
     cancel.cancel();
     let err = reader.read(&mut buffer).unwrap_err();
-    assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+    assert_eq!(err.kind(), std::io::ErrorKind::Other);
 }
 
 #[test]

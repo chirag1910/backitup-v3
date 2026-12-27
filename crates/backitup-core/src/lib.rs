@@ -284,7 +284,10 @@ impl Default for ScheduleConfig {
 #[serde(default)]
 pub struct UploadConfig {
     pub auto_upload: bool,
-    pub connector_id: Option<String>,
+    /// Every destination a finished backup is copied to. Version 0.2.0 saved
+    /// a single `connector_id`, which is still read.
+    #[serde(alias = "connector_id", deserialize_with = "one_or_many")]
+    pub connector_ids: Vec<String>,
     pub remote_name: String,
     pub on_success: HookConfig,
     pub on_failure: HookConfig,
@@ -294,12 +297,44 @@ impl Default for UploadConfig {
     fn default() -> Self {
         Self {
             auto_upload: false,
-            connector_id: None,
+            connector_ids: Vec::new(),
             remote_name: DEFAULT_ARCHIVE_NAME.to_string(),
             on_success: HookConfig::default(),
             on_failure: HookConfig::default(),
         }
     }
+}
+
+impl UploadConfig {
+    pub fn copies_to(&self, id: &str) -> bool {
+        self.auto_upload && self.connector_ids.iter().any(|one| one == id)
+    }
+
+    /// Turn copying to one destination on or off, leaving the others alone.
+    pub fn set_copy(&mut self, id: &str, on: bool) {
+        // With copying off, the list is only a remembered choice.
+        if !self.auto_upload {
+            self.connector_ids.clear();
+        }
+        self.connector_ids.retain(|one| one != id);
+        if on {
+            self.connector_ids.push(id.to_string());
+        }
+        self.auto_upload = !self.connector_ids.is_empty();
+    }
+}
+
+fn one_or_many<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Saved {
+        Many(Vec<String>),
+        One(Option<String>),
+    }
+    Ok(match Saved::deserialize(input)? {
+        Saved::Many(ids) => ids,
+        Saved::One(id) => id.into_iter().collect(),
+    })
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -577,5 +612,35 @@ mod tests {
             DiskFullPolicy::ALL.map(DiskFullPolicy::label),
             ["Fail current backup", "Delete oldest snapshot"]
         );
+    }
+}
+
+#[cfg(test)]
+mod destination_tests {
+    use super::*;
+
+    fn read(json: &str) -> UploadConfig {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn the_single_destination_of_0_2_0_is_kept() {
+        let old = read(r#"{"auto_upload":true,"connector_id":"google-drive"}"#);
+        assert_eq!(old.connector_ids, ["google-drive"]);
+        assert!(read(r#"{"connector_id":null}"#).connector_ids.is_empty());
+    }
+
+    #[test]
+    fn destinations_switch_on_and_off_separately() {
+        // With copying off, a remembered choice does not come back on by itself.
+        let mut upload = read(r#"{"auto_upload":false,"connector_ids":["google-drive"]}"#);
+        upload.set_copy("local-folder", true);
+        assert_eq!(upload.connector_ids, ["local-folder"]);
+        upload.set_copy("google-drive", true);
+        assert!(upload.copies_to("local-folder") && upload.copies_to("google-drive"));
+        upload.set_copy("local-folder", false);
+        assert!(upload.copies_to("google-drive"));
+        upload.set_copy("google-drive", false);
+        assert!(!upload.auto_upload);
     }
 }

@@ -288,10 +288,8 @@ struct ProgressReader {
 impl Read for ProgressReader {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
         if self.cancel.is_cancelled() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "upload cancelled",
-            ));
+            // Not `Interrupted`: copy loops retry that one forever.
+            return Err(std::io::Error::other("upload cancelled"));
         }
         let read = self.file.read(buffer)?;
         if read > 0 {

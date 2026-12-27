@@ -156,6 +156,9 @@ pub struct FinishTransfer {
     pub error: Option<String>,
 }
 
+const HISTORY_KEPT: usize = 2000;
+const SKIPPED_LISTED: usize = 100;
+
 pub struct Store {
     conn: Connection,
     path: PathBuf,
@@ -493,7 +496,9 @@ impl Store {
     }
 
     pub fn finish_backup(&self, id: i64, finish: &FinishBackup) -> Result<()> {
-        let skipped = serde_json::to_string(&finish.skipped)?;
+        // The full count is kept; the list only needs to show what kind.
+        let listed = &finish.skipped[..finish.skipped.len().min(SKIPPED_LISTED)];
+        let skipped = serde_json::to_string(listed)?;
         let changed = self.conn.execute(
             "UPDATE backup_runs SET
                 finished_at = ?2,
@@ -529,6 +534,15 @@ impl Store {
         )?;
         if changed == 0 {
             return Err(StoreError::NotFound);
+        }
+        for table in ["backup_runs", "transfers"] {
+            self.conn.execute(
+                &format!(
+                    "DELETE FROM {table} WHERE id NOT IN
+                     (SELECT id FROM {table} ORDER BY id DESC LIMIT {HISTORY_KEPT})"
+                ),
+                [],
+            )?;
         }
         Ok(())
     }
@@ -848,5 +862,50 @@ mod tests {
             .unwrap()
             .is_empty());
         assert!(store.list_transfers(10).unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod growth_tests {
+    use super::*;
+
+    #[test]
+    fn history_stops_growing() {
+        let store = Store::open_in_memory().unwrap();
+        for at in 0..HISTORY_KEPT + 5 {
+            store
+                .begin_backup(at as i64, "zip", Path::new("a.zip"))
+                .unwrap();
+        }
+        let last = store
+            .begin_backup(9_999, "zip", Path::new("a.zip"))
+            .unwrap();
+        let skipped = SkippedPath {
+            path: "x".into(),
+            reason: "locked".into(),
+        };
+        store
+            .finish_backup(
+                last,
+                &FinishBackup {
+                    finished_at: 10_000,
+                    status: RunStatus::Success,
+                    total_files: 0,
+                    backed_up_files: 0,
+                    bytes_total: 0,
+                    bytes_processed: 0,
+                    archive_bytes: 0,
+                    duration_ms: 0,
+                    skipped: vec![skipped; SKIPPED_LISTED + 50],
+                    error: None,
+                    preload_hit_files: 0,
+                    preload_hit_bytes: 0,
+                },
+            )
+            .unwrap();
+        let all = store.list_backups(10_000, HistoryFilter::All).unwrap();
+        assert_eq!(all.len(), HISTORY_KEPT);
+        assert_eq!(all[0].skipped.len(), SKIPPED_LISTED);
+        assert_eq!(all[0].skipped_files_count, SKIPPED_LISTED as u64 + 50);
     }
 }

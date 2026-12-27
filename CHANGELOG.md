@@ -1,5 +1,19 @@
 # Changes
 
+## 0.3.0
+
+- Several destinations can be on at once, each with its own switch.
+- "Follow .gitignore" moved to Files, on the Excluded tab.
+- The progress window has the app's own title bar, and quitting during a job asks in its own window.
+- History, logs and leftover partial files no longer grow without limit.
+- Fixed: a damaged archive showed internal error text.
+- Fixed: the backup percentage ran far ahead when a few files were very large.
+- Fixed: a disconnected network folder could freeze the window.
+- Fixed: Cancel hung a TAR.ZST backup, and did nothing while copies were being made.
+- Fixed: buttons side by side on a page had no gap.
+- Fixed: the app froze while reading a large backup on the Restore tab.
+- One "BackItUp" submenu in the right-click menu; "Extract here" shows only for archives.
+
 ## 0.2.0
 
 - New layout with one design across every page, and animations.

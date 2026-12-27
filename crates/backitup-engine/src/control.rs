@@ -1,12 +1,12 @@
 use crate::EngineError;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 /// Cooperative pause/resume/cancel control shared with a running job.
 #[derive(Debug, Default)]
 pub struct JobControl {
     paused: AtomicBool,
-    cancelled: AtomicBool,
+    cancelled: Arc<AtomicBool>,
     gate: Mutex<()>,
     wake: Condvar,
 }
@@ -14,6 +14,11 @@ pub struct JobControl {
 impl JobControl {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The cancel switch itself, for later steps of the same job.
+    pub fn cancel_switch(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancelled)
     }
 
     pub fn pause(&self) {
@@ -62,7 +67,6 @@ impl JobControl {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
     use std::time::Duration;
 
     #[test]

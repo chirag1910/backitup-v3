@@ -198,6 +198,18 @@ impl Harness {
         self.click_at(item.center());
     }
 
+    /// Wait for a backup's contents to be listed.
+    fn finish_reading(&mut self) {
+        for _ in 0..500 {
+            self.settle();
+            if self.app.inspecting.is_none() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the backup was never read");
+    }
+
     fn finish_job(&mut self) {
         let start = Instant::now();
         while self.app.active_job.is_some() {
@@ -380,7 +392,6 @@ fn backup_choices_save_on_their_own() {
     h.click("Advanced");
     h.toggle("Faster small files");
     h.toggle("Skip files that can't be read");
-    h.toggle("Follow .gitignore");
     h.type_into("BackItUp Backup", "Renamed");
     let before = h.time_text();
     h.type_into(&before, "21:30");
@@ -389,11 +400,15 @@ fn backup_choices_save_on_their_own() {
     assert_eq!(config.backup.compression, CompressionLevel::High);
     assert!(config.backup.allow_file_preload);
     assert!(config.backup.skip_files_on_error);
-    assert!(config.backup.respect_gitignore);
     assert_eq!(config.backup.on_disk_full, DiskFullPolicy::DeleteOldest);
     assert_eq!(config.backup.archive_name, "Renamed");
     assert_eq!(config.schedule.time_minutes, 21 * 60 + 30);
     assert!(!config.schedule.enabled);
+
+    h.open("Files");
+    h.click("Excluded (0)");
+    h.toggle("Follow .gitignore");
+    assert!(h.config().backup.respect_gitignore);
 }
 
 #[test]
@@ -474,6 +489,7 @@ fn backup_then_history_then_restore() {
     h.open("Tools");
     h.click("Use latest backup");
     assert_eq!(h.app.archive_path_draft, archive.to_string_lossy());
+    h.finish_reading();
     assert!(h.app.archive_info.is_some());
     h.click("Check for damage");
     h.finish_job();
@@ -553,9 +569,8 @@ fn second_copy_folder_connects_copies_and_disconnects() {
     assert!(h.sees("Copy latest now"), "folder was not saved");
     h.toggle("Check each copy");
     h.finish_job();
-    // The choice at the top is the first "Folder" on the page.
-    h.click("Folder");
-    assert!(h.config().upload.auto_upload);
+    h.toggle("Copy every backup here");
+    assert!(h.config().upload.copies_to("local-folder"));
 
     h.open("Home");
     h.click("Back up now");

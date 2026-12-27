@@ -59,7 +59,8 @@ Only what needs real Windows. Use a small test folder.
 
 ### Right-click menu
 On Windows 11 the entries are under "Show more options".
-- [ ] Include, exclude, compress and decompress work with several items selected.
+- [ ] One "BackItUp" entry opens a submenu; "Extract here" shows only for archives.
+- [ ] Include, exclude, compress and extract work with several items selected.
 - [ ] Uninstalling removes the entries.
 
 ### Google Drive

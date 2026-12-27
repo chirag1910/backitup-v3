@@ -99,6 +99,11 @@ impl CancelFlag {
         Self::default()
     }
 
+    /// A flag that follows a switch owned by someone else.
+    pub fn linked(switch: Arc<AtomicBool>) -> Self {
+        Self(switch)
+    }
+
     pub fn cancel(&self) {
         self.0.store(true, Ordering::SeqCst);
     }

@@ -1,6 +1,7 @@
 //! Everything on screen: the window frame and the seven pages.
 //! docs/DESIGN.md says where each control belongs and how it looks.
 
+use super::probe::{PathState, Probe};
 use super::*;
 use crate::widgets::{
     button, button_width, icon_button, input_with_button, lerp_color, page_header, progress_bar,
@@ -113,6 +114,8 @@ impl BackitupApp {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     ui.add_space(((room - width) / 2.0).floor());
                     ui.vertical(|ui| {
+                        // The zero above only centres the column; don't pass it on.
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         ui.set_width(width);
                         ui.add_space(PAD + (1.0 - eased) * 8.0);
                         ui.multiply_opacity(eased.max(0.05));
@@ -220,22 +223,7 @@ impl BackitupApp {
 
         let maximized = ctx.input(|input| input.viewport().maximized.unwrap_or(false));
         let caption = |ui: &mut Ui, index: f32, name: &str, hover_fill: Color32| {
-            let area = Rect::from_min_size(
-                egui::pos2(rect.right() - 46.0 * (index + 1.0), rect.top()),
-                Vec2::new(46.0, rect.height()),
-            );
-            let response = ui.interact(area, Id::new(("backitup-caption", name)), Sense::click());
-            let t = ui.ctx().animate_bool_with_time(
-                response.id.with("hover"),
-                response.hovered(),
-                0.12,
-            );
-            painter.rect_filled(
-                area,
-                CornerRadius::ZERO,
-                lerp_color(Color32::TRANSPARENT, hover_fill, t),
-            );
-            (area.center(), response)
+            caption_button(ui, rect, index, name, hover_fill)
         };
         let (at, close) = caption(ui, 0.0, "close", Color32::from_rgb(196, 43, 28));
         let color = if close.hovered() {
@@ -422,22 +410,25 @@ impl BackitupApp {
                 return;
             }
         };
-        let size = JOB_SIZE + Vec2::splat(2.0 * JOB_MARGIN as f32);
+        let size = JOB_SIZE + Vec2::splat(2.0 * JOB_MARGIN as f32) + Vec2::new(0.0, TITLEBAR);
         let mut builder = egui::ViewportBuilder::default()
             .with_title(format!("{title} - BackItUp"))
             .with_inner_size(size)
+            .with_decorations(false)
+            .with_transparent(true)
             .with_resizable(false)
             .with_maximize_button(false);
         if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
             builder = builder.with_icon(icon);
         }
-        // An opaque background: this window has no backdrop material behind it.
-        let fill = p.popup.to_opaque();
+        let fill = p.bg;
+        self.style_popup(&format!("{title} - BackItUp"));
 
         let dark = self.applied_theme == ThemePreference::Dark;
         let retheme = self.job_theme != Some(dark);
         self.job_theme = Some(dark);
         let mut actions = JobActions::default();
+        let logo = self.logo.id();
         ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("backitup-job"),
             builder,
@@ -465,10 +456,21 @@ impl BackitupApp {
                     };
                     ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(theme));
                 }
-                CentralPanel::default().frame(frame).show(ctx, |ui| {
-                    job_body(ui, p, &running, &self.finished, &mut actions)
-                });
-                if ctx.input(|input| input.viewport().close_requested()) {
+                let mut close = false;
+                CentralPanel::default()
+                    .frame(Frame::new().fill(fill))
+                    .show(ctx, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        close = job_titlebar(ui, p, logo);
+                        paint_sheet(ui, p);
+                        Frame::new()
+                            .inner_margin(Margin::same(JOB_MARGIN))
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 8.0;
+                                job_body(ui, p, &running, &self.finished, &mut actions)
+                            });
+                    });
+                if close || ctx.input(|input| input.viewport().close_requested()) {
                     if running.is_some() {
                         // The job carries on; the window stays in the taskbar.
                         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -597,6 +599,10 @@ impl BackitupApp {
                 "Reset",
             ),
         };
+        if matches!(action, ConfirmAction::Quit) {
+            let answer = self.quit_window(ctx, p, title, &message, yes);
+            return self.answer_confirm(ctx, action, answer);
+        }
         egui::Area::new(Id::new("backitup-confirm-scrim"))
             .order(Order::Foreground)
             .fixed_pos(ctx.screen_rect().min)
@@ -608,8 +614,7 @@ impl BackitupApp {
                     Color32::from_black_alpha((140.0 * shown) as u8),
                 );
             });
-        let mut close = false;
-        let mut confirm = false;
+        let mut answer = None;
         egui::Area::new(Id::new("backitup-confirm"))
             .order(Order::Foreground)
             .anchor(Align2::CENTER_CENTER, Vec2::new(0.0, (1.0 - shown) * 8.0))
@@ -621,36 +626,97 @@ impl BackitupApp {
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::same(24))
                     .shadow(p.shadow)
-                    .show(ui, |ui| {
-                        ui.set_width(360.0);
-                        ui.spacing_mut().item_spacing.y = 8.0;
-                        ui.label(
-                            RichText::new(title)
-                                .font(theme::semibold(16.0))
-                                .color(p.text),
-                        );
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(message)
-                                    .font(theme::regular(13.0))
-                                    .color(p.text_muted),
-                            )
-                            .wrap(),
-                        );
-                        ui.add_space(8.0);
-                        right_panel(ui, CONTROL, Align::Center, |ui| {
-                            confirm = button(ui, p, yes, None, ButtonKind::Danger, true).clicked();
-                            close = button(ui, p, "Cancel", None, ButtonKind::Secondary, true)
-                                .clicked();
+                    .show(ui, |ui| answer = confirm_body(ui, p, title, &message, yes));
+            });
+        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            answer = answer.or(Some(false));
+        }
+        self.answer_confirm(ctx, action, answer);
+    }
+
+    fn answer_confirm(&mut self, ctx: &Context, action: ConfirmAction, answer: Option<bool>) {
+        if let Some(yes) = answer {
+            self.confirm = None;
+            if yes {
+                self.confirm_action(ctx, action);
+            }
+        }
+    }
+
+    fn style_popup(&mut self, title: &str) {
+        let Some(window) = crate::platform::own_window(title) else {
+            return;
+        };
+        let dark = self.applied_theme == ThemePreference::Dark;
+        let material = self.snapshot.config.general.window_material;
+        let wanted = (window, dark, material);
+        if !self.styled.contains(&wanted) {
+            self.styled.retain(|(other, ..)| *other != window);
+            self.styled.push(wanted);
+            crate::platform::style_small_window(window, material, dark);
+        }
+    }
+
+    fn quit_window(
+        &mut self,
+        ctx: &Context,
+        p: &Palette,
+        title: &str,
+        message: &str,
+        yes: &str,
+    ) -> Option<bool> {
+        let size = Vec2::new(408.0, TITLEBAR + 2.0 * JOB_MARGIN as f32 + 96.0);
+        let mut builder = egui::ViewportBuilder::default()
+            .with_title("Quit BackItUp")
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_inner_size(size)
+            .with_resizable(false)
+            .with_always_on_top();
+        if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
+            builder = builder.with_icon(icon);
+        }
+        let fill = p.bg;
+        self.style_popup("Quit BackItUp");
+        let logo = self.logo.id();
+        let mut answer = None;
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("backitup-quit"),
+            builder,
+            |ctx, class| {
+                let body = Frame::new()
+                    .fill(fill)
+                    .inner_margin(Margin::same(JOB_MARGIN));
+                if class == egui::ViewportClass::Embedded {
+                    egui::Window::new("quit")
+                        .title_bar(false)
+                        .resizable(false)
+                        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                        .frame(body)
+                        .show(ctx, |ui| answer = confirm_body(ui, p, title, message, yes));
+                    return;
+                }
+                let mut close = false;
+                CentralPanel::default()
+                    .frame(Frame::new().fill(fill))
+                    .show(ctx, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        close = job_titlebar(ui, p, logo);
+                        paint_sheet(ui, p);
+                        body.show(ui, |ui| {
+                            answer = confirm_body(ui, p, title, message, yes);
                         });
                     });
-            });
-        if confirm {
-            self.confirm = None;
-            self.confirm_action(ctx, action);
-        } else if close || ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
-            self.confirm = None;
-        }
+                if close
+                    || ctx.input(|input| {
+                        input.viewport().close_requested() || input.key_pressed(egui::Key::Escape)
+                    })
+                {
+                    answer = Some(false);
+                }
+            },
+        );
+        answer
     }
 
     fn last_success(&self) -> Option<&backitup_store::BackupRun> {
@@ -741,11 +807,14 @@ impl BackitupApp {
         } else {
             "Off".to_string()
         };
-        let copy = match (&config.upload.auto_upload, &config.upload.connector_id) {
-            (true, Some(id)) if id == LOCAL => "A folder".to_string(),
-            (true, Some(id)) if id == DRIVE => "Google Drive".to_string(),
-            _ => "Off".to_string(),
-        };
+        let folder = config.upload.copies_to(LOCAL);
+        let copy = match (folder, config.upload.copies_to(DRIVE)) {
+            (true, true) => "A folder and Google Drive",
+            (true, false) => "A folder",
+            (false, true) => "Google Drive",
+            (false, false) => "Off",
+        }
+        .to_string();
         let files = if sources == 0 {
             "Nothing yet".to_string()
         } else {
@@ -881,12 +950,13 @@ impl BackitupApp {
                 }
                 for source in &self.snapshot.sources {
                     let path = Path::new(source);
-                    let icon = if path.is_dir() {
+                    let state = self.probe.state(path);
+                    let icon = if state == Some(PathState::Folder) {
                         Icon::Folder
                     } else {
                         Icon::File
                     };
-                    let (detail, color) = if path.exists() {
+                    let (detail, color) = if state != Some(PathState::Missing) {
                         let parent = path.parent().map(|v| v.to_string_lossy().to_string());
                         (parent.unwrap_or_default(), p.text_faint)
                     } else {
@@ -924,6 +994,15 @@ impl BackitupApp {
                         || (field.lost_focus()
                             && ui.input(|input| input.key_pressed(egui::Key::Enter)));
                 });
+                card.row(
+                    ui,
+                    "Follow .gitignore",
+                    "Leaves out what your code projects ignore.",
+                    40.0,
+                    |ui| {
+                        toggle_switch(ui, p, &mut self.backup_draft.respect_gitignore, true);
+                    },
+                );
                 for pattern in &self.snapshot.exclusions {
                     card.item(
                         ui,
@@ -1185,15 +1264,6 @@ impl BackitupApp {
                 );
                 card.row(
                     ui,
-                    "Follow .gitignore",
-                    "Leaves out what your code projects ignore.",
-                    40.0,
-                    |ui| {
-                        toggle_switch(ui, p, &mut self.backup_draft.respect_gitignore, true);
-                    },
-                );
-                card.row(
-                    ui,
                     "Faster small files",
                     "Uses more memory while backing up.",
                     40.0,
@@ -1281,47 +1351,6 @@ impl BackitupApp {
         let local = views.iter().find(|view| view.descriptor.id == LOCAL);
         let drive = views.iter().find(|view| view.descriptor.id == DRIVE);
         let local_on = self.connected(LOCAL);
-        let drive_on = self.connected(DRIVE);
-
-        let mut choice = match (
-            self.upload_draft.auto_upload,
-            self.upload_draft.connector_id.as_deref(),
-        ) {
-            (true, Some(LOCAL)) => 1,
-            (true, Some(DRIVE)) => 2,
-            _ => 0,
-        };
-        let mut chose = false;
-        section(ui, p, "", |ui, card| {
-            card.row(
-                ui,
-                "After each backup, copy it to",
-                "Set up a destination below to choose it.",
-                288.0,
-                |ui| {
-                    chose = segmented(
-                        ui,
-                        p,
-                        &["Nowhere", "Folder", "Google Drive"],
-                        &mut choice,
-                        idle,
-                    );
-                },
-            );
-        });
-        if chose {
-            match choice {
-                1 if !local_on => self.toast(ToastKind::Info, "Choose a folder below first."),
-                2 if !drive_on => self.toast(ToastKind::Info, "Connect Google Drive below first."),
-                _ => {
-                    self.upload_draft.auto_upload = choice > 0;
-                    if choice > 0 {
-                        self.upload_draft.connector_id =
-                            Some([LOCAL, DRIVE][choice - 1].to_string());
-                    }
-                }
-            }
-        }
 
         let mut connect_folder = false;
         let mut choose = false;
@@ -1384,6 +1413,7 @@ impl BackitupApp {
                     &mut copy_to,
                     &mut disconnect,
                 );
+                copy_switch(ui, p, card, &mut self.upload_draft, LOCAL, idle);
             }
         });
 
@@ -1404,6 +1434,7 @@ impl BackitupApp {
                     &mut copy_to,
                     &mut disconnect,
                 );
+                copy_switch(ui, p, card, &mut self.upload_draft, DRIVE, idle);
             } else if self.drive_ready() {
                 let width = button_width(ui, "Connect", Some(Icon::External));
                 card.row(
@@ -1640,7 +1671,13 @@ impl BackitupApp {
                     inspect = true;
                 }
             });
-            if let Some(info) = &self.archive_info {
+            let reading = matches!(
+                &self.inspecting,
+                Some((path, _)) if path == self.archive_path_draft.trim()
+            );
+            if reading {
+                card.row(ui, "Contents", "Reading the backup...", 0.0, |_| {});
+            } else if let Some(info) = &self.archive_info {
                 let detail = format!(
                     "{}  ·  {} unpacked",
                     plural(info.files as usize, "file"),
@@ -1818,6 +1855,7 @@ impl BackitupApp {
                 p,
                 card,
                 &self.compress_items,
+                &mut self.probe,
                 "Add what you want in one archive.",
                 &mut remove,
             );
@@ -1896,6 +1934,7 @@ impl BackitupApp {
                 p,
                 card,
                 &self.extract_items,
+                &mut self.probe,
                 "Each archive is extracted into a new folder beside it.",
                 &mut remove,
             );
@@ -2293,11 +2332,29 @@ fn destination_actions(
     );
 }
 
+/// Each destination has its own switch, so several can be on at once.
+fn copy_switch(
+    ui: &mut Ui,
+    p: &Palette,
+    card: &mut Card,
+    upload: &mut UploadConfig,
+    id: &str,
+    idle: bool,
+) {
+    let mut on = upload.copies_to(id);
+    card.row(ui, "Copy every backup here", "", 40.0, |ui| {
+        if toggle_switch(ui, p, &mut on, idle).changed() {
+            upload.set_copy(id, on);
+        }
+    });
+}
+
 fn picked_items(
     ui: &mut Ui,
     p: &Palette,
     card: &mut Card,
     items: &[PathBuf],
+    probe: &mut Probe,
     hint: &str,
     remove: &mut Option<PathBuf>,
 ) {
@@ -2312,7 +2369,7 @@ fn picked_items(
     }
     for item in items {
         let full = item.to_string_lossy();
-        let icon = if item.is_dir() {
+        let icon = if probe.state(item) == Some(PathState::Folder) {
             Icon::Folder
         } else {
             Icon::File
@@ -2414,6 +2471,120 @@ struct JobActions {
     done: bool,
     show: Option<PathBuf>,
     open: Option<PathBuf>,
+}
+
+/// A question with its two answers. `Some(true)` for yes.
+fn confirm_body(ui: &mut Ui, p: &Palette, title: &str, message: &str, yes: &str) -> Option<bool> {
+    ui.set_width(360.0);
+    ui.spacing_mut().item_spacing.y = 8.0;
+    ui.label(
+        RichText::new(title)
+            .font(theme::semibold(16.0))
+            .color(p.text),
+    );
+    ui.add(
+        egui::Label::new(
+            RichText::new(message)
+                .font(theme::regular(13.0))
+                .color(p.text_muted),
+        )
+        .wrap(),
+    );
+    ui.add_space(8.0);
+    let mut answer = None;
+    right_panel(ui, CONTROL, Align::Center, |ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        if button(ui, p, yes, None, ButtonKind::Danger, true).clicked() {
+            answer = Some(true);
+        }
+        if button(ui, p, "Cancel", None, ButtonKind::Secondary, true).clicked() {
+            answer = Some(false);
+        }
+    });
+    answer
+}
+
+/// A window button in our own title bar, counted from the right.
+fn caption_button(
+    ui: &mut Ui,
+    bar: Rect,
+    index: f32,
+    name: &str,
+    hover_fill: Color32,
+) -> (egui::Pos2, egui::Response) {
+    let area = Rect::from_min_size(
+        egui::pos2(bar.right() - 46.0 * (index + 1.0), bar.top()),
+        Vec2::new(46.0, bar.height()),
+    );
+    let response = ui.interact(area, Id::new(("backitup-caption", name)), Sense::click());
+    let t = ui
+        .ctx()
+        .animate_bool_with_time(response.id.with("hover"), response.hovered(), 0.12);
+    ui.painter().rect_filled(
+        area,
+        CornerRadius::ZERO,
+        lerp_color(Color32::TRANSPARENT, hover_fill, t),
+    );
+    (area.center(), response)
+}
+
+/// The main window's title bar, for the smaller windows. True to close.
+fn job_titlebar(ui: &mut Ui, p: &Palette, logo: egui::TextureId) -> bool {
+    let (bar, drag) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), TITLEBAR),
+        Sense::click_and_drag(),
+    );
+    let (at, close) = caption_button(ui, bar, 0.0, "close", Color32::from_rgb(196, 43, 28));
+    let close_color = if close.hovered() {
+        Color32::WHITE
+    } else {
+        p.text_muted
+    };
+    let (min_at, minimize) = caption_button(ui, bar, 1.0, "minimize", p.surface_hover);
+    let painter = ui.painter();
+    paint_icon(
+        painter,
+        Icon::X,
+        Rect::from_center_size(at, Vec2::splat(15.0)),
+        close_color,
+    );
+    painter.line_segment(
+        [min_at + Vec2::new(-5.0, 0.0), min_at + Vec2::new(5.0, 0.0)],
+        Stroke::new(1.0_f32, p.text_muted),
+    );
+    let mark = Rect::from_min_size(
+        egui::pos2(bar.left() + JOB_MARGIN as f32, bar.center().y - 8.0),
+        Vec2::splat(16.0),
+    );
+    painter.image(
+        logo,
+        mark,
+        Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+        Color32::WHITE,
+    );
+    painter.text(
+        egui::pos2(mark.right() + 8.0, bar.center().y),
+        Align2::LEFT_CENTER,
+        "BackItUp",
+        theme::medium(12.5),
+        p.text,
+    );
+    if minimize.clicked() {
+        ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true));
+    } else if drag.drag_started_by(PointerButton::Primary) {
+        ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+    }
+    close.clicked()
+}
+
+/// The surface under a smaller window's title bar.
+fn paint_sheet(ui: &mut Ui, p: &Palette) {
+    let sheet = ui.available_rect_before_wrap();
+    ui.painter().rect_filled(sheet, CornerRadius::ZERO, p.panel);
+    ui.painter().line_segment(
+        [sheet.left_top(), sheet.right_top()],
+        Stroke::new(1.0_f32, p.border),
+    );
 }
 
 fn job_body(

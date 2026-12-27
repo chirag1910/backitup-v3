@@ -31,10 +31,11 @@ pub struct ShellRequest {
 }
 
 /// Registry verb key names. `IInitializeCommand` reports them back to us.
-pub const VERB_ADD_INCLUSION: &str = "BackItUp.AddToInclusion";
-pub const VERB_ADD_EXCLUSION: &str = "BackItUp.AddToExclusion";
-pub const VERB_COMPRESS: &str = "BackItUp.Compress";
-pub const VERB_DECOMPRESS: &str = "BackItUp.Decompress";
+/// Windows lists a submenu in key name order, hence the numbers.
+pub const VERB_ADD_INCLUSION: &str = "BackItUp.1.AddToInclusion";
+pub const VERB_ADD_EXCLUSION: &str = "BackItUp.2.AddToExclusion";
+pub const VERB_COMPRESS: &str = "BackItUp.3.Compress";
+pub const VERB_DECOMPRESS: &str = "BackItUp.4.Decompress";
 
 const CLSID_TEXT: &str = "{7C3B9E52-4A1D-4F6B-9B2E-8D51C0A7E3F4}";
 const SPOOL_DIR: &str = "shell-requests";
@@ -176,7 +177,7 @@ mod tests {
             Some(ShellAction::AddExclusion)
         );
         assert_eq!(
-            action_for_verb("backitup.compress"),
+            action_for_verb("backitup.3.compress"),
             Some(ShellAction::Compress)
         );
         assert_eq!(

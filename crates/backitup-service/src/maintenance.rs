@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const ERROR_LOG_FILE: &str = "error.log";
-const ERROR_LOG_LIMIT: u64 = 1024 * 1024;
+const LOG_LIMIT: u64 = 1024 * 1024;
 
 pub fn error_log_path(data_dir: &Path) -> PathBuf {
     data_dir.join(ERROR_LOG_FILE)
@@ -18,15 +18,20 @@ pub fn error_log_path(data_dir: &Path) -> PathBuf {
 /// Append one line to the error log. Best effort: logging never fails a job.
 /// One previous file is kept once the log passes 1 MB.
 pub fn append_error(data_dir: &Path, context: &str, message: &str) {
+    append_log(data_dir, ERROR_LOG_FILE, &format!("{context}: {message}"));
+}
+
+/// Append one line to a log in the data folder, keeping it from growing forever.
+pub fn append_log(data_dir: &Path, name: &str, message: &str) {
     let _ = fs::create_dir_all(data_dir);
-    let path = error_log_path(data_dir);
-    if fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > ERROR_LOG_LIMIT {
-        let _ = fs::rename(&path, data_dir.join("error.log.old"));
+    let path = data_dir.join(name);
+    if fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > LOG_LIMIT {
+        let _ = fs::rename(&path, data_dir.join(format!("{name}.old")));
     }
     if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
         let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
         let line = message.split_whitespace().collect::<Vec<_>>().join(" ");
-        let _ = writeln!(file, "[{now}] {context}: {line}");
+        let _ = writeln!(file, "[{now}] {line}");
     }
 }
 
@@ -181,7 +186,7 @@ mod tests {
         assert!(fs::read_to_string(&log)
             .unwrap()
             .contains("backup: first line"));
-        fs::write(&log, vec![b'x'; ERROR_LOG_LIMIT as usize + 1]).unwrap();
+        fs::write(&log, vec![b'x'; LOG_LIMIT as usize + 1]).unwrap();
         append_error(dir.path(), "backup", "second");
         assert!(dir.path().join("error.log.old").is_file());
         assert!(fs::read_to_string(&log).unwrap().contains("second"));

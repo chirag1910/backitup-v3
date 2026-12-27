@@ -436,7 +436,7 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "backitup-app"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "backitup-connectors",
  "backitup-core",
@@ -458,7 +458,7 @@ dependencies = [
 
 [[package]]
 name = "backitup-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "backitup-app",
  "backitup-connectors",
@@ -476,7 +476,7 @@ dependencies = [
 
 [[package]]
 name = "backitup-connectors"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "backitup-core",
  "base64 0.22.1",
@@ -495,15 +495,16 @@ dependencies = [
 
 [[package]]
 name = "backitup-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
+ "serde_json",
  "thiserror 2.0.24",
 ]
 
 [[package]]
 name = "backitup-engine"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "backitup-core",
  "chrono",
@@ -521,7 +522,7 @@ dependencies = [
 
 [[package]]
 name = "backitup-service"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "age",
  "backitup-connectors",
@@ -541,7 +542,7 @@ dependencies = [
 
 [[package]]
 name = "backitup-shell"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -551,7 +552,7 @@ dependencies = [
 
 [[package]]
 name = "backitup-store"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "backitup-core",
  "rusqlite",

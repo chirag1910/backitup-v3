@@ -98,20 +98,17 @@ fn apply_dwm_material(hwnd: isize, material: WindowMaterial, dark: bool) -> bool
 /// buttons behind ours. Dropping the system menu style removes them. The window
 /// library puts the style back after some state changes, so check every frame.
 pub fn hide_system_buttons(frame: &eframe::Frame) {
+    if let Some(hwnd) = window_of(frame) {
+        remove_system_menu(hwnd);
+    }
+}
+
+fn remove_system_menu(hwnd: isize) {
     #[cfg(windows)]
     {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-
         const GWL_STYLE: i32 = -16;
         const WS_SYSMENU: isize = 0x0008_0000;
-        let Ok(handle) = frame.window_handle() else {
-            return;
-        };
-        let RawWindowHandle::Win32(win32) = handle.as_raw() else {
-            return;
-        };
-        let hwnd = win32.hwnd.get();
-        // SAFETY: `hwnd` is the live window that owns this frame.
+        // SAFETY: `hwnd` is a live window of this process.
         unsafe {
             let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
             if style & WS_SYSMENU != 0 {
@@ -121,8 +118,56 @@ pub fn hide_system_buttons(frame: &eframe::Frame) {
     }
     #[cfg(not(windows))]
     {
-        let _ = frame;
+        let _ = hwnd;
     }
+}
+
+/// One of this program's smaller windows, found by its title. The window
+/// library gives no handle for them.
+pub fn own_window(title: &str) -> Option<isize> {
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn FindWindowExW(
+                parent: isize,
+                after: isize,
+                class: *const u16,
+                title: *const u16,
+            ) -> isize;
+            fn GetWindowThreadProcessId(window: isize, process: *mut u32) -> u32;
+        }
+        let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+        let mut window = 0;
+        loop {
+            // SAFETY: the title is NUL-terminated and outlives both calls.
+            let mut process = 0;
+            unsafe {
+                window = FindWindowExW(0, window, std::ptr::null(), title.as_ptr());
+                if window == 0 {
+                    return None;
+                }
+                GetWindowThreadProcessId(window, &mut process);
+            }
+            if process == std::process::id() {
+                return Some(window);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = title;
+        None
+    }
+}
+
+/// The main window's corners and backdrop, for a smaller window.
+pub fn style_small_window(hwnd: isize, material: WindowMaterial, dark: bool) {
+    #[cfg(windows)]
+    apply_dwm_material(hwnd, material, dark);
+    #[cfg(not(windows))]
+    let _ = (material, dark);
+    remove_system_menu(hwnd);
 }
 
 /// Puts the window away in the notification area and brings it back.

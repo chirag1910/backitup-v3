@@ -106,24 +106,16 @@ impl BackupProgress {
         if self.phase == BackupPhase::Completed || self.phase == BackupPhase::Finalizing {
             return 1.0;
         }
-        let by_bytes = if self.bytes_total > 0 {
-            self.bytes_done as f64 / self.bytes_total as f64
+        // By amount of data: a tiny file is not half the job because there are two.
+        let (done, total) = if self.bytes_total > 0 {
+            (self.bytes_done, self.bytes_total)
         } else {
-            0.0
+            (self.files_done, self.files_total)
         };
-        let by_files = if self.files_total > 0 {
-            self.files_done as f64 / self.files_total as f64
-        } else {
-            0.0
-        };
-        let value = if self.bytes_total > 0 && self.files_total > 0 {
-            (by_bytes + by_files) / 2.0
-        } else if self.bytes_total > 0 {
-            by_bytes
-        } else {
-            by_files
-        };
-        value.clamp(0.0, 1.0) as f32
+        if total == 0 {
+            return 0.0;
+        }
+        (done as f64 / total as f64).clamp(0.0, 1.0) as f32
     }
 }
 

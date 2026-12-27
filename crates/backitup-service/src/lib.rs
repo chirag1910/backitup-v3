@@ -137,7 +137,8 @@ pub struct BackupJobResult {
     pub status: RunStatus,
     pub archive_path: Option<PathBuf>,
     pub error: Option<String>,
-    pub transfer: Option<TransferRecord>,
+    /// One per destination that was tried.
+    pub transfers: Vec<TransferRecord>,
     pub upload_error: Option<String>,
     pub hook_errors: Vec<String>,
     /// Non-fatal issues such as failure to delete an expired snapshot. The
@@ -549,6 +550,7 @@ impl AppService {
                 .allow_file_preload
                 .then(|| PreloadConfig::from_gb(config.backup.preload_cache_gb)),
         };
+        remove_stale_partials(&config.backup.save_location, &config.backup.archive_name);
         let control = control.unwrap_or_else(|| Arc::new(JobControl::new()));
         let started = Instant::now();
         let mut warnings = Vec::new();
@@ -656,37 +658,55 @@ impl AppService {
                 .unwrap_or(0),
         });
 
-        let mut transfer = None;
-        let mut upload_error = None;
+        let mut transfers = Vec::new();
+        let mut upload_errors = Vec::new();
         if status == RunStatus::Success && config.upload.auto_upload {
-            match config.upload.connector_id.clone() {
-                None => {
-                    upload_error =
-                        Some("Auto-upload is enabled, but no upload connector is selected.".into());
+            let ids = &config.upload.connector_ids;
+            if ids.is_empty() {
+                upload_errors.push(
+                    "Auto-upload is enabled, but no upload connector is selected.".to_string(),
+                );
+            }
+            // Cancel also stops the copying that follows the backup.
+            let cancel = CancelFlag::linked(control.cancel_switch());
+            for connector_id in ids {
+                if cancel.is_cancelled() {
+                    upload_errors.push("Copying was cancelled.".to_string());
+                    break;
                 }
-                Some(connector_id) => match self.run_upload_internal(
-                    connector_id,
+                // With several destinations, say which one failed.
+                let place = match self.registry.get(connector_id) {
+                    Some(connector) if ids.len() > 1 => {
+                        format!("{}: ", connector.descriptor().name)
+                    }
+                    _ => String::new(),
+                };
+                match self.run_upload_internal(
+                    connector_id.clone(),
                     Some(run_id),
                     archive_result_path.clone(),
                     &config,
                     events,
-                    CancelFlag::new(),
+                    cancel.clone(),
                 ) {
                     Ok(result) => {
-                        if result.status != RunStatus::Success {
-                            upload_error = result.error.clone();
+                        if let Some(error) =
+                            result.error.filter(|_| result.status != RunStatus::Success)
+                        {
+                            upload_errors.push(format!("{place}{error}"));
                         }
-                        transfer = Some(result.transfer);
+                        transfers.push(result.transfer);
                     }
                     Err(err) => {
-                        upload_error = Some(err.to_string());
+                        upload_errors.push(format!("{place}{err}"));
                         let _ = events.send(JobEvent::Info(format!(
-                            "Automatic upload could not start: {err}"
+                            "Automatic upload could not start: {place}{err}"
                         )));
                     }
-                },
+                }
             }
         }
+        let upload_error = (!upload_errors.is_empty()).then(|| upload_errors.join("; "));
         Ok(BackupJobResult {
             run_id,
             status,
@@ -696,7 +716,7 @@ impl AppService {
                 None
             },
             error,
-            transfer,
+            transfers,
             upload_error,
             hook_errors,
             warnings,
@@ -768,7 +788,7 @@ impl AppService {
         config.validate()?;
         let connector_id = connector_id
             .map(str::to_string)
-            .or_else(|| config.upload.connector_id.clone())
+            .or_else(|| config.upload.connector_ids.first().cloned())
             .ok_or_else(|| {
                 ServiceError::Config(
                     "Choose an upload connector in Settings or pass --connector.".into(),
@@ -1296,6 +1316,32 @@ fn run_archive_once(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Delete half-written backups left by a job that was killed. Only old ones:
+/// a recent one may belong to a backup that is running right now.
+fn remove_stale_partials(folder: &Path, archive_name: &str) {
+    const STALE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+    let prefix = format!(".~{archive_name}");
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let ours = name.starts_with(&prefix)
+            && [".zip", ".zst", ".age"]
+                .iter()
+                .any(|end| name.ends_with(end));
+        let old = entry
+            .metadata()
+            .and_then(|found| found.modified())
+            .ok()
+            .and_then(|time| time.elapsed().ok())
+            .is_some_and(|age| age > STALE);
+        if ours && old {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 fn run_archive_with_policy(
     config: &AppConfig,
     plan: &BackupPlan,
@@ -1661,5 +1707,32 @@ mod data_folder_tests {
         adopt_earlier_data(&old, &new);
         assert_eq!(std::fs::read(new.join("backitup.db")).unwrap(), b"first");
         assert!(old.join("backitup.db").is_file());
+    }
+}
+
+#[cfg(test)]
+mod partial_file_tests {
+    use super::*;
+
+    #[test]
+    fn only_old_partial_backups_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let make = |name: &str, hours_old: u64| {
+            let file = std::fs::File::create(dir.path().join(name)).unwrap();
+            let age = std::time::Duration::from_secs(hours_old * 60 * 60);
+            file.set_modified(std::time::SystemTime::now() - age)
+                .unwrap();
+        };
+        make(".~Mine 2026.tar.zst", 48);
+        make(".~Mine.zip", 1);
+        make("Mine.tar.zst", 48);
+        make(".~Other.zip", 48);
+        remove_stale_partials(dir.path(), "Mine");
+        let mut left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        left.sort();
+        assert_eq!(left, [".~Mine.zip", ".~Other.zip", "Mine.tar.zst"]);
     }
 }

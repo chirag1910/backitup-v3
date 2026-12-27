@@ -437,7 +437,8 @@ impl Read for ChunkReader<'_, '_> {
         if self.position >= self.filled {
             self.control
                 .checkpoint()
-                .map_err(|_| io::Error::new(io::ErrorKind::Interrupted, "backup cancelled"))?;
+                // Not `Interrupted`: copy loops retry that one forever.
+                .map_err(|_| io::Error::other("backup cancelled"))?;
             self.filled = self.file.read(&mut self.buffer)?;
             self.position = 0;
             if self.filled == 0 {
@@ -565,4 +566,31 @@ fn write_tar_zst(
         .map_err(|err| EngineError::Io(err.into_error()))?;
     file.sync_all()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod cancel_tests {
+    use super::*;
+
+    #[test]
+    fn a_cancelled_read_ends_the_copy_instead_of_retrying() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.bin");
+        fs::write(&path, vec![7u8; 1024]).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let control = JobControl::new();
+            control.cancel();
+            let mut reader = ChunkReader {
+                file: File::open(path).unwrap(),
+                buffer: vec![0u8; 64],
+                position: 0,
+                filled: 0,
+                control: &control,
+                on_bytes: &mut |_| {},
+            };
+            let _ = tx.send(io::copy(&mut reader, &mut io::sink()).is_err());
+        });
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok(true));
+    }
 }
