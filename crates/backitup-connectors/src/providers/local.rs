@@ -84,7 +84,7 @@ impl Connector for LocalFolderConnector {
     fn descriptor(&self) -> ConnectorDescriptor {
         ConnectorDescriptor {
             id: LOCAL_FOLDER_ID,
-            name: "Local folder or NAS",
+            name: "Folder",
             tagline: "Second copy on another disk, network share or NAS.",
             description: "Copies each finished archive using an atomic replacement. Optional read-back verifies its SHA-256 checksum.",
             icon: ConnectorIcon::LocalFolder,

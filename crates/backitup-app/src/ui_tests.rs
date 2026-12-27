@@ -1,0 +1,669 @@
+//! Drives the real window code without a window: synthetic mouse and keyboard
+//! input goes in, the painted shapes come out. Everything uses a temporary data
+//! folder and an in-memory password vault.
+//!
+//! Not clicked here, because they would open Windows dialogs or change the real
+//! PC: "Choose" and "Add" buttons, "Open" buttons, the daily backup switch,
+//! "Check now" and the tray.
+
+use super::*;
+use backitup_connectors::MemoryVault;
+use eframe::egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Shape};
+
+struct Harness {
+    ctx: Context,
+    app: BackitupApp,
+    frame: eframe::Frame,
+    size: Vec2,
+    texts: Vec<(String, Rect)>,
+    rects: Vec<Rect>,
+    knobs: Vec<Pos2>,
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+}
+
+fn collect(shape: &Shape, clip: Rect, h: &mut Harness) {
+    match shape {
+        Shape::Vec(list) => list.iter().for_each(|s| collect(s, clip, h)),
+        Shape::Text(text) => {
+            let rect = shape.visual_bounding_rect();
+            if clip.intersects(rect) {
+                h.texts.push((text.galley.text().to_string(), rect));
+            }
+        }
+        Shape::Rect(rect) if clip.intersects(rect.rect) => h.rects.push(rect.rect),
+        Shape::Circle(circle) if (circle.radius - 8.2).abs() < 0.01 => h.knobs.push(circle.center),
+        _ => {}
+    }
+}
+
+impl Harness {
+    fn new() -> Self {
+        Self::sized(1240.0, 2600.0)
+    }
+
+    fn sized(width: f32, height: f32) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let root = PathBuf::from(root.to_string_lossy().trim_start_matches(r"\\?\"));
+        let service =
+            AppService::with_vault(root.join("data"), Arc::new(MemoryVault::new())).unwrap();
+        let mut config = service.load_config().unwrap();
+        config.general.check_updates = false;
+        config.general.allow_notifications = false;
+        config.backup.save_location = root.join("out");
+        service.save_config(&config).unwrap();
+        fs::create_dir_all(root.join("out")).unwrap();
+        fs::create_dir_all(root.join("files")).unwrap();
+        fs::write(root.join("files").join("a.txt"), b"first file").unwrap();
+        fs::write(root.join("files").join("b.tmp"), b"second file").unwrap();
+
+        let ctx = Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let app = BackitupApp::new(&cc, service);
+        let mut h = Self {
+            ctx,
+            app,
+            frame: eframe::Frame::_new_kittest(),
+            size: Vec2::new(width, height),
+            texts: Vec::new(),
+            rects: Vec::new(),
+            knobs: Vec::new(),
+            _dir: dir,
+            root,
+        };
+        h.settle();
+        h
+    }
+
+    fn run(&mut self, events: Vec<Event>) {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+            events,
+            ..Default::default()
+        };
+        let (app, frame) = (&mut self.app, &mut self.frame);
+        let output = self
+            .ctx
+            .run(input, |ctx| eframe::App::update(app, ctx, frame));
+        self.texts.clear();
+        self.rects.clear();
+        self.knobs.clear();
+        for clipped in &output.shapes {
+            collect(&clipped.shape, clipped.clip_rect, self);
+        }
+    }
+
+    fn settle(&mut self) {
+        for _ in 0..20 {
+            self.run(Vec::new());
+        }
+    }
+
+    fn click_at(&mut self, pos: Pos2) {
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        self.run(vec![Event::PointerMoved(pos)]);
+        self.run(vec![button(true)]);
+        self.run(vec![button(false)]);
+        self.settle();
+    }
+
+    fn find(&self, label: &str) -> Vec<Rect> {
+        self.texts
+            .iter()
+            .filter(|(text, _)| text == label)
+            .map(|(_, rect)| *rect)
+            .collect()
+    }
+
+    fn sees(&self, part: &str) -> bool {
+        self.texts.iter().any(|(text, _)| text.contains(part))
+    }
+
+    /// Click the `nth` place the label is painted (top to bottom).
+    fn click_nth(&mut self, label: &str, nth: usize) {
+        let mut found = self.find(label);
+        found.sort_by(|a, b| a.min.y.total_cmp(&b.min.y));
+        let rect = *found
+            .get(nth)
+            .unwrap_or_else(|| panic!("no '{label}' #{nth} on screen"));
+        self.click_at(rect.center());
+    }
+
+    fn click(&mut self, label: &str) {
+        self.click_nth(label, 0);
+    }
+
+    fn click_last(&mut self, label: &str) {
+        let count = self.find(label).len();
+        self.click_nth(label, count.saturating_sub(1));
+    }
+
+    /// Flip the switch that sits on the same row as `label`.
+    fn toggle(&mut self, label: &str) {
+        let row = self
+            .find(label)
+            .first()
+            .copied()
+            .unwrap_or_else(|| panic!("no '{label}'"));
+        let knob = self
+            .knobs
+            .iter()
+            .filter(|knob| knob.x > row.right() && (knob.y - row.center().y).abs() < 30.0)
+            .min_by(|a, b| (a.x - row.right()).total_cmp(&(b.x - row.right())))
+            .copied()
+            .unwrap_or_else(|| panic!("no switch beside '{label}'"));
+        self.click_at(knob);
+    }
+
+    fn press(&mut self, key: Key) {
+        self.run(vec![Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]);
+    }
+
+    /// Replace the contents of the text box that shows `current` (value or
+    /// hint), then leave the box.
+    fn type_into(&mut self, current: &str, value: &str) {
+        self.click_last(current);
+        let select_all = Event::Key {
+            key: Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        };
+        self.run(vec![select_all]);
+        self.run(vec![Event::Text(value.to_string())]);
+        self.press(Key::Enter);
+        self.settle();
+    }
+
+    /// Open a page from the sidebar.
+    fn open(&mut self, page: &str) {
+        let item = self
+            .find(page)
+            .into_iter()
+            .find(|rect| rect.left() < 200.0)
+            .unwrap_or_else(|| panic!("no '{page}' in the sidebar"));
+        self.click_at(item.center());
+    }
+
+    fn finish_job(&mut self) {
+        let start = Instant::now();
+        while self.app.active_job.is_some() {
+            std::thread::sleep(Duration::from_millis(10));
+            self.run(Vec::new());
+            assert!(start.elapsed() < Duration::from_secs(60), "job never ended");
+        }
+        self.settle();
+    }
+
+    /// Read the result on the progress screen, then close it.
+    fn done(&mut self, title: &str) {
+        assert!(self.sees(title), "no result '{title}'");
+        self.click("Done");
+        assert!(self.find("Done").is_empty(), "the progress screen stayed");
+    }
+
+    /// The daily backup time as the field shows it.
+    fn time_text(&self) -> String {
+        self.app.schedule_time_draft.clone()
+    }
+
+    fn config(&self) -> backitup_core::AppConfig {
+        self.app.service.load_config().unwrap()
+    }
+
+    fn add_files_source(&mut self) {
+        let files = self.root.join("files");
+        self.app
+            .service
+            .add_source(&files.to_string_lossy())
+            .unwrap();
+        self.app.reload().unwrap();
+        self.settle();
+    }
+
+    /// Nothing clashes, overlaps or leaves the page column.
+    fn assert_layout(&self, page: &str) {
+        for (index, (text, rect)) in self.texts.iter().enumerate() {
+            assert!(
+                !text.contains("use of widget ID") && !text.contains("use of ID"),
+                "{page}: widget ID clash: {text}"
+            );
+            assert!(
+                rect.right() <= self.size.x + 0.5,
+                "{page}: '{text}' runs off the window"
+            );
+            for (other, area) in &self.texts[index + 1..] {
+                let both = rect.intersect(*area);
+                assert!(
+                    both.width() <= 1.0 || both.height() <= 1.0,
+                    "{page}: '{text}' overlaps '{other}'"
+                );
+            }
+            for word in [
+                "SQLite",
+                "OAuth",
+                "Credential",
+                "invalid input",
+                "configuration:",
+                "CLI",
+                "SHA-",
+                "Scheduler",
+                "schtasks",
+                "PKCE",
+                "--",
+            ] {
+                assert!(!text.contains(word), "{page}: internal wording: {text}");
+            }
+        }
+        for rect in &self.rects {
+            if rect.left() > 225.0 && rect.width() > 60.0 && rect.width() < 900.0 {
+                assert!(
+                    rect.right() <= self.size.x - 20.0,
+                    "{page}: a box reaches the window edge: {rect:?}"
+                );
+            }
+        }
+    }
+}
+
+const PAGES: [&str; 7] = [
+    "Home",
+    "Files",
+    "Backup",
+    "Destinations",
+    "Tools",
+    "History",
+    "Settings",
+];
+
+#[test]
+fn every_page_lays_out_in_every_state() {
+    for (width, height) in [(1030.0, 690.0), (1240.0, 2600.0), (1900.0, 1000.0)] {
+        for collapsed in [false, true] {
+            let mut h = Harness::sized(width, height);
+            h.add_files_source();
+            h.app.service.add_exclusion("*.tmp").unwrap();
+            h.app.reload().unwrap();
+            h.app.spawn_backup();
+            h.finish_job();
+            h.app.finished = None;
+            h.app.toasts.clear();
+            h.app.sidebar_collapsed = collapsed;
+            h.app.backup_advanced = true;
+            h.app.copy_advanced = true;
+            h.app.use_latest_backup_for_test();
+            h.app.toasts.clear();
+            for page in [
+                Page::Home,
+                Page::Files,
+                Page::Backup,
+                Page::Destinations,
+                Page::Tools,
+                Page::History,
+                Page::Settings,
+            ] {
+                let tabs = match page {
+                    Page::Files => 2,
+                    Page::Tools => 3,
+                    _ => 1,
+                };
+                for tab in 0..tabs {
+                    h.app.page = page;
+                    h.app.sources_tab = tab.min(1);
+                    h.app.tool_tab = tab;
+                    h.settle();
+                    h.assert_layout(&format!(
+                        "{} tab {tab} at {width}, collapsed {collapsed}",
+                        page.title()
+                    ));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_sidebar_opens_every_page() {
+    let mut h = Harness::new();
+    for page in PAGES {
+        h.open(page);
+        assert_eq!(h.app.page.title(), page);
+    }
+}
+
+#[test]
+fn theme_window_style_and_notifications_are_saved() {
+    let mut h = Harness::new();
+    h.open("Settings");
+    for (label, material) in [
+        ("Acrylic", WindowMaterial::Acrylic),
+        ("Glass", WindowMaterial::Glass),
+        ("Mica", WindowMaterial::Mica),
+    ] {
+        h.click(label);
+        assert_eq!(h.config().general.window_material, material);
+    }
+    h.click("Light");
+    assert_eq!(h.config().general.theme, ThemePreference::Light);
+    h.click("Dark");
+    assert_eq!(h.config().general.theme, ThemePreference::Dark);
+    h.toggle("Show notifications");
+    assert!(h.config().general.allow_notifications);
+    h.toggle("Show notifications");
+    assert!(!h.config().general.allow_notifications);
+    h.toggle("Close after compressing or extracting");
+    assert!(h.config().general.close_after_archive_task);
+    h.toggle("Check when BackItUp starts");
+    assert!(h.config().general.check_updates);
+}
+
+#[test]
+fn backup_choices_save_on_their_own() {
+    let mut h = Harness::new();
+    h.open("Backup");
+    h.click("TAR.ZST");
+    h.click("High");
+    h.click("Delete oldest");
+    h.click("Advanced");
+    h.toggle("Faster small files");
+    h.toggle("Skip files that can't be read");
+    h.toggle("Follow .gitignore");
+    h.type_into("BackItUp Backup", "Renamed");
+    let before = h.time_text();
+    h.type_into(&before, "21:30");
+    let config = h.config();
+    assert_eq!(config.backup.format, ArchiveFormat::TarZst);
+    assert_eq!(config.backup.compression, CompressionLevel::High);
+    assert!(config.backup.allow_file_preload);
+    assert!(config.backup.skip_files_on_error);
+    assert!(config.backup.respect_gitignore);
+    assert_eq!(config.backup.on_disk_full, DiskFullPolicy::DeleteOldest);
+    assert_eq!(config.backup.archive_name, "Renamed");
+    assert_eq!(config.schedule.time_minutes, 21 * 60 + 30);
+    assert!(!config.schedule.enabled);
+}
+
+#[test]
+fn a_bad_value_is_reported_and_not_saved() {
+    let mut h = Harness::new();
+    h.open("Backup");
+    let saved = h.config().backup.save_location;
+    let shown = saved.to_string_lossy().to_string();
+    h.app.save_location_draft.clear();
+    h.settle();
+    assert!(h.sees("Not saved"));
+    assert_eq!(h.config().backup.save_location, saved);
+    h.type_into("Where backups are saved", &shown);
+    assert!(!h.sees("Not saved"));
+    let before = h.time_text();
+    h.type_into(&before, "99:00");
+    assert_eq!(h.time_text(), before);
+}
+
+#[test]
+fn changes_made_elsewhere_are_not_written_back() {
+    let mut h = Harness::new();
+    let mut config = h.config();
+    config.backup.archive_name = "From the command line".into();
+    h.app.service.save_config(&config).unwrap();
+    h.app.reload().unwrap();
+    h.settle();
+    assert_eq!(h.config().backup.archive_name, "From the command line");
+    assert_eq!(h.app.backup_draft.archive_name, "From the command line");
+}
+
+#[test]
+fn included_and_excluded_are_separate_tabs() {
+    let mut h = Harness::new();
+    h.add_files_source();
+    h.open("Files");
+    assert!(h.sees("Add folder"));
+    h.click("Excluded (0)");
+    assert!(!h.sees("Add folder"));
+    h.type_into("A name such as node_modules or *.tmp", "*.tmp");
+    assert_eq!(h.app.snapshot.exclusions, ["*.tmp"]);
+    h.click("Remove all");
+    h.click("Cancel");
+    assert_eq!(h.app.snapshot.exclusions.len(), 1);
+    h.click("Remove all");
+    h.click_last("Remove all");
+    assert!(h.app.snapshot.exclusions.is_empty());
+    h.click("Included (1)");
+    h.click("Remove all");
+    h.click_last("Remove all");
+    assert!(h.app.snapshot.sources.is_empty());
+    assert!(h.sees("Nothing to back up yet"));
+    h.open("Home");
+    assert!(h.sees("Choose what to back up"));
+}
+
+#[test]
+fn backup_then_history_then_restore() {
+    let mut h = Harness::new();
+    h.add_files_source();
+    h.click("Back up now");
+    h.finish_job();
+    h.done("Backup finished");
+    assert!(h.sees("Your files are backed up"));
+    let archive = h.root.join("out").join("BackItUp Backup.zip");
+    assert!(archive.is_file());
+
+    h.open("History");
+    assert!(!h.sees("No backups to show"));
+    h.click("Failed");
+    assert!(h.sees("No backups to show"));
+    h.click("Succeeded");
+    assert!(!h.sees("No backups to show"));
+    h.click("All");
+    h.click("Copies");
+    assert!(h.sees("No copies to show"));
+
+    h.open("Tools");
+    h.click("Use latest backup");
+    assert_eq!(h.app.archive_path_draft, archive.to_string_lossy());
+    assert!(h.app.archive_info.is_some());
+    h.click("Check for damage");
+    h.finish_job();
+    h.done("No damage found");
+    let restored = h.root.join("restored");
+    h.app.restore_dest_draft = restored.to_string_lossy().to_string();
+    h.settle();
+    h.click("Restore files");
+    h.finish_job();
+    h.done("Restore finished");
+    assert_eq!(
+        fs::read(restored.join("files").join("a.txt")).unwrap(),
+        b"first file"
+    );
+
+    h.open("History");
+    h.click("Backups");
+    h.click("Clear history");
+    h.click_last("Clear history");
+    assert!(h.app.snapshot.backups.is_empty());
+}
+
+#[test]
+fn compress_and_extract() {
+    let mut h = Harness::new();
+    h.open("Tools");
+    h.click("Compress");
+    h.app.add_compress_items(vec![h.root.join("files")]);
+    h.settle();
+    h.click("Clear list");
+    assert!(h.app.compress_items.is_empty());
+
+    // Compressing asks where to save, so the archive is made without the dialog.
+    let archive = h.root.join("out").join("made.zip");
+    let (events, _keep) = mpsc::channel();
+    h.app
+        .service
+        .quick_archive(
+            &[h.root.join("files")],
+            &archive,
+            ArchiveFormat::Zip,
+            CompressionLevel::Fast,
+            false,
+            &events,
+            Arc::new(JobControl::new()),
+        )
+        .unwrap();
+    h.click("Extract");
+    h.app.extract_items.push(archive.clone());
+    h.settle();
+    let before = fs::read_dir(h.root.join("out")).unwrap().count();
+    h.click_last("Extract");
+    h.finish_job();
+    h.done("Extraction finished");
+    let after = fs::read_dir(h.root.join("out")).unwrap().count();
+    assert_eq!(after, before + 1, "extracting adds one folder");
+    assert!(h.app.extract_items.is_empty());
+}
+
+#[test]
+fn second_copy_folder_connects_copies_and_disconnects() {
+    let mut h = Harness::new();
+    h.add_files_source();
+    let second = h.root.join("second");
+    let hint = r"For example E:\Backups or \\server\backups";
+    h.open("Destinations");
+
+    let same = h.root.join("out").to_string_lossy().to_string();
+    h.type_into(hint, &same);
+    h.finish_job();
+    assert!(h.sees("other than the one"), "same folder was accepted");
+    assert!(!h.sees("Copy latest now"));
+    h.app.toasts.clear();
+
+    h.type_into(&same, &second.to_string_lossy());
+    h.finish_job();
+    assert!(h.sees("Copy latest now"), "folder was not saved");
+    h.toggle("Check each copy");
+    h.finish_job();
+    // The choice at the top is the first "Folder" on the page.
+    h.click("Folder");
+    assert!(h.config().upload.auto_upload);
+
+    h.open("Home");
+    h.click("Back up now");
+    h.finish_job();
+    h.done("Backup finished");
+    let copy = second.join("BackItUp Backup.zip");
+    assert!(copy.is_file(), "the backup was not copied");
+
+    fs::remove_file(&copy).unwrap();
+    h.open("Destinations");
+    h.click("Copy latest now");
+    h.finish_job();
+    h.done("Copy finished");
+    assert!(copy.is_file());
+    h.open("History");
+    h.click("Copies");
+    assert!(!h.sees("No copies to show"));
+
+    h.open("Destinations");
+    h.click("Disconnect");
+    h.click_last("Disconnect");
+    assert!(!h.sees("Copy latest now"));
+    assert!(!h.config().upload.auto_upload);
+
+    let value = second.to_string_lossy().to_string();
+    h.type_into(&value, &value);
+    h.finish_job();
+    assert!(h.sees("Copy latest now"), "could not connect again");
+    fs::remove_file(&copy).unwrap();
+    h.app.toasts.clear();
+    h.click("Copy latest now");
+    h.finish_job();
+    assert!(copy.is_file(), "still switched off after connecting again");
+}
+
+#[test]
+fn google_drive_asks_for_nothing_technical() {
+    let mut h = Harness::new();
+    h.open("Destinations");
+    assert!(!h.sees("client") && !h.sees("secret"));
+    assert!(h.sees("Connect your Google account") || h.sees("Add key file"));
+}
+
+#[test]
+fn password_and_reset() {
+    let mut h = Harness::new();
+    h.add_files_source();
+    h.open("Backup");
+    h.toggle("Protect with a password");
+    assert!(h.sees("Save a password below"));
+    h.type_into("Type a password", "correct horse");
+    h.click("Save password");
+    assert!(h.app.service.has_archive_password().unwrap());
+    h.click("Remove");
+    assert!(!h.app.service.has_archive_password().unwrap());
+    h.open("Settings");
+    h.click("Light");
+    h.click("Reset");
+    h.click_last("Reset");
+    assert_eq!(h.config().general.theme, ThemePreference::Dark);
+    assert!(!h.config().backup.encrypt);
+    assert_eq!(h.app.snapshot.sources.len(), 1, "reset keeps sources");
+}
+
+#[test]
+fn the_sidebar_narrows_to_icons_and_returns() {
+    let mut h = Harness::new();
+    let toggle = Pos2::new(28.0, 20.0);
+    h.click_at(toggle);
+    assert!(h.app.sidebar_collapsed);
+    assert!(h.find("Destinations").is_empty());
+    // Icons stay where they were, so a page is still one click away.
+    h.click_at(Pos2::new(28.0, 40.0 + 4.0 + 36.0 + 16.0));
+    assert!(h.app.page == Page::Files);
+    h.click_at(toggle);
+    assert!(!h.app.sidebar_collapsed);
+    assert!(!h.find("Destinations").is_empty());
+}
+
+#[test]
+fn the_progress_screen_keeps_one_size() {
+    let mut h = Harness::new();
+    h.add_files_source();
+    let card = |h: &Harness| {
+        h.rects
+            .iter()
+            .find(|rect| (rect.width() - 456.0).abs() < 4.0)
+            .map(|rect| rect.size())
+            .expect("no progress screen")
+    };
+    h.app.spawn_backup();
+    h.run(Vec::new());
+    h.run(Vec::new());
+    assert!(h.sees("Pause") && h.sees("Cancel"));
+    let running = card(&h);
+    h.finish_job();
+    assert_eq!(card(&h), running, "the size changed when the job ended");
+    h.done("Backup finished");
+
+    // Extracting from Explorer needs no file dialog, unlike compressing.
+    h.app.shell_queue.push_back(backitup_shell::ShellRequest {
+        id: "1".into(),
+        action: backitup_shell::ShellAction::Decompress,
+        paths: vec![h.root.join("out").join("BackItUp Backup.zip")],
+        created_at_ms: 0,
+    });
+    h.run(Vec::new());
+    h.finish_job();
+    assert_eq!(card(&h), running);
+    h.done("Extraction finished");
+}

@@ -32,6 +32,27 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Non-secret Google Drive configuration. OAuth test overrides are optional
 /// fields used only by the integration tests and self-hosted mock servers.
+/// The Google app this build was made with, so signing in is one click. The
+/// values come from the build environment and are never in the repository.
+fn bundled_client() -> Option<(&'static str, &'static str)> {
+    // Tests must behave the same with or without a key on this PC, and must
+    // never start a real sign-in.
+    if cfg!(test) {
+        return None;
+    }
+    match (
+        option_env!("BACKITUP_GOOGLE_CLIENT_ID"),
+        option_env!("BACKITUP_GOOGLE_CLIENT_SECRET"),
+    ) {
+        (Some(id), Some(secret)) if !id.is_empty() && !secret.is_empty() => Some((id, secret)),
+        _ => None,
+    }
+}
+
+pub fn google_has_bundled_client() -> bool {
+    bundled_client().is_some()
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct GoogleSettings {
@@ -332,7 +353,7 @@ impl GoogleDriveConnector {
             return ConnectorStatus {
                 configured: false,
                 connected: false,
-                detail: "Add a Google OAuth desktop client to connect.".into(),
+                detail: "Not connected".into(),
             };
         }
         match self.load_secret() {
@@ -683,11 +704,12 @@ impl GoogleDriveConnector {
         progress: &mut dyn FnMut(AuthEvent),
         open_browser_fn: &mut dyn FnMut(&str) -> Result<(), ConnectorError>,
     ) -> Result<serde_json::Value, ConnectorError> {
-        let parsed = parse_settings(settings)?;
+        let mut parsed = parse_settings(settings)?;
         if parsed.client_id.trim().is_empty() {
-            return Err(ConnectorError::Config(
-                "Google OAuth client ID is required".into(),
-            ));
+            let (id, _) = bundled_client().ok_or_else(|| {
+                ConnectorError::Config("Google OAuth client ID is required".into())
+            })?;
+            parsed.client_id = id.to_string();
         }
         let existing = self.load_secret()?;
         let transient_secret = settings
@@ -710,6 +732,11 @@ impl GoogleDriveConnector {
             .client_secret
             .clone()
             .filter(|value| !value.trim().is_empty())
+            .or_else(|| {
+                bundled_client()
+                    .filter(|(id, _)| *id == parsed.client_id.trim())
+                    .map(|(_, secret)| secret.to_string())
+            })
             .ok_or_else(|| {
                 ConnectorError::Config(
                     "Google OAuth client secret is required. Enter it or import the desktop client JSON."

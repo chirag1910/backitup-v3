@@ -27,7 +27,7 @@ The installer is not code-signed, so Windows SmartScreen may warn you the first 
 
 ## Use the app
 
-Open BackItUp from the Start menu. Add files on **Sources**, choose where to save on **Backup plan**, then press **Run backup now**.
+Open BackItUp from the Start menu. Add files on **Files**, choose where to save on **Backup**, then press **Back up now**. Closing the window keeps BackItUp in the tray.
 
 ## Use the command line
 
@@ -97,7 +97,7 @@ OneDrive and Dropbox are listed in the app but are not built yet.
 
 ## Where data is kept
 
-Settings and history are in a SQLite file at `%LOCALAPPDATA%\BackItUp\data`. Passwords and tokens are in Windows Credential Manager, not in that file.
+Settings and history are in a SQLite file at `%LOCALAPPDATA%\BackItUp-v3\data`. Passwords and tokens are in Windows Credential Manager, not in that file.
 
 To keep the data somewhere else, set `BACKITUP_DATA_DIR`, or put a file named `backitup-data-dir.txt` next to the exe containing the folder path.
 

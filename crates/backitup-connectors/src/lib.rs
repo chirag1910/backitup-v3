@@ -11,7 +11,7 @@ mod types;
 mod vault;
 
 pub use error::ConnectorError;
-pub use providers::{GoogleDriveConnector, LocalFolderConnector};
+pub use providers::{google_has_bundled_client, GoogleDriveConnector, LocalFolderConnector};
 pub use registry::ConnectorRegistry;
 pub use types::{
     AuthEvent, CancelFlag, Connector, ConnectorDescriptor, ConnectorIcon, ConnectorStatus,

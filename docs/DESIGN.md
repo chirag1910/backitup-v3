@@ -1,0 +1,64 @@
+# Design
+
+Read this before changing anything on screen.
+
+## Structure
+
+Each thing is set in exactly one place.
+
+| Page | Holds |
+| --- | --- |
+| Home | Is my data safe, "Back up now", the last few runs |
+| Files | Tabs: Included, Excluded |
+| Backup | How a backup is made: Save to, Schedule, Archive, Protection, Advanced |
+| Destinations | Where copies go after a backup: the one "copy after each backup" choice, Folder copy, Google Drive |
+| Tools | Tabs: Restore, Compress, Extract |
+| History | Backups and uploads |
+| Settings | The app itself: Appearance, General, Updates, Data |
+
+## Layout
+
+- Spacing uses only 4, 8, 12, 16 and 24.
+- Every page is one centred column, at most 780 wide, with 24 around it.
+- A page is: title (with at most one primary action on the right), optional tabs, then sections.
+- A section is a small heading above a card. 16 between sections, 8 between heading and card.
+- A card has 16 padding and rows split by a line. A card never sits inside a card.
+- A setting row is: name and one-line hint on the left, control on the right, centred on the row.
+- A text field sits under its name and fills the card. Buttons that belong to it sit to its right and end at the card's edge.
+
+## Finding your way
+
+These follow the Windows (Fluent) desktop guidance.
+
+- Sidebar items have an icon and a name. Narrowed, the name shows as a tooltip. Settings sits at the bottom.
+- The current page is marked in the sidebar and named in the page title, with the same word.
+- One icon means one thing. Never reuse a navigation icon for something else.
+- Text has four levels: page title 20, section heading 13 semibold, row name 14, hint 12 and muted.
+- One primary button per view, for the thing most people came to do.
+- Ask before anything that cannot be undone, and name the action on the button.
+
+## Long jobs and the tray
+
+- Backup, compress, extract, check and copy show progress in their own window of one fixed size. The main window stays usable.
+- Closing the progress window while it works only minimizes it.
+- Closing the main window keeps BackItUp in the tray. Exit in the tray menu ends it, and asks first if a job is running.
+
+## Controls
+
+- Height 32. Radius 6. Cards radius 8.
+- Button kinds: primary (one per view), secondary, quiet, danger. Icon and text are centred together.
+- Switches apply at once. Text fields apply when you leave them or press Enter. No "Save changes" buttons.
+
+## Colour and material
+
+Neutral greys, the Windows accent for the one thing to act on, and green, amber and red only for results. Acrylic, Mica and Glass change only the window and page washes.
+
+## Motion
+
+120 to 180 ms, ease out: hover, switches, the tab marker, the sidebar width, page changes and messages. Nothing loops.
+
+## Words
+
+- Say what it does for the person, not how it works. No SQLite, command line, OAuth, hashes, credential store or task scheduler.
+- Sentence case. No slogans. A hint is one short sentence, or nothing.
+- Errors say what happened and what to do next.

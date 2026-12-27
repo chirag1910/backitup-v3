@@ -123,28 +123,28 @@ pub enum ThemePreference {
     Light,
 }
 
-/// Window backdrop materials exposed by the desktop UI. These mirror the
-/// three RustyFiles materials we keep: a plain opaque surface, Windows 11
-/// Mica Alt, and a lighter glass-style surface.
+/// Window backdrop materials exposed by the desktop UI.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum WindowMaterial {
-    /// A plain opaque window (the safe fallback everywhere).
+    /// Windows 11 Mica: the desktop wallpaper, softly tinted. Settings saved
+    /// by earlier versions as `solid` or `mica-alt` load as this.
     #[default]
-    Solid,
-    /// Translucent Windows 11 Mica Alt backdrop where available.
-    MicaAlt,
-    /// Translucent glass-style backdrop; uses Acrylic/blur where available.
+    #[serde(alias = "solid", alias = "mica-alt")]
+    Mica,
+    /// Windows 11 Acrylic: a tinted blur of whatever is behind the window.
+    Acrylic,
+    /// The same blur with a much thinner tint, so more shows through.
     Glass,
 }
 
 impl WindowMaterial {
-    pub const ALL: [Self; 3] = [Self::Solid, Self::MicaAlt, Self::Glass];
+    pub const ALL: [Self; 3] = [Self::Acrylic, Self::Mica, Self::Glass];
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Solid => "Solid",
-            Self::MicaAlt => "Mica Alt",
+            Self::Mica => "Mica",
+            Self::Acrylic => "Acrylic",
             Self::Glass => "Glass",
         }
     }
@@ -254,7 +254,7 @@ impl Default for GeneralConfig {
     fn default() -> Self {
         Self {
             theme: ThemePreference::Dark,
-            window_material: WindowMaterial::Solid,
+            window_material: WindowMaterial::Mica,
             allow_notifications: true,
             close_after_archive_task: false,
             check_updates: true,
@@ -556,7 +556,7 @@ mod tests {
         assert_eq!(config.backup.on_disk_full, DiskFullPolicy::Fail);
         assert!(!config.backup.encrypt);
         assert!(config.general.allow_notifications);
-        assert_eq!(config.general.window_material, WindowMaterial::Solid);
+        assert_eq!(config.general.window_material, WindowMaterial::Mica);
         assert_eq!(config.archive_file_name(), "BackItUp Backup.zip");
     }
 
@@ -571,7 +571,7 @@ mod tests {
         assert!(config.validate().is_ok());
         assert_eq!(
             WindowMaterial::ALL.map(WindowMaterial::label),
-            ["Solid", "Mica Alt", "Glass"]
+            ["Acrylic", "Mica", "Glass"]
         );
         assert_eq!(
             DiskFullPolicy::ALL.map(DiskFullPolicy::label),

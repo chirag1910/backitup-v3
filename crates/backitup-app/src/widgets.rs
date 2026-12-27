@@ -1,17 +1,21 @@
+//! The controls every page is built from. docs/DESIGN.md is the rule book.
+
 use crate::icons::{paint_icon, Icon};
 use crate::theme::{self, Palette};
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, Frame, Margin, Response, RichText, Sense, Stroke,
-    StrokeKind, TextEdit, Ui, Vec2,
+    self, Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Layout, Margin, Rect, Response,
+    RichText, Sense, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, Vec2,
 };
+
+pub const CONTROL: f32 = 32.0;
+pub const HOVER_TIME: f32 = 0.14;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonKind {
     Primary,
     Secondary,
-    Ghost,
+    Quiet,
     Danger,
-    Link,
 }
 
 pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
@@ -21,7 +25,8 @@ pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
             .round()
             .clamp(0.0, 255.0) as u8
     };
-    Color32::from_rgba_unmultiplied(
+    // `Color32` channels are already premultiplied by alpha.
+    Color32::from_rgba_premultiplied(
         mix(a.r(), b.r()),
         mix(a.g(), b.g()),
         mix(a.b(), b.b()),
@@ -29,150 +34,47 @@ pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     )
 }
 
-pub fn card_frame(p: &Palette) -> Frame {
-    Frame::new()
-        .fill(p.surface)
-        .stroke(Stroke::new(1.0_f32, p.border))
-        .corner_radius(CornerRadius::same(16))
-        .inner_margin(Margin::same(18))
+fn radius() -> CornerRadius {
+    CornerRadius::same(6)
 }
 
-pub fn inset_frame(p: &Palette) -> Frame {
-    Frame::new()
-        .fill(p.surface_alt)
-        .stroke(Stroke::new(1.0_f32, p.border))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::same(14))
-}
-
-fn button_colors(
-    p: &Palette,
-    kind: ButtonKind,
-    hovered: bool,
-    pressed: bool,
-) -> (Color32, Color32, Option<Color32>) {
+fn button_colors(p: &Palette, kind: ButtonKind, hover: f32) -> (Color32, Color32, Color32) {
+    let none = Color32::TRANSPARENT;
     match kind {
-        ButtonKind::Primary => {
-            let fill = if pressed {
-                p.orange
-            } else if hovered {
-                p.orange_hover
-            } else {
-                p.orange
-            };
-            (fill, p.on_accent, None)
-        }
-        ButtonKind::Secondary => {
-            let fill = if pressed {
-                p.surface_active
-            } else if hovered {
-                p.surface_hover
-            } else {
-                p.surface
-            };
-            let border = if hovered { p.border_strong } else { p.border };
-            (fill, p.text, Some(border))
-        }
-        ButtonKind::Ghost => {
-            let fill = if hovered {
-                p.surface_hover
-            } else {
-                Color32::TRANSPARENT
-            };
-            (fill, if hovered { p.text } else { p.text_muted }, None)
-        }
-        ButtonKind::Danger => {
-            let fill = if hovered {
-                Color32::from_rgba_unmultiplied(p.danger.r(), p.danger.g(), p.danger.b(), 42)
-            } else {
-                p.danger_soft
-            };
-            let border =
-                Color32::from_rgba_unmultiplied(p.danger.r(), p.danger.g(), p.danger.b(), 90);
-            (fill, p.danger, Some(border))
-        }
-        ButtonKind::Link => {
-            let fill = if hovered {
-                p.surface_hover
-            } else {
-                Color32::TRANSPARENT
-            };
-            (fill, p.lavender, None)
-        }
+        ButtonKind::Primary => (
+            lerp_color(p.accent, p.accent_hover, hover),
+            p.on_accent,
+            none,
+        ),
+        ButtonKind::Secondary => (
+            lerp_color(p.surface, p.surface_hover, hover),
+            p.text,
+            lerp_color(p.border, p.border_strong, hover),
+        ),
+        ButtonKind::Quiet => (
+            lerp_color(none, p.surface_hover, hover),
+            lerp_color(p.text_muted, p.text, hover),
+            none,
+        ),
+        ButtonKind::Danger => (
+            lerp_color(p.danger_soft, theme::tint(p.danger, 46), hover),
+            p.danger,
+            theme::tint(p.danger, 80),
+        ),
     }
 }
 
-pub fn button_sized(
-    ui: &mut Ui,
-    p: &Palette,
-    label: &str,
-    icon: Option<Icon>,
-    kind: ButtonKind,
-    width: f32,
-    height: f32,
-    font_size: f32,
-    enabled: bool,
-) -> Response {
-    let font = theme::medium(font_size);
-    let text_width = ui
+/// How wide `button` will be, so a text field can take the rest of a row.
+pub fn button_width(ui: &Ui, label: &str, icon: Option<Icon>) -> f32 {
+    let text = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), font.clone(), p.text)
+        .layout_no_wrap(label.to_owned(), theme::medium(13.0), Color32::WHITE)
         .size()
         .x;
-    let icon_space = if icon.is_some() { 19.0 } else { 0.0 };
-    let desired_width = if width.is_finite() {
-        width
-    } else {
-        text_width + icon_space + 30.0
-    };
-    let sense = if enabled {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(desired_width, height), sense);
-    let hovered = enabled && response.hovered();
-    let pressed = enabled && response.is_pointer_button_down_on();
-    let (fill, mut text_color, border) = button_colors(p, kind, hovered, pressed);
-    if !enabled {
-        text_color = p.text_faint;
-    }
-    let corner = CornerRadius::same((height * 0.28).round().clamp(6.0, 12.0) as u8);
-    if fill.a() > 0 {
-        ui.painter().rect_filled(rect, corner, fill);
-    }
-    if let Some(border) = border {
-        let stroke_color = if enabled { border } else { p.border };
-        ui.painter().rect_stroke(
-            rect,
-            corner,
-            Stroke::new(1.0_f32, stroke_color),
-            StrokeKind::Inside,
-        );
-    }
-    let content_width = text_width + icon_space;
-    let start_x = rect.center().x - content_width / 2.0;
-    if let Some(icon) = icon {
-        let icon_rect = egui::Rect::from_center_size(
-            egui::pos2(start_x + 8.0, rect.center().y),
-            Vec2::splat((font_size + 3.0).min(18.0)),
-        );
-        paint_icon(ui.painter(), icon, icon_rect, text_color);
-    }
-    ui.painter().text(
-        egui::pos2(start_x + icon_space, rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        font,
-        text_color,
-    );
-    if enabled {
-        response.on_hover_cursor(egui::CursorIcon::PointingHand)
-    } else {
-        response
-    }
+    (text + if icon.is_some() { 24.0 } else { 0.0 } + 24.0).ceil()
 }
 
+/// Icon and label are centred together.
 pub fn button(
     ui: &mut Ui,
     p: &Palette,
@@ -181,52 +83,75 @@ pub fn button(
     kind: ButtonKind,
     enabled: bool,
 ) -> Response {
-    button_sized(ui, p, label, icon, kind, f32::INFINITY, 36.0, 13.5, enabled)
-}
-
-pub fn small_button(
-    ui: &mut Ui,
-    p: &Palette,
-    label: &str,
-    icon: Option<Icon>,
-    kind: ButtonKind,
-    enabled: bool,
-) -> Response {
-    button_sized(ui, p, label, icon, kind, f32::INFINITY, 30.0, 12.5, enabled)
-}
-
-pub fn button_full(
-    ui: &mut Ui,
-    p: &Palette,
-    label: &str,
-    icon: Option<Icon>,
-    kind: ButtonKind,
-    enabled: bool,
-) -> Response {
-    let width = ui.available_width();
-    button_sized(ui, p, label, icon, kind, width, 36.0, 13.5, enabled)
-}
-
-pub fn icon_button(ui: &mut Ui, p: &Palette, icon: Icon, tooltip: &str) -> Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
-    if response.hovered() {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(9), p.surface_hover);
-    }
-    let icon_color = if response.hovered() {
-        p.text
+    let width = button_width(ui, label, icon);
+    let sense = if enabled {
+        Sense::click()
     } else {
-        p.text_muted
+        Sense::hover()
     };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, CONTROL), sense);
+    let hover = ui.ctx().animate_bool_with_time(
+        response.id.with("hover"),
+        enabled && response.hovered(),
+        HOVER_TIME,
+    );
+    let (mut fill, mut color, border) = button_colors(p, kind, hover);
+    if !enabled {
+        color = p.text_faint;
+        if kind == ButtonKind::Primary {
+            fill = p.surface_active;
+        }
+    }
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius(), fill);
+    painter.rect_stroke(
+        rect,
+        radius(),
+        Stroke::new(1.0_f32, border),
+        StrokeKind::Inside,
+    );
+    let galley = painter.layout_no_wrap(label.to_owned(), theme::medium(13.0), color);
+    let icon_space = if icon.is_some() { 24.0 } else { 0.0 };
+    let left = rect.center().x - (galley.size().x + icon_space) / 2.0;
+    if let Some(icon) = icon {
+        let at = Rect::from_center_size(egui::pos2(left + 8.0, rect.center().y), Vec2::splat(16.0));
+        paint_icon(painter, icon, at, color);
+    }
+    let at = egui::pos2(left + icon_space, rect.center().y - galley.size().y / 2.0);
+    painter.galley(at, galley, color);
+    if enabled {
+        response.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
+pub fn icon_button(ui: &mut Ui, p: &Palette, icon: Icon, tooltip: &str, enabled: bool) -> Response {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(CONTROL), sense);
+    let hover = ui.ctx().animate_bool_with_time(
+        response.id.with("hover"),
+        enabled && response.hovered(),
+        HOVER_TIME,
+    );
+    ui.painter().rect_filled(
+        rect,
+        radius(),
+        lerp_color(Color32::TRANSPARENT, p.surface_hover, hover),
+    );
     paint_icon(
         ui.painter(),
         icon,
-        egui::Rect::from_center_size(rect.center(), Vec2::splat(17.0)),
-        icon_color,
+        Rect::from_center_size(rect.center(), Vec2::splat(16.0)),
+        lerp_color(p.text_muted, p.text, hover),
     );
     response
         .on_hover_text(tooltip)
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_cursor(CursorIcon::PointingHand)
 }
 
 pub fn text_input(
@@ -235,56 +160,61 @@ pub fn text_input(
     value: &mut String,
     hint: &str,
     width: f32,
-) -> Response {
-    text_input_ex(ui, p, value, hint, width, false)
-}
-
-pub fn password_input(
-    ui: &mut Ui,
-    p: &Palette,
-    value: &mut String,
-    hint: &str,
-    width: f32,
-) -> Response {
-    text_input_ex(ui, p, value, hint, width, true)
-}
-
-fn text_input_ex(
-    ui: &mut Ui,
-    p: &Palette,
-    value: &mut String,
-    hint: &str,
-    width: f32,
     password: bool,
 ) -> Response {
-    let outer_width = if width.is_finite() {
-        width
-    } else {
-        ui.available_width()
-    };
-    let response = Frame::new()
-        .fill(p.input_bg)
-        .stroke(Stroke::new(1.0_f32, p.border))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(12, 8))
-        .show(ui, |ui| {
-            ui.set_width((outer_width - 24.0).max(40.0));
-            ui.add(
-                TextEdit::singleline(value)
-                    .frame(false)
-                    .hint_text(
-                        RichText::new(hint)
-                            .color(p.text_faint)
-                            .font(theme::regular(13.5)),
-                    )
-                    .font(theme::regular(13.5))
-                    .text_color(p.text)
-                    .password(password)
-                    .desired_width(f32::INFINITY),
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width.max(48.0), CONTROL), Sense::hover());
+    ui.painter().rect_filled(rect, radius(), p.input_bg);
+    let mut inner = ui.new_child(
+        UiBuilder::new()
+            .max_rect(rect.shrink2(Vec2::new(10.0, 0.0)))
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    let response = inner.add(
+        TextEdit::singleline(value)
+            .frame(false)
+            .margin(Margin::ZERO)
+            .hint_text(
+                RichText::new(hint)
+                    .color(p.text_faint)
+                    .font(theme::regular(13.0)),
             )
-        })
-        .inner;
+            .font(theme::regular(13.0))
+            .text_color(p.text)
+            .password(password)
+            .desired_width(rect.width() - 20.0),
+    );
+    let border = if response.has_focus() {
+        p.accent
+    } else {
+        p.border
+    };
+    ui.painter().rect_stroke(
+        rect,
+        radius(),
+        Stroke::new(1.0_f32, border),
+        StrokeKind::Inside,
+    );
     response
+}
+
+/// A field with its button to the right; together they fill the row.
+pub fn input_with_button(
+    ui: &mut Ui,
+    p: &Palette,
+    value: &mut String,
+    hint: &str,
+    label: &str,
+    icon: Icon,
+    enabled: bool,
+) -> (Response, bool) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let width = ui.available_width() - button_width(ui, label, Some(icon)) - 8.0;
+        let field = text_input(ui, p, value, hint, width, false);
+        let clicked = button(ui, p, label, Some(icon), ButtonKind::Secondary, enabled).clicked();
+        (field, clicked)
+    })
+    .inner
 }
 
 pub fn toggle_switch(ui: &mut Ui, p: &Palette, on: &mut bool, enabled: bool) -> Response {
@@ -293,33 +223,33 @@ pub fn toggle_switch(ui: &mut Ui, p: &Palette, on: &mut bool, enabled: bool) -> 
     } else {
         Sense::hover()
     };
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(42.0, 24.0), sense);
-    let t = ui.ctx().animate_bool(response.id, *on);
-    let off_fill = p.surface_active;
-    let on_fill = p.orange;
-    let fill = lerp_color(off_fill, on_fill, if enabled { t } else { 0.0 });
-    ui.painter().rect_filled(rect, CornerRadius::same(12), fill);
-    let center_x = egui::lerp((rect.left() + 12.0)..=(rect.right() - 12.0), t);
+    let (rect, mut response) = ui.allocate_exact_size(Vec2::new(40.0, 22.0), sense);
+    if enabled && response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+        ui.ctx().request_repaint();
+    }
+    let t = ui.ctx().animate_bool_with_time(response.id, *on, 0.16);
+    let fill = lerp_color(p.surface_active, p.accent, if enabled { t } else { 0.0 });
+    ui.painter().rect_filled(rect, CornerRadius::same(11), fill);
+    let x = egui::lerp((rect.left() + 11.0)..=(rect.right() - 11.0), t);
     ui.painter().circle_filled(
-        egui::pos2(center_x, rect.center().y),
+        egui::pos2(x, rect.center().y),
         8.2,
         if enabled {
-            Color32::from_rgb(255, 250, 245)
+            lerp_color(p.text_muted, p.on_accent, t)
         } else {
             p.text_faint
         },
     );
-    if enabled && response.clicked() {
-        *on = !*on;
-        ui.ctx().request_repaint();
-    }
     if enabled {
-        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+        response.on_hover_cursor(CursorIcon::PointingHand)
     } else {
         response
     }
 }
 
+/// Fills the width it is given. The marker slides to the chosen option.
 pub fn segmented(
     ui: &mut Ui,
     p: &Palette,
@@ -328,173 +258,306 @@ pub fn segmented(
     enabled: bool,
 ) -> bool {
     let width = ui.available_width();
-    let height = 36.0;
-    let (rect, track) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-    let outer = CornerRadius::same(10);
-    ui.painter().rect_filled(rect, outer, p.surface_alt);
+    let (rect, track) = ui.allocate_exact_size(Vec2::new(width, CONTROL), Sense::hover());
+    ui.painter().rect_filled(rect, radius(), p.input_bg);
     ui.painter().rect_stroke(
         rect,
-        outer,
+        radius(),
         Stroke::new(1.0_f32, p.border),
         StrokeKind::Inside,
     );
-    let count = options.len().max(1) as f32;
-    let gap = 3.0;
-    let cell_width = (rect.width() - gap * 2.0) / count;
+    let inner = rect.shrink(3.0);
+    let cell_width = inner.width() / options.len().max(1) as f32;
+    let cell = |index: f32| {
+        Rect::from_min_size(
+            egui::pos2(inner.left() + index * cell_width, inner.top()),
+            Vec2::new(cell_width, inner.height()),
+        )
+    };
     let mut changed = false;
-    for (index, option) in options.iter().enumerate() {
-        let cell = egui::Rect::from_min_size(
-            egui::pos2(
-                rect.left() + gap + index as f32 * cell_width,
-                rect.top() + gap,
-            ),
-            Vec2::new(cell_width, rect.height() - gap * 2.0),
-        );
-        let response = ui.interact(
-            cell,
-            track.id.with(index),
-            if enabled {
+    let responses: Vec<Response> = (0..options.len())
+        .map(|index| {
+            let sense = if enabled {
                 Sense::click()
             } else {
                 Sense::hover()
-            },
-        );
-        let is_selected = *selected == index;
-        if is_selected {
-            ui.painter()
-                .rect_filled(cell, CornerRadius::same(8), p.surface_hover);
-            ui.painter().rect_stroke(
-                cell,
-                CornerRadius::same(8),
-                Stroke::new(1.0_f32, p.border_strong),
-                StrokeKind::Inside,
-            );
-        }
-        let color = if !enabled {
-            p.text_faint
-        } else if is_selected {
-            p.text
-        } else if response.hovered() {
-            p.text
-        } else {
-            p.text_muted
-        };
-        let font = if is_selected {
-            theme::medium(13.0)
-        } else {
-            theme::regular(13.0)
-        };
-        ui.painter()
-            .text(cell.center(), Align2::CENTER_CENTER, *option, font, color);
+            };
+            ui.interact(cell(index as f32), track.id.with(index), sense)
+        })
+        .collect();
+    for (index, response) in responses.iter().enumerate() {
         if enabled && response.clicked() && *selected != index {
             *selected = index;
             changed = true;
         }
     }
+    let at = ui
+        .ctx()
+        .animate_value_with_time(track.id.with("marker"), *selected as f32, 0.16);
+    if *selected < options.len() {
+        ui.painter()
+            .rect_filled(cell(at), CornerRadius::same(4), p.surface_active);
+    }
+    for (index, (option, response)) in options.iter().zip(responses).enumerate() {
+        let chosen = *selected == index;
+        let color = if !enabled {
+            p.text_faint
+        } else if chosen || response.hovered() {
+            p.text
+        } else {
+            p.text_muted
+        };
+        ui.painter().text(
+            cell(index as f32).center(),
+            Align2::CENTER_CENTER,
+            *option,
+            theme::medium(12.5),
+            color,
+        );
+        if enabled {
+            response.on_hover_cursor(CursorIcon::PointingHand);
+        }
+    }
     changed
 }
 
-pub fn progress_bar(
-    ui: &mut Ui,
-    p: &Palette,
-    fraction: f32,
-    height: f32,
-    color: Color32,
-) -> Response {
-    let width = ui.available_width();
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-    let radius = CornerRadius::same((height / 2.0).round().clamp(2.0, 200.0) as u8);
-    ui.painter().rect_filled(rect, radius, p.surface_active);
-    let fraction = fraction.clamp(0.0, 1.0);
-    if fraction > 0.0 {
-        let mut fill = rect;
-        fill.set_width((rect.width() * fraction).max(height).min(rect.width()));
-        ui.painter().rect_filled(fill, radius, color);
-    }
-    response
+pub fn progress_bar(ui: &mut Ui, p: &Palette, fraction: Option<f32>, color: Color32) {
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 4.0), Sense::hover());
+    let round = CornerRadius::same(2);
+    ui.painter().rect_filled(rect, round, p.surface_active);
+    let part = match fraction {
+        Some(fraction) => {
+            let shown =
+                ui.ctx()
+                    .animate_value_with_time(response.id, fraction.clamp(0.0, 1.0), 0.18);
+            Rect::from_min_size(rect.min, Vec2::new(rect.width() * shown, rect.height()))
+        }
+        // Length unknown: a short bar that travels while work goes on.
+        None => {
+            let time = ui.input(|input| input.time);
+            let start = ((time / 1.4).fract() as f32) * 1.3 - 0.3;
+            let left = rect.left() + rect.width() * start;
+            ui.ctx().request_repaint();
+            Rect::from_min_max(
+                egui::pos2(left, rect.top()),
+                egui::pos2(left + rect.width() * 0.3, rect.bottom()),
+            )
+            .intersect(rect)
+        }
+    };
+    ui.painter().rect_filled(part, round, color);
 }
 
-pub fn badge(ui: &mut Ui, _p: &Palette, text: &str, color: Color32, soft: Color32) -> Response {
-    Frame::new()
-        .fill(soft)
-        .corner_radius(CornerRadius::same(20))
-        .inner_margin(Margin::symmetric(9, 4))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).font(theme::medium(11.5)).color(color));
-        })
-        .response
-}
-
-pub fn divider(ui: &mut Ui, p: &Palette) {
-    ui.add_space(3.0);
+fn line(ui: &mut Ui, p: &Palette) {
+    ui.add_space(12.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
     ui.painter().rect_filled(rect, CornerRadius::ZERO, p.border);
-    ui.add_space(3.0);
+    ui.add_space(12.0);
 }
 
-pub fn soft_icon_tile(
+/// The inside of a card: rows with a line between them.
+pub struct Card<'a> {
+    p: &'a Palette,
+    empty: bool,
+}
+
+impl Card<'_> {
+    fn next(&mut self, ui: &mut Ui) {
+        if !self.empty {
+            line(ui, self.p);
+        }
+        self.empty = false;
+    }
+
+    /// Anything that fills the card's width.
+    pub fn block<R>(&mut self, ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+        self.next(ui);
+        add(ui)
+    }
+
+    /// A name with a control under it.
+    pub fn field<R>(&mut self, ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+        let p = self.p;
+        self.block(ui, |ui| {
+            ui.label(RichText::new(label).font(theme::medium(13.0)).color(p.text));
+            ui.add_space(8.0);
+            add(ui)
+        })
+    }
+
+    /// A name and hint on the left, a control on the right.
+    pub fn row<R>(
+        &mut self,
+        ui: &mut Ui,
+        title: &str,
+        hint: &str,
+        control_width: f32,
+        add: impl FnOnce(&mut Ui) -> R,
+    ) -> R {
+        self.next(ui);
+        entry(
+            ui,
+            self.p,
+            None,
+            title,
+            hint,
+            self.p.text_muted,
+            control_width,
+            add,
+        )
+    }
+
+    /// Like `row`, with an icon in front and one line per text.
+    #[allow(clippy::too_many_arguments)]
+    pub fn item<R>(
+        &mut self,
+        ui: &mut Ui,
+        icon: (Icon, Color32),
+        title: &str,
+        detail: &str,
+        detail_color: Color32,
+        control_width: f32,
+        add: impl FnOnce(&mut Ui) -> R,
+    ) -> R {
+        self.next(ui);
+        entry(
+            ui,
+            self.p,
+            Some(icon),
+            title,
+            detail,
+            detail_color,
+            control_width,
+            add,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn entry<R>(
     ui: &mut Ui,
     p: &Palette,
-    icon: Icon,
-    color: Color32,
-    soft: Color32,
-    size: f32,
-) -> Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same((size * 0.28) as u8), soft);
-    paint_icon(
-        ui.painter(),
-        icon,
-        egui::Rect::from_center_size(rect.center(), Vec2::splat(size * 0.5)),
-        color,
+    icon: Option<(Icon, Color32)>,
+    title: &str,
+    hint: &str,
+    hint_color: Color32,
+    control_width: f32,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let width = ui.available_width();
+    let indent = if icon.is_some() { 28.0 } else { 0.0 };
+    let text_width = (width - indent - control_width - 16.0).max(80.0);
+    let layout = |ui: &Ui, text: &str, font, color| {
+        let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, color, text_width);
+        // List entries stay one line each; settings may wrap their hint.
+        if icon.is_some() {
+            job.wrap.max_rows = 1;
+            job.wrap.break_anywhere = true;
+        }
+        ui.painter().layout_job(job)
+    };
+    let title = layout(ui, title, theme::medium(13.0), p.text);
+    let hint = (!hint.is_empty()).then(|| layout(ui, hint, theme::regular(12.0), hint_color));
+    let text_height = title.size().y + hint.as_ref().map_or(0.0, |h| h.size().y + 2.0);
+    let height = text_height.max(CONTROL);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let top = rect.center().y - text_height / 2.0;
+    let left = rect.left() + indent;
+    if let Some((icon, color)) = icon {
+        let at = Rect::from_center_size(
+            egui::pos2(rect.left() + 8.0, rect.center().y),
+            Vec2::splat(16.0),
+        );
+        paint_icon(ui.painter(), icon, at, color);
+    }
+    let title_height = title.size().y;
+    ui.painter().galley(egui::pos2(left, top), title, p.text);
+    if let Some(hint) = hint {
+        ui.painter()
+            .galley(egui::pos2(left, top + title_height + 2.0), hint, hint_color);
+    }
+    let mut control = ui.new_child(
+        UiBuilder::new()
+            .max_rect(Rect::from_min_max(
+                egui::pos2(rect.right() - control_width, rect.top()),
+                rect.max,
+            ))
+            .layout(Layout::right_to_left(Align::Center)),
     );
-    let _ = p;
-    response
+    control.spacing_mut().item_spacing.x = 8.0;
+    add(&mut control)
 }
 
-pub fn empty_state(ui: &mut Ui, p: &Palette, icon: Icon, title: &str, message: &str) {
-    ui.vertical_centered(|ui| {
-        ui.add_space(12.0);
-        let (rect, _) = ui.allocate_exact_size(Vec2::splat(52.0), Sense::hover());
-        ui.painter()
-            .circle_filled(rect.center(), 26.0, p.orange_soft);
-        paint_icon(
-            ui.painter(),
-            icon,
-            egui::Rect::from_center_size(rect.center(), Vec2::splat(24.0)),
-            p.orange,
-        );
-        ui.add_space(10.0);
-        ui.label(
-            RichText::new(title)
-                .font(theme::semibold(15.0))
-                .color(p.text),
-        );
-        ui.add(
-            egui::Label::new(
-                RichText::new(message)
-                    .font(theme::regular(12.5))
-                    .color(p.text_muted),
-            )
-            .wrap(),
-        );
-        ui.add_space(8.0);
+pub fn card_frame(p: &Palette) -> Frame {
+    Frame::new()
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(16))
+}
+
+pub fn card(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui, &mut Card)) {
+    card_frame(p).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 0.0;
+        add(ui, &mut Card { p, empty: true });
     });
 }
 
-pub fn setting_label(ui: &mut Ui, p: &Palette, title: &str, hint: &str) {
-    ui.label(RichText::new(title).font(theme::medium(13.5)).color(p.text));
-    if !hint.is_empty() {
-        ui.add(
-            egui::Label::new(
-                RichText::new(hint)
-                    .font(theme::regular(12.0))
+/// A small heading above a card. An empty title gives the card alone.
+pub fn section(ui: &mut Ui, p: &Palette, title: &str, add: impl FnOnce(&mut Ui, &mut Card)) {
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        if !title.is_empty() {
+            ui.label(
+                RichText::new(title)
+                    .font(theme::semibold(13.0))
                     .color(p.text_muted),
-            )
-            .wrap(),
+            );
+            ui.add_space(8.0);
+        }
+        card(ui, p, add);
+        ui.add_space(16.0);
+    });
+}
+
+/// Page title, with its actions on the right.
+pub fn page_header(ui: &mut Ui, p: &Palette, title: &str, actions: impl FnOnce(&mut Ui)) {
+    let (rect, _) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), CONTROL), Sense::hover());
+    ui.painter().text(
+        rect.left_center(),
+        Align2::LEFT_CENTER,
+        title,
+        theme::semibold(20.0),
+        p.text,
+    );
+    let mut right = ui.new_child(
+        UiBuilder::new()
+            .max_rect(rect)
+            .layout(Layout::right_to_left(Align::Center)),
+    );
+    right.spacing_mut().item_spacing.x = 8.0;
+    actions(&mut right);
+    ui.add_space(8.0);
+}
+
+pub fn empty_state(ui: &mut Ui, icon: Icon, p: &Palette, title: &str, message: &str) {
+    ui.vertical_centered(|ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.add_space(24.0);
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
+        paint_icon(ui.painter(), icon, rect, p.text_faint);
+        ui.add_space(8.0);
+        ui.label(RichText::new(title).font(theme::medium(14.0)).color(p.text));
+        ui.label(
+            RichText::new(message)
+                .font(theme::regular(12.0))
+                .color(p.text_muted),
         );
-    }
+        ui.add_space(24.0);
+    });
 }
 
 #[cfg(test)]
@@ -508,10 +571,7 @@ mod tests {
     fn switches_in_sibling_cards_keep_their_own_clicks() {
         let ctx = Context::default();
         crate::theme::install_fonts(&ctx);
-        let palette = Palette::for_theme(
-            backitup_core::ThemePreference::Dark,
-            backitup_core::WindowMaterial::Solid,
-        );
+        let palette = Palette::for_theme(backitup_core::ThemePreference::Dark, None, None);
         let mut selected = [0usize; 2];
         let mut first = Pos2::ZERO;
         let mut frame = |events: Vec<Event>, first: &mut Pos2| {

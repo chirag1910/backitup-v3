@@ -278,7 +278,7 @@ impl AppService {
                 .as_ref()
                 .map(|r| r.settings.clone())
                 .unwrap_or_else(|| serde_json::json!({}));
-            let status = match self.registry.get(descriptor.id) {
+            let mut status = match self.registry.get(descriptor.id) {
                 Some(connector) => connector.status(&settings, enabled),
                 None => ConnectorStatus {
                     configured: false,
@@ -286,6 +286,8 @@ impl AppService {
                     detail: "Planned connector — not available yet.".into(),
                 },
             };
+            // A disconnected destination keeps its settings but takes no uploads.
+            status.connected &= enabled;
             connectors.push(ConnectorView {
                 descriptor,
                 record,
@@ -416,6 +418,13 @@ impl AppService {
             ))
         })?;
         let descriptor = connector.descriptor();
+        if descriptor_is_folder(id) {
+            let folder = settings_with_transient_secret
+                .get("destination_dir")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            reject_save_folder(&self.load_config()?, Path::new(folder.trim()))?;
+        }
         let saved_settings = connector.connect(settings_with_transient_secret, &mut |event| {
             let _ = events.send(JobEvent::Auth {
                 connector_id: descriptor.id.to_string(),
@@ -423,11 +432,8 @@ impl AppService {
             });
         })?;
         let store = self.store()?;
-        let enabled = store
-            .get_connector(descriptor.id)?
-            .map(|record| record.enabled)
-            .unwrap_or(true);
-        store.save_connector(descriptor.id, descriptor.id, enabled, &saved_settings)?;
+        // Connecting again also switches a disconnected destination back on.
+        store.save_connector(descriptor.id, descriptor.id, true, &saved_settings)?;
         store
             .get_connector(descriptor.id)?
             .ok_or_else(|| ServiceError::NotFound("saved connector disappeared".into()))
@@ -841,6 +847,21 @@ impl AppService {
                 source.display()
             )));
         }
+        if descriptor_is_folder(&connector_id) {
+            let folder = record
+                .settings
+                .get("destination_dir")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            if source
+                .parent()
+                .is_some_and(|parent| same_folder(parent, Path::new(folder)))
+            {
+                return Err(ServiceError::Config(
+                    "The second copy needs a different folder from the backup itself.".into(),
+                ));
+            }
+        }
         let remote_name = remote_file_name_for_source(config, &source)?;
         let transfer_id = store.begin_transfer(
             backup_run_id,
@@ -1043,6 +1064,37 @@ impl AppService {
     pub fn scheduled_backup(&self, events: &Sender<JobEvent>) -> Result<BackupJobResult> {
         self.run_backup(events, None)
     }
+}
+
+fn descriptor_is_folder(id: &str) -> bool {
+    id == "local-folder"
+}
+
+/// Whether two paths name one folder, however they are written.
+fn same_folder(a: &Path, b: &Path) -> bool {
+    if a.as_os_str().is_empty() || b.as_os_str().is_empty() {
+        return false;
+    }
+    let plain = |path: &Path| {
+        let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let text = path.to_string_lossy().replace('/', "\\");
+        let text = text.trim_end_matches('\\').to_string();
+        if cfg!(windows) {
+            text.to_lowercase()
+        } else {
+            text
+        }
+    };
+    plain(a) == plain(b)
+}
+
+fn reject_save_folder(config: &AppConfig, folder: &Path) -> Result<()> {
+    if same_folder(&config.backup.save_location, folder) {
+        return Err(ServiceError::InvalidInput(
+            "Choose a folder other than the one your backups are saved in.".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn target_archive_path(config: &AppConfig) -> PathBuf {
@@ -1335,7 +1387,10 @@ pub fn default_data_dir() -> PathBuf {
     #[cfg(windows)]
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         if !local.trim().is_empty() {
-            return PathBuf::from(local).join("BackItUp").join("data");
+            let local = PathBuf::from(local);
+            let data_dir = local.join("BackItUp-v3").join("data");
+            adopt_earlier_data(&local.join("BackItUp").join("data"), &data_dir);
+            return data_dir;
         }
     }
     if let Ok(home) = std::env::var("HOME") {
@@ -1344,6 +1399,27 @@ pub fn default_data_dir() -> PathBuf {
     std::env::current_dir()
         .unwrap_or_else(|_| PathBuf::from("."))
         .join("backitup-data")
+}
+
+/// Version 0.1.0 kept its database in the old app's folder, which the old app's
+/// uninstaller deletes. Copy it across once; the original is left where it is.
+fn adopt_earlier_data(earlier: &Path, data_dir: &Path) {
+    let database = data_dir.join("backitup.db");
+    if database.exists() || !earlier.join("backitup.db").is_file() {
+        return;
+    }
+    if std::fs::create_dir_all(data_dir).is_err() {
+        return;
+    }
+    // The write-ahead files go first: the database appearing marks the copy done.
+    for name in ["backitup.db-wal", "backitup.db-shm"] {
+        let _ = std::fs::copy(earlier.join(name), data_dir.join(name));
+    }
+    let part = data_dir.join(format!("backitup.db.{}.part", std::process::id()));
+    if std::fs::copy(earlier.join("backitup.db"), &part).is_ok() {
+        let _ = std::fs::rename(&part, &database);
+    }
+    let _ = std::fs::remove_file(&part);
 }
 
 /// Resolve a user supplied source path, require that it exists, and strip the
@@ -1378,6 +1454,17 @@ fn strip_verbatim_prefix(path: &Path) -> String {
         }
     }
     text.to_string()
+}
+
+/// What Windows should start on the user's behalf: the windowless launcher
+/// beside `current`, when there is one.
+pub fn windowless_exe(current: PathBuf) -> PathBuf {
+    let launcher = current.with_file_name("backitupw.exe");
+    if launcher.is_file() {
+        launcher
+    } else {
+        current
+    }
 }
 
 /// Choose the remote archive extension from the actual file being uploaded.
@@ -1555,5 +1642,24 @@ mod retention_tests {
             .join("elsewhere")
             .join("Nightly backup 20261227-170102.zip");
         assert!(!is_managed_snapshot(&config, &outside));
+    }
+}
+
+#[cfg(test)]
+mod data_folder_tests {
+    use super::adopt_earlier_data;
+
+    #[test]
+    fn earlier_data_is_copied_once_and_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let (old, new) = (root.path().join("old"), root.path().join("new"));
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("backitup.db"), b"first").unwrap();
+        adopt_earlier_data(&old, &new);
+        assert_eq!(std::fs::read(new.join("backitup.db")).unwrap(), b"first");
+        std::fs::write(old.join("backitup.db"), b"later").unwrap();
+        adopt_earlier_data(&old, &new);
+        assert_eq!(std::fs::read(new.join("backitup.db")).unwrap(), b"first");
+        assert!(old.join("backitup.db").is_file());
     }
 }

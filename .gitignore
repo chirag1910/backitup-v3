@@ -5,3 +5,5 @@
 *.db-shm
 *.db-wal
 *.log
+# Keys added at build time. Never commit.
+/secrets/

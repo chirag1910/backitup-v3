@@ -4,7 +4,10 @@ use crate::error::{Result, ServiceError};
 use std::path::Path;
 use std::process::Command;
 
-pub const TASK_NAME: &str = "BackItUp";
+pub const TASK_NAME: &str = "BackItUp Daily Backup";
+/// Version 0.1.0 used this name, which the old BackItUp app also uses.
+#[cfg(windows)]
+const EARLIER_TASK_NAME: &str = "BackItUp";
 
 fn format_time(minutes: u16) -> Result<String> {
     if minutes >= 24 * 60 {
@@ -40,10 +43,35 @@ fn create_args(executable: &Path, time_minutes: u16) -> Result<Vec<String>> {
     ])
 }
 
+/// `schtasks` without a console window of its own.
+#[cfg(windows)]
+fn schtasks() -> Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut command = Command::new("schtasks.exe");
+    command.creation_flags(CREATE_NO_WINDOW);
+    command
+}
+
+/// Remove the task version 0.1.0 made. The old app's task has the same name
+/// but runs different arguments, and is left alone.
+#[cfg(windows)]
+fn remove_earlier_task() {
+    let ours = schtasks()
+        .args(["/Query", "/TN", EARLIER_TASK_NAME, "/XML"])
+        .output()
+        .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains("--auto-backup"));
+    if ours {
+        let _ = schtasks()
+            .args(["/Delete", "/TN", EARLIER_TASK_NAME, "/F"])
+            .output();
+    }
+}
+
 /// Create, update or remove the current user's daily BackItUp task.
 #[cfg(windows)]
 pub fn apply_schedule(enabled: bool, time_minutes: u16, executable: &Path) -> Result<String> {
-    let mut command = Command::new("schtasks.exe");
+    let mut command = schtasks();
     if enabled {
         command.args(create_args(executable, time_minutes)?);
     } else {
@@ -53,6 +81,7 @@ pub fn apply_schedule(enabled: bool, time_minutes: u16, executable: &Path) -> Re
         .output()
         .map_err(|err| ServiceError::Scheduler(format!("could not run schtasks: {err}")))?;
     if output.status.success() {
+        remove_earlier_task();
         return Ok(if enabled {
             format!(
                 "Daily backup scheduled for {} (Windows task \"{TASK_NAME}\").",
@@ -68,6 +97,7 @@ pub fn apply_schedule(enabled: bool, time_minutes: u16, executable: &Path) -> Re
         && (stderr.to_ascii_lowercase().contains("cannot find")
             || stdout.to_ascii_lowercase().contains("cannot find"))
     {
+        remove_earlier_task();
         return Ok("Daily backup schedule was already disabled.".into());
     }
     Err(ServiceError::Scheduler(if stderr.is_empty() {
@@ -86,7 +116,7 @@ pub fn apply_schedule(_enabled: bool, _time_minutes: u16, _executable: &Path) ->
 
 #[cfg(windows)]
 pub fn schedule_query() -> Result<String> {
-    let output = Command::new("schtasks.exe")
+    let output = schtasks()
         .args(["/Query", "/TN", TASK_NAME, "/FO", "LIST", "/V"])
         .output()
         .map_err(|err| ServiceError::Scheduler(format!("could not run schtasks: {err}")))?;

@@ -26,10 +26,11 @@ ARGS := --help
 
 ISCC := C:/Program Files (x86)/Inno Setup 6/ISCC.exe
 
-.PHONY: help run cli check test fmt build installer clean
+.PHONY: help dev run cli check test fmt build installer clean
 
 help:
 	@echo make run        - open the app
+	@echo make dev        - open the app, rebuild and reopen on every save
 	@echo make cli        - run a command, add ARGS=status
 	@echo make check      - fast compile check
 	@echo make test       - run all tests
@@ -37,6 +38,9 @@ help:
 	@echo make build      - release build in target/release
 	@echo make installer  - build the setup program, needs Inno Setup 6
 	@echo make clean      - delete build output
+
+dev:
+	powershell -NoProfile -ExecutionPolicy Bypass -File scripts\dev-ui.ps1
 
 run:
 	$(CARGO) run -p backitup-cli -- ui

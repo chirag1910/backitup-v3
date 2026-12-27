@@ -1,0 +1,2694 @@
+//! Everything on screen: the window frame and the seven pages.
+//! docs/DESIGN.md says where each control belongs and how it looks.
+
+use super::*;
+use crate::widgets::{
+    button, button_width, icon_button, input_with_button, lerp_color, page_header, progress_bar,
+    section, segmented, text_input, toggle_switch, ButtonKind, Card, CONTROL,
+};
+use eframe::egui::UiBuilder;
+
+const RAIL: f32 = 56.0;
+const SIDEBAR: f32 = 208.0;
+const TITLEBAR: f32 = 40.0;
+const COLUMN: f32 = 780.0;
+const PAD: f32 = 24.0;
+
+const LOCAL: &str = "local-folder";
+const DRIVE: &str = "google-drive";
+
+pub(super) fn plural(count: usize, one: &str) -> String {
+    format!("{count} {one}{}", if count == 1 { "" } else { "s" })
+}
+
+fn connector_name(id: &str) -> &'static str {
+    match id {
+        LOCAL => "the folder",
+        DRIVE => "Google Drive",
+        _ => "the destination",
+    }
+}
+
+fn file_name_of(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.to_string())
+}
+
+impl BackitupApp {
+    /// The whole window: title bar, sidebar and the page sheet.
+    pub(super) fn window(&mut self, ui: &mut Ui, p: &Palette, ctx: &Context) {
+        let full = ui.max_rect();
+        // Nothing to lay out while minimized.
+        if full.width() < 400.0 || full.height() < 300.0 {
+            return;
+        }
+        let mut bar = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(
+            full.min,
+            Vec2::new(full.width(), TITLEBAR),
+        )));
+        self.titlebar(&mut bar, p, ctx);
+
+        let open = ctx.animate_bool_with_time(
+            Id::new("backitup-sidebar-width"),
+            !self.sidebar_collapsed,
+            0.18,
+        );
+        let side = egui::lerp(RAIL..=SIDEBAR, open);
+        let below = full.top() + TITLEBAR;
+        self.sidebar(
+            ui,
+            p,
+            Rect::from_min_max(
+                egui::pos2(full.left(), below),
+                egui::pos2(full.left() + side, full.bottom()),
+            ),
+            open,
+        );
+
+        let sheet = Rect::from_min_max(egui::pos2(full.left() + side, below), full.max);
+        let corner = CornerRadius {
+            nw: 8,
+            ne: 0,
+            sw: 0,
+            se: 0,
+        };
+        ui.painter().rect_filled(sheet, corner, p.panel);
+        // The outline runs past the right and bottom edges, so only the top and
+        // left of it show.
+        ui.painter().rect_stroke(
+            Rect::from_min_max(sheet.min, sheet.max + Vec2::splat(2.0)),
+            corner,
+            Stroke::new(1.0_f32, p.border),
+            egui::StrokeKind::Inside,
+        );
+
+        let now = ctx.input(|input| input.time);
+        if self.shown_page != self.page {
+            self.shown_page = self.page;
+            self.shown_at = now;
+        }
+        let shown = (((now - self.shown_at) / 0.18).clamp(0.0, 1.0)) as f32;
+        let eased = 1.0 - (1.0 - shown) * (1.0 - shown);
+        if shown < 1.0 {
+            ctx.request_repaint();
+        }
+
+        let mut body = ui.new_child(
+            UiBuilder::new()
+                .max_rect(sheet.shrink(1.0))
+                .layout(Layout::top_down(Align::Min)),
+        );
+        body.set_clip_rect(sheet.shrink(1.0));
+        ScrollArea::vertical()
+            .id_salt(("backitup-scroll", self.page as u8))
+            .auto_shrink([false, false])
+            .show(&mut body, |ui| {
+                ui.visuals_mut().widgets.inactive.bg_fill = p.border_strong;
+                ui.visuals_mut().widgets.hovered.bg_fill = p.text_muted;
+                let room = ui.available_width();
+                let width = (room - PAD * 2.0).min(COLUMN);
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.add_space(((room - width) / 2.0).floor());
+                    ui.vertical(|ui| {
+                        ui.set_width(width);
+                        ui.add_space(PAD + (1.0 - eased) * 8.0);
+                        ui.multiply_opacity(eased.max(0.05));
+                        self.sign_in_notice(ui, p);
+                        match self.page {
+                            Page::Home => self.page_home(ui, p),
+                            Page::Files => self.page_files(ui, p),
+                            Page::Backup => self.page_backup(ui, p),
+                            Page::Destinations => self.page_destinations(ui, p),
+                            Page::Tools => self.page_tools(ui, p, ctx),
+                            Page::History => self.page_history(ui, p),
+                            Page::Settings => self.page_settings(ui, p, ctx),
+                        }
+                        ui.add_space(8.0);
+                    });
+                });
+            });
+    }
+
+    /// F12: egui's inspector. Changes made here last until the app closes.
+    #[cfg(debug_assertions)]
+    pub(super) fn devtools(&mut self, ctx: &Context) {
+        if ctx.input(|input| input.key_pressed(egui::Key::F12)) {
+            self.devtools_open = !self.devtools_open;
+        }
+        egui::Window::new("Developer tools (F12)")
+            .open(&mut self.devtools_open)
+            .vscroll(true)
+            .default_width(360.0)
+            .show(ctx, |ui| {
+                egui::CollapsingHeader::new("Style, spacing and colours")
+                    .show(ui, |ui| ctx.settings_ui(ui));
+                egui::CollapsingHeader::new("Inspection").show(ui, |ui| ctx.inspection_ui(ui));
+                egui::CollapsingHeader::new("Memory").show(ui, |ui| ctx.memory_ui(ui));
+            });
+    }
+
+    pub(super) fn handle_window_edges(&self, ctx: &Context) {
+        use egui::viewport::ResizeDirection as Direction;
+        let Some(pointer) = ctx.input(|input| input.pointer.hover_pos()) else {
+            return;
+        };
+        let rect = ctx.screen_rect();
+        let edge = 5.0;
+        let left = pointer.x <= rect.left() + edge;
+        let right = pointer.x >= rect.right() - edge;
+        let top = pointer.y <= rect.top() + edge;
+        let bottom = pointer.y >= rect.bottom() - edge;
+        let (direction, cursor) = match (left, right, top, bottom) {
+            (true, _, true, _) => (Direction::NorthWest, CursorIcon::ResizeNwSe),
+            (_, true, true, _) => (Direction::NorthEast, CursorIcon::ResizeNeSw),
+            (true, _, _, true) => (Direction::SouthWest, CursorIcon::ResizeNeSw),
+            (_, true, _, true) => (Direction::SouthEast, CursorIcon::ResizeNwSe),
+            (true, ..) => (Direction::West, CursorIcon::ResizeHorizontal),
+            (_, true, ..) => (Direction::East, CursorIcon::ResizeHorizontal),
+            (_, _, true, _) => (Direction::North, CursorIcon::ResizeVertical),
+            (_, _, _, true) => (Direction::South, CursorIcon::ResizeVertical),
+            _ => return,
+        };
+        ctx.set_cursor_icon(cursor);
+        if ctx.input(|input| input.pointer.primary_pressed()) {
+            ctx.send_viewport_cmd(ViewportCommand::BeginResize(direction));
+        }
+    }
+
+    fn titlebar(&mut self, ui: &mut Ui, p: &Palette, ctx: &Context) {
+        let rect = ui.max_rect();
+        let drag = ui.interact(rect, Id::new("backitup-title"), Sense::click_and_drag());
+        let painter = ui.painter().clone();
+        let y = rect.center().y;
+
+        // Lines up with the icons in the sidebar.
+        let toggle = Rect::from_center_size(
+            egui::pos2(rect.left() + RAIL / 2.0, y),
+            Vec2::new(40.0, CONTROL),
+        );
+        let toggle_response =
+            ui.interact(toggle, Id::new("backitup-title-sidebar"), Sense::click());
+        if toggle_response.hovered() {
+            painter.rect_filled(toggle, CornerRadius::same(6), p.surface_hover);
+        }
+        paint_icon(
+            &painter,
+            Icon::Sidebar,
+            Rect::from_center_size(toggle.center(), Vec2::splat(16.0)),
+            p.text_muted,
+        );
+        if toggle_response.clicked() {
+            self.sidebar_collapsed = !self.sidebar_collapsed;
+        }
+        let logo = Rect::from_min_size(egui::pos2(rect.left() + RAIL, y - 8.0), Vec2::splat(16.0));
+        painter.image(
+            self.logo.id(),
+            logo,
+            Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        painter.text(
+            egui::pos2(logo.right() + 8.0, y),
+            Align2::LEFT_CENTER,
+            "BackItUp",
+            theme::medium(12.5),
+            p.text,
+        );
+
+        let maximized = ctx.input(|input| input.viewport().maximized.unwrap_or(false));
+        let caption = |ui: &mut Ui, index: f32, name: &str, hover_fill: Color32| {
+            let area = Rect::from_min_size(
+                egui::pos2(rect.right() - 46.0 * (index + 1.0), rect.top()),
+                Vec2::new(46.0, rect.height()),
+            );
+            let response = ui.interact(area, Id::new(("backitup-caption", name)), Sense::click());
+            let t = ui.ctx().animate_bool_with_time(
+                response.id.with("hover"),
+                response.hovered(),
+                0.12,
+            );
+            painter.rect_filled(
+                area,
+                CornerRadius::ZERO,
+                lerp_color(Color32::TRANSPARENT, hover_fill, t),
+            );
+            (area.center(), response)
+        };
+        let (at, close) = caption(ui, 0.0, "close", Color32::from_rgb(196, 43, 28));
+        let color = if close.hovered() {
+            Color32::WHITE
+        } else {
+            p.text_muted
+        };
+        paint_icon(
+            &painter,
+            Icon::X,
+            Rect::from_center_size(at, Vec2::splat(15.0)),
+            color,
+        );
+        let (at, maximize) = caption(ui, 1.0, "maximize", p.surface_hover);
+        let line = Stroke::new(1.0_f32, p.text_muted);
+        let outline = |center: egui::Pos2, size: f32| {
+            painter.rect_stroke(
+                Rect::from_center_size(center, Vec2::splat(size)),
+                CornerRadius::same(1),
+                line,
+                egui::StrokeKind::Inside,
+            );
+        };
+        if maximized {
+            outline(at + Vec2::new(-1.0, 1.0), 8.0);
+            painter.line_segment(
+                [at + Vec2::new(-1.0, -5.0), at + Vec2::new(5.0, -5.0)],
+                line,
+            );
+            painter.line_segment([at + Vec2::new(5.0, -5.0), at + Vec2::new(5.0, 1.0)], line);
+        } else {
+            outline(at, 10.0);
+        }
+        let (at, minimize) = caption(ui, 2.0, "minimize", p.surface_hover);
+        painter.line_segment([at + Vec2::new(-5.0, 0.0), at + Vec2::new(5.0, 0.0)], line);
+
+        if close.clicked() {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        } else if maximize.clicked() {
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+        } else if minimize.clicked() {
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+        } else if drag.drag_started_by(PointerButton::Primary) {
+            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        } else if drag.double_clicked() {
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+        }
+    }
+
+    /// Collapses to a rail of icons. The icons do not move while it does.
+    fn sidebar(&mut self, ui: &mut Ui, p: &Palette, area: Rect, open: f32) {
+        let items = [
+            Page::Home,
+            Page::Files,
+            Page::Backup,
+            Page::Destinations,
+            Page::Tools,
+            Page::History,
+        ];
+        let slot = |top: f32| {
+            Rect::from_min_size(
+                egui::pos2(area.left() + 8.0, top),
+                Vec2::new(area.width() - 16.0, CONTROL),
+            )
+        };
+        for (index, page) in items.into_iter().enumerate() {
+            self.sidebar_item(
+                ui,
+                p,
+                slot(area.top() + 4.0 + index as f32 * 36.0),
+                page,
+                open,
+            );
+        }
+        self.sidebar_item(
+            ui,
+            p,
+            slot(area.bottom() - 8.0 - CONTROL),
+            Page::Settings,
+            open,
+        );
+    }
+
+    fn sidebar_item(&mut self, ui: &mut Ui, p: &Palette, rect: Rect, page: Page, open: f32) {
+        let response = ui
+            .interact(rect, Id::new(("backitup-nav", page as u8)), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let selected = self.page == page;
+        let hover =
+            ui.ctx()
+                .animate_bool_with_time(response.id.with("hover"), response.hovered(), 0.14);
+        let chosen = ui
+            .ctx()
+            .animate_bool_with_time(response.id.with("chosen"), selected, 0.16);
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(6),
+            lerp_color(Color32::TRANSPARENT, p.surface_hover, hover.max(chosen)),
+        );
+        if chosen > 0.0 {
+            ui.painter().rect_filled(
+                Rect::from_center_size(
+                    egui::pos2(rect.left() + 1.5, rect.center().y),
+                    Vec2::new(3.0, 16.0 * chosen),
+                ),
+                CornerRadius::same(2),
+                p.accent,
+            );
+        }
+        let color = if selected { p.accent } else { p.text_muted };
+        paint_icon(
+            ui.painter(),
+            page.icon(),
+            Rect::from_center_size(
+                egui::pos2(rect.left() + 20.0, rect.center().y),
+                Vec2::splat(16.0),
+            ),
+            color,
+        );
+        if open > 0.0 {
+            let mut painter = ui.painter().with_clip_rect(rect);
+            painter.multiply_opacity(open);
+            painter.text(
+                egui::pos2(rect.left() + 40.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                page.title(),
+                theme::medium(13.0),
+                if selected { p.text } else { p.text_muted },
+            );
+        }
+        if page == Page::Settings && self.update_available() {
+            ui.painter().circle_filled(
+                egui::pos2(rect.left() + 29.0, rect.center().y - 7.0),
+                3.0,
+                p.accent,
+            );
+        }
+        if response.clicked() {
+            self.page = page;
+        }
+        if open < 0.5 {
+            response.on_hover_text(page.title());
+        }
+    }
+
+    /// Waiting on a connection. It does not block the rest of the app.
+    fn sign_in_notice(&mut self, ui: &mut Ui, p: &Palette) {
+        let Some(job) = &self.active_job else {
+            return;
+        };
+        let ActiveJobKind::Connect { connector_id } = &job.kind else {
+            return;
+        };
+        let (title, detail) = if connector_id == DRIVE {
+            (
+                "Waiting for Google",
+                "Finish signing in using your browser.",
+            )
+        } else {
+            ("Checking the folder", "This takes a moment.")
+        };
+        section(ui, p, "", |ui, card| {
+            card.item(
+                ui,
+                (Icon::Clock, p.accent),
+                title,
+                detail,
+                p.text_muted,
+                0.0,
+                |_| {},
+            );
+        });
+    }
+
+    /// Progress for a running or just finished job, in a window of its own so
+    /// the main one stays usable. The window never changes size.
+    pub(super) fn show_job(&mut self, ctx: &Context, p: &Palette) {
+        let running = self.active_job.as_ref().and_then(describe_job);
+        let title = match (&running, &self.finished) {
+            (Some(job), _) => job.title.clone(),
+            (None, Some(finished)) => finished.title.clone(),
+            (None, None) => {
+                self.job_theme = None;
+                return;
+            }
+        };
+        let size = JOB_SIZE + Vec2::splat(2.0 * JOB_MARGIN as f32);
+        let mut builder = egui::ViewportBuilder::default()
+            .with_title(format!("{title} - BackItUp"))
+            .with_inner_size(size)
+            .with_resizable(false)
+            .with_maximize_button(false);
+        if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
+            builder = builder.with_icon(icon);
+        }
+        // An opaque background: this window has no backdrop material behind it.
+        let fill = p.popup.to_opaque();
+
+        let dark = self.applied_theme == ThemePreference::Dark;
+        let retheme = self.job_theme != Some(dark);
+        self.job_theme = Some(dark);
+        let mut actions = JobActions::default();
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("backitup-job"),
+            builder,
+            |ctx, class| {
+                let frame = Frame::new()
+                    .fill(fill)
+                    .inner_margin(Margin::same(JOB_MARGIN));
+                if class == egui::ViewportClass::Embedded {
+                    // Only where the platform has no second window.
+                    egui::Window::new("job")
+                        .title_bar(false)
+                        .resizable(false)
+                        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                        .frame(frame.stroke(Stroke::new(1.0_f32, p.border_strong)))
+                        .show(ctx, |ui| {
+                            job_body(ui, p, &running, &self.finished, &mut actions)
+                        });
+                    return;
+                }
+                if retheme {
+                    let theme = if dark {
+                        egui::SystemTheme::Dark
+                    } else {
+                        egui::SystemTheme::Light
+                    };
+                    ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(theme));
+                }
+                CentralPanel::default().frame(frame).show(ctx, |ui| {
+                    job_body(ui, p, &running, &self.finished, &mut actions)
+                });
+                if ctx.input(|input| input.viewport().close_requested()) {
+                    if running.is_some() {
+                        // The job carries on; the window stays in the taskbar.
+                        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    } else {
+                        actions.done = true;
+                    }
+                }
+                if running.is_none() && ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+                    actions.done = true;
+                }
+            },
+        );
+
+        if actions.pause {
+            self.toggle_pause();
+        }
+        if actions.cancel {
+            self.cancel_active();
+        }
+        if let Some(file) = actions.show {
+            self.show_reporting(&file);
+        }
+        if let Some(folder) = actions.open {
+            self.open_reporting(&folder);
+        }
+        if actions.done {
+            self.finished = None;
+            ctx.request_repaint();
+        }
+    }
+
+    pub(super) fn show_toasts(&mut self, ctx: &Context, p: &Palette) {
+        let now = Instant::now();
+        self.toasts
+            .retain(|toast| now.duration_since(toast.created).as_secs_f32() < TOAST_SECONDS);
+        if self.toasts.is_empty() {
+            return;
+        }
+        ctx.request_repaint();
+        egui::Area::new(Id::new("backitup-toasts"))
+            .order(Order::Foreground)
+            .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -16.0))
+            .interactable(false)
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                for toast in self.toasts.iter().rev().take(3).rev() {
+                    let age = now.duration_since(toast.created).as_secs_f32();
+                    let shown = (age / 0.18)
+                        .min((TOAST_SECONDS - age) / 0.3)
+                        .clamp(0.0, 1.0);
+                    let (color, icon) = match toast.kind {
+                        ToastKind::Success => (p.success, Icon::Check),
+                        ToastKind::Error => (p.danger, Icon::Alert),
+                        ToastKind::Warning => (p.warning, Icon::Alert),
+                        ToastKind::Info => (p.accent, Icon::Info),
+                    };
+                    ui.scope(|ui| {
+                        ui.multiply_opacity(shown);
+                        Frame::new()
+                            .fill(p.popup)
+                            .stroke(Stroke::new(1.0_f32, p.border_strong))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(16, 12))
+                            .shadow(p.shadow)
+                            .show(ui, |ui| {
+                                ui.set_width(320.0);
+                                ui.horizontal_top(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 12.0;
+                                    crate::icons::icon(ui, icon, 16.0, color);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&toast.message)
+                                                .font(theme::regular(12.5))
+                                                .color(p.text),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                            });
+                    });
+                }
+            });
+    }
+
+    pub(super) fn show_confirm(&mut self, ctx: &Context, p: &Palette) {
+        let shown = ctx.animate_bool_with_time(
+            Id::new("backitup-confirm-shown"),
+            self.confirm.is_some(),
+            0.14,
+        );
+        let Some(action) = self.confirm.clone() else {
+            return;
+        };
+        let (title, message, yes) = match &action {
+            ConfirmAction::ClearHistory => (
+                "Clear history?",
+                "The list is removed. Your backup files stay.".to_string(),
+                "Clear history",
+            ),
+            ConfirmAction::ClearSources => (
+                "Remove everything?",
+                "Nothing will be backed up until you add files again. Your files are not deleted."
+                    .to_string(),
+                "Remove all",
+            ),
+            ConfirmAction::ClearExclusions => (
+                "Remove all exclusions?",
+                "These items will be backed up again.".to_string(),
+                "Remove all",
+            ),
+            ConfirmAction::Disconnect { name, .. } => (
+                "Disconnect?",
+                format!("Backups will no longer be copied to {name}. Copies already there stay."),
+                "Disconnect",
+            ),
+            ConfirmAction::Quit => (
+                "Quit while working?",
+                "The current job will be cancelled.".to_string(),
+                "Quit",
+            ),
+            ConfirmAction::ResetSettings => (
+                "Reset settings?",
+                "Settings return to how they started and the daily backup turns off. Your files, history and backups stay."
+                    .to_string(),
+                "Reset",
+            ),
+        };
+        egui::Area::new(Id::new("backitup-confirm-scrim"))
+            .order(Order::Foreground)
+            .fixed_pos(ctx.screen_rect().min)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(ctx.screen_rect().size(), Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::ZERO,
+                    Color32::from_black_alpha((140.0 * shown) as u8),
+                );
+            });
+        let mut close = false;
+        let mut confirm = false;
+        egui::Area::new(Id::new("backitup-confirm"))
+            .order(Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, Vec2::new(0.0, (1.0 - shown) * 8.0))
+            .show(ctx, |ui| {
+                ui.multiply_opacity(shown.max(0.05));
+                Frame::new()
+                    .fill(p.popup)
+                    .stroke(Stroke::new(1.0_f32, p.border_strong))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(24))
+                    .shadow(p.shadow)
+                    .show(ui, |ui| {
+                        ui.set_width(360.0);
+                        ui.spacing_mut().item_spacing.y = 8.0;
+                        ui.label(
+                            RichText::new(title)
+                                .font(theme::semibold(16.0))
+                                .color(p.text),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(message)
+                                    .font(theme::regular(13.0))
+                                    .color(p.text_muted),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(8.0);
+                        right_panel(ui, CONTROL, Align::Center, |ui| {
+                            confirm = button(ui, p, yes, None, ButtonKind::Danger, true).clicked();
+                            close = button(ui, p, "Cancel", None, ButtonKind::Secondary, true)
+                                .clicked();
+                        });
+                    });
+            });
+        if confirm {
+            self.confirm = None;
+            self.confirm_action(ctx, action);
+        } else if close || ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            self.confirm = None;
+        }
+    }
+
+    fn last_success(&self) -> Option<&backitup_store::BackupRun> {
+        self.snapshot
+            .backups
+            .iter()
+            .find(|run| run.status == RunStatus::Success)
+    }
+
+    fn connected(&self, id: &str) -> bool {
+        self.snapshot
+            .connectors
+            .iter()
+            .any(|view| view.descriptor.id == id && view.status.connected)
+    }
+
+    // ---- Home ----
+
+    fn page_home(&mut self, ui: &mut Ui, p: &Palette) {
+        page_header(ui, p, "Home", |_| {});
+        ui.add_space(8.0);
+
+        let sources = self.snapshot.sources.len();
+        let latest = self.snapshot.backups.first();
+        let (icon, color, title, detail) = match (latest, self.last_success()) {
+            _ if sources == 0 => (
+                Icon::Folder,
+                p.accent,
+                "Choose what to back up",
+                "Add the folders and files you want to keep safe.".to_string(),
+            ),
+            (Some(run), _) if run.status == RunStatus::Failed => (
+                Icon::Alert,
+                p.danger,
+                "The last backup failed",
+                friendly(run.error.as_deref().unwrap_or("Try again.")),
+            ),
+            (_, Some(run)) => (
+                Icon::Check,
+                p.success,
+                "Your files are backed up",
+                format!(
+                    "Last backup {}  ·  {}",
+                    time_short(run.started_at),
+                    format_bytes(run.archive_bytes)
+                ),
+            ),
+            _ => (
+                Icon::Shield,
+                p.accent,
+                "Ready for your first backup",
+                format!("{} selected", plural(sources, "item")),
+            ),
+        };
+        let mut run = false;
+        let mut goto = None;
+        let busy = self.is_busy();
+        section(ui, p, "", |ui, card| {
+            let label = if sources == 0 {
+                "Add files"
+            } else {
+                "Back up now"
+            };
+            let width = button_width(ui, label, Some(Icon::Bolt));
+            card.item(
+                ui,
+                (icon, color),
+                title,
+                &detail,
+                p.text_muted,
+                width,
+                |ui| {
+                    let symbol = if sources == 0 { Icon::Plus } else { Icon::Bolt };
+                    if button(ui, p, label, Some(symbol), ButtonKind::Primary, !busy).clicked() {
+                        if sources == 0 {
+                            goto = Some(Page::Files);
+                        } else {
+                            run = true;
+                        }
+                    }
+                },
+            );
+        });
+
+        let config = &self.snapshot.config;
+        let schedule = if config.schedule.enabled {
+            format!("Every day at {}", clock(config.schedule.time_minutes))
+        } else {
+            "Off".to_string()
+        };
+        let copy = match (&config.upload.auto_upload, &config.upload.connector_id) {
+            (true, Some(id)) if id == LOCAL => "A folder".to_string(),
+            (true, Some(id)) if id == DRIVE => "Google Drive".to_string(),
+            _ => "Off".to_string(),
+        };
+        let files = if sources == 0 {
+            "Nothing yet".to_string()
+        } else {
+            plural(sources, "item")
+        };
+        section(ui, p, "Overview", |ui, card| {
+            for (page, name, value) in [
+                (Page::Files, "Files", files),
+                (Page::Backup, "Daily backup", schedule),
+                (Page::Destinations, "Extra copy", copy),
+            ] {
+                card.item(
+                    ui,
+                    (page.icon(), p.text_muted),
+                    name,
+                    &value,
+                    p.text_muted,
+                    CONTROL,
+                    |ui| {
+                        let tip = format!("Open {}", page.title());
+                        if icon_button(ui, p, Icon::ChevronRight, &tip, true).clicked() {
+                            goto = Some(page);
+                        }
+                    },
+                );
+            }
+        });
+
+        let mut show = None;
+        if !self.snapshot.backups.is_empty() {
+            section(ui, p, "Recent", |ui, card| {
+                for run in self.snapshot.backups.iter().take(3) {
+                    run_item(ui, p, card, run, &mut show);
+                }
+            });
+        }
+        if let Some(path) = show {
+            self.show_reporting(&path);
+        }
+        if let Some(page) = goto {
+            self.page = page;
+        }
+        if run {
+            self.spawn_backup();
+        }
+    }
+
+    // ---- Files ----
+
+    fn add_sources(&mut self, paths: Vec<PathBuf>) {
+        let mut added = 0usize;
+        let mut failed = None;
+        for path in &paths {
+            match self.service.add_source(&path.to_string_lossy()) {
+                Ok((_, true)) => added += 1,
+                Ok((_, false)) => {}
+                Err(err) => failed = Some(err.to_string()),
+            }
+        }
+        if let Err(err) = self.reload() {
+            self.toast(ToastKind::Error, err);
+        }
+        if let Some(err) = failed {
+            self.toast(ToastKind::Error, format!("Couldn't add it. {err}"));
+        } else if added == 0 && !paths.is_empty() {
+            self.toast(ToastKind::Info, "Already in the list.");
+        }
+    }
+
+    fn add_exclusion_draft(&mut self) {
+        let pattern = self.new_exclusion_draft.trim().to_string();
+        if pattern.is_empty() {
+            return;
+        }
+        match self.service.add_exclusion(&pattern) {
+            Ok(added) => {
+                if let Err(err) = self.reload() {
+                    self.toast(ToastKind::Error, err);
+                }
+                if added {
+                    self.new_exclusion_draft.clear();
+                } else {
+                    self.toast(ToastKind::Info, "Already in the list.");
+                }
+            }
+            Err(err) => self.toast(ToastKind::Error, format!("Couldn't add it. {err}")),
+        }
+    }
+
+    fn page_files(&mut self, ui: &mut Ui, p: &Palette) {
+        let idle = !self.is_busy();
+        let included = self.sources_tab == 0;
+        let any = if included {
+            !self.snapshot.sources.is_empty()
+        } else {
+            !self.snapshot.exclusions.is_empty()
+        };
+        let mut folders = false;
+        let mut files = false;
+        let mut clear = false;
+        page_header(ui, p, "Files", |ui| {
+            if included {
+                let primary = ButtonKind::Primary;
+                folders = button(ui, p, "Add folder", Some(Icon::Plus), primary, idle).clicked();
+                let second = ButtonKind::Secondary;
+                files = button(ui, p, "Add files", Some(Icon::File), second, idle).clicked();
+            }
+            if any {
+                clear = button(ui, p, "Remove all", None, ButtonKind::Quiet, idle).clicked();
+            }
+        });
+        ui.add_space(8.0);
+        let labels = [
+            format!("Included ({})", self.snapshot.sources.len()),
+            format!("Excluded ({})", self.snapshot.exclusions.len()),
+        ];
+        tabs(ui, p, &[&labels[0], &labels[1]], &mut self.sources_tab);
+
+        let mut remove = None;
+        let mut add = false;
+        if included {
+            section(ui, p, "", |ui, card| {
+                if self.snapshot.sources.is_empty() {
+                    card.block(ui, |ui| {
+                        crate::widgets::empty_state(
+                            ui,
+                            Icon::Folder,
+                            p,
+                            "Nothing to back up yet",
+                            "Add a folder or some files to get started.",
+                        );
+                    });
+                }
+                for source in &self.snapshot.sources {
+                    let path = Path::new(source);
+                    let icon = if path.is_dir() {
+                        Icon::Folder
+                    } else {
+                        Icon::File
+                    };
+                    let (detail, color) = if path.exists() {
+                        let parent = path.parent().map(|v| v.to_string_lossy().to_string());
+                        (parent.unwrap_or_default(), p.text_faint)
+                    } else {
+                        ("No longer on this PC".to_string(), p.warning)
+                    };
+                    card.item(
+                        ui,
+                        (icon, p.text_muted),
+                        &file_name_of(source),
+                        &detail,
+                        color,
+                        CONTROL,
+                        |ui| {
+                            if icon_button(ui, p, Icon::X, "Remove", idle).clicked() {
+                                remove = Some(source.clone());
+                            }
+                        },
+                    );
+                }
+            });
+        } else {
+            section(ui, p, "", |ui, card| {
+                card.field(ui, "Leave out anything matching", |ui| {
+                    let ready = idle && !self.new_exclusion_draft.trim().is_empty();
+                    let (field, clicked) = input_with_button(
+                        ui,
+                        p,
+                        &mut self.new_exclusion_draft,
+                        "A name such as node_modules or *.tmp",
+                        "Add",
+                        Icon::Plus,
+                        ready,
+                    );
+                    add = clicked
+                        || (field.lost_focus()
+                            && ui.input(|input| input.key_pressed(egui::Key::Enter)));
+                });
+                for pattern in &self.snapshot.exclusions {
+                    card.item(
+                        ui,
+                        (Icon::X, p.text_muted),
+                        pattern,
+                        "",
+                        p.text_faint,
+                        CONTROL,
+                        |ui| {
+                            if icon_button(ui, p, Icon::Trash, "Remove", idle).clicked() {
+                                remove = Some(pattern.clone());
+                            }
+                        },
+                    );
+                }
+            });
+        }
+
+        if folders {
+            self.pick(
+                ui.ctx(),
+                |dialog| {
+                    let dialog = dialog.set_title("Choose folders to back up");
+                    dialog.pick_folders().unwrap_or_default()
+                },
+                |app, _, picked| app.add_sources(picked),
+            );
+        }
+        if files {
+            self.pick(
+                ui.ctx(),
+                |dialog| {
+                    let dialog = dialog.set_title("Choose files to back up");
+                    dialog.pick_files().unwrap_or_default()
+                },
+                |app, _, picked| app.add_sources(picked),
+            );
+        }
+        if clear {
+            self.confirm = Some(if included {
+                ConfirmAction::ClearSources
+            } else {
+                ConfirmAction::ClearExclusions
+            });
+        }
+        if add {
+            self.add_exclusion_draft();
+        }
+        if let Some(item) = remove {
+            let result = if included {
+                self.service.remove_source(&item)
+            } else {
+                self.service.remove_exclusion(&item)
+            };
+            if let Err(err) = result {
+                self.toast(ToastKind::Error, format!("Couldn't remove it. {err}"));
+            }
+            if let Err(err) = self.reload() {
+                self.toast(ToastKind::Error, err);
+            }
+        }
+    }
+
+    // ---- Backup ----
+
+    fn page_backup(&mut self, ui: &mut Ui, p: &Palette) {
+        page_header(ui, p, "Backup", |_| {});
+        ui.add_space(8.0);
+        let idle = !self.is_busy();
+        if let Some(problem) = &self.save_error {
+            section(ui, p, "", |ui, card| {
+                card.item(
+                    ui,
+                    (Icon::Alert, p.danger),
+                    "Not saved",
+                    problem,
+                    p.danger,
+                    0.0,
+                    |_| {},
+                );
+            });
+        }
+
+        let mut choose = false;
+        let mut open = false;
+        let file_name = format!(
+            "{}.{}",
+            backitup_core::strip_archive_extensions(self.backup_draft.archive_name.trim()),
+            extension_for(self.backup_draft.format, self.backup_draft.encrypt)
+        );
+        section(ui, p, "Save to", |ui, card| {
+            card.field(ui, "Folder", |ui| {
+                choose = input_with_button(
+                    ui,
+                    p,
+                    &mut self.save_location_draft,
+                    "Where backups are saved",
+                    "Choose",
+                    Icon::Folder,
+                    true,
+                )
+                .1;
+            });
+            card.field(ui, "Name", |ui| {
+                let width = ui.available_width();
+                text_input(
+                    ui,
+                    p,
+                    &mut self.backup_draft.archive_name,
+                    backitup_core::DEFAULT_ARCHIVE_NAME,
+                    width,
+                    false,
+                );
+            });
+            let width = button_width(ui, "Open folder", Some(Icon::External));
+            card.row(ui, "Backup file", &file_name, width, |ui| {
+                let second = ButtonKind::Secondary;
+                open = button(ui, p, "Open folder", Some(Icon::External), second, true).clicked();
+            });
+        });
+
+        let mut schedule_changed = false;
+        section(ui, p, "Schedule", |ui, card| {
+            card.row(
+                ui,
+                "Back up every day",
+                "Runs even when BackItUp is closed.",
+                40.0,
+                |ui| {
+                    schedule_changed =
+                        toggle_switch(ui, p, &mut self.schedule_enabled_draft, idle).changed();
+                },
+            );
+            card.row(ui, "Time", "24-hour clock, for example 21:30", 88.0, |ui| {
+                let field = text_input(ui, p, &mut self.schedule_time_draft, "HH:MM", 88.0, false);
+                if field.lost_focus() {
+                    schedule_changed = true;
+                }
+            });
+        });
+
+        section(ui, p, "Archive", |ui, card| {
+            card.row(
+                ui,
+                "Format",
+                "ZIP opens anywhere. TAR.ZST is smaller.",
+                176.0,
+                |ui| {
+                    let mut format = usize::from(self.backup_draft.format == ArchiveFormat::TarZst);
+                    if segmented(ui, p, &["ZIP", "TAR.ZST"], &mut format, true) {
+                        self.backup_draft.format =
+                            [ArchiveFormat::Zip, ArchiveFormat::TarZst][format];
+                    }
+                },
+            );
+            card.row(
+                ui,
+                "Compression",
+                "Higher is smaller and slower.",
+                264.0,
+                |ui| {
+                    let levels = [
+                        CompressionLevel::None,
+                        CompressionLevel::Fast,
+                        CompressionLevel::Normal,
+                        CompressionLevel::High,
+                    ];
+                    let mut level = levels
+                        .iter()
+                        .position(|item| *item == self.backup_draft.compression)
+                        .unwrap_or(0);
+                    if segmented(ui, p, &["None", "Fast", "Normal", "High"], &mut level, true) {
+                        self.backup_draft.compression = levels[level];
+                    }
+                },
+            );
+            card.row(
+                ui,
+                "Versions to keep",
+                "With more than one, each backup gets its own dated file.",
+                88.0,
+                |ui| {
+                    ui.spacing_mut().interact_size = Vec2::new(88.0, CONTROL);
+                    ui.add(
+                        egui::DragValue::new(&mut self.backup_draft.keep_snapshots)
+                            .range(1..=MAX_KEEP_SNAPSHOTS),
+                    );
+                },
+            );
+            card.row(ui, "When the drive is full", "", 264.0, |ui| {
+                let mut policy =
+                    usize::from(self.backup_draft.on_disk_full == DiskFullPolicy::DeleteOldest);
+                if segmented(ui, p, &["Stop", "Delete oldest"], &mut policy, true) {
+                    self.backup_draft.on_disk_full =
+                        [DiskFullPolicy::Fail, DiskFullPolicy::DeleteOldest][policy];
+                }
+            });
+        });
+
+        let has_password = self.snapshot.archive_password_set;
+        let mut store = false;
+        let mut forget = false;
+        section(ui, p, "Protection", |ui, card| {
+            let needed = self.backup_draft.encrypt && !has_password;
+            let hint = if needed {
+                "Save a password below before the next backup."
+            } else {
+                "Without the password, a backup cannot be opened."
+            };
+            card.row(ui, "Protect with a password", hint, 40.0, |ui| {
+                toggle_switch(ui, p, &mut self.backup_draft.encrypt, true);
+            });
+            if self.backup_draft.encrypt || has_password {
+                let label = if has_password {
+                    "New password"
+                } else {
+                    "Password"
+                };
+                card.field(ui, label, |ui| {
+                    let ready = idle && !self.archive_password_draft.is_empty();
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let width = ui.available_width()
+                            - button_width(ui, "Save password", Some(Icon::Check))
+                            - 8.0;
+                        text_input(
+                            ui,
+                            p,
+                            &mut self.archive_password_draft,
+                            "Type a password",
+                            width,
+                            true,
+                        );
+                        let second = ButtonKind::Secondary;
+                        store = button(ui, p, "Save password", Some(Icon::Check), second, ready)
+                            .clicked();
+                    });
+                });
+            }
+            if has_password {
+                let width = button_width(ui, "Remove", None);
+                card.row(ui, "A password is saved", "", width, |ui| {
+                    forget = button(ui, p, "Remove", None, ButtonKind::Danger, idle).clicked();
+                });
+            }
+        });
+
+        advanced(ui, p, &mut self.backup_advanced);
+        if self.backup_advanced {
+            section(ui, p, "", |ui, card| {
+                card.row(
+                    ui,
+                    "Skip files that can't be read",
+                    "Keeps going when a file is in use. Skipped files are listed in History.",
+                    40.0,
+                    |ui| {
+                        toggle_switch(ui, p, &mut self.backup_draft.skip_files_on_error, true);
+                    },
+                );
+                card.row(
+                    ui,
+                    "Follow .gitignore",
+                    "Leaves out what your code projects ignore.",
+                    40.0,
+                    |ui| {
+                        toggle_switch(ui, p, &mut self.backup_draft.respect_gitignore, true);
+                    },
+                );
+                card.row(
+                    ui,
+                    "Faster small files",
+                    "Uses more memory while backing up.",
+                    40.0,
+                    |ui| {
+                        toggle_switch(ui, p, &mut self.backup_draft.allow_file_preload, true);
+                    },
+                );
+                if self.backup_draft.allow_file_preload {
+                    card.row(ui, "Memory to use (GB)", "", 88.0, |ui| {
+                        ui.spacing_mut().interact_size = Vec2::new(88.0, CONTROL);
+                        ui.add(
+                            egui::DragValue::new(&mut self.backup_draft.preload_cache_gb)
+                                .range(0.25..=16.0)
+                                .speed(0.25),
+                        );
+                    });
+                }
+                card.field(ui, "Run after a successful backup", |ui| {
+                    hook_fields(ui, p, &mut self.backup_draft.on_success);
+                });
+                card.field(ui, "Run after a failed backup", |ui| {
+                    hook_fields(ui, p, &mut self.backup_draft.on_failure);
+                });
+            });
+        }
+
+        if choose {
+            self.pick(
+                ui.ctx(),
+                |dialog| {
+                    let dialog = dialog.set_title("Choose where backups are saved");
+                    dialog.pick_folder().into_iter().collect()
+                },
+                |app, _, picked| {
+                    if let Some(folder) = picked.first() {
+                        app.save_location_draft = folder.to_string_lossy().to_string();
+                    }
+                },
+            );
+        }
+        if open {
+            let folder = PathBuf::from(self.save_location_draft.trim());
+            self.open_reporting(&folder);
+        }
+        if schedule_changed {
+            self.apply_schedule_draft();
+        }
+        if store {
+            match self
+                .service
+                .set_archive_password(&self.archive_password_draft)
+            {
+                Ok(()) => {
+                    self.archive_password_draft.clear();
+                    self.snapshot.archive_password_set = true;
+                    self.toast(ToastKind::Success, "Password saved.");
+                }
+                Err(err) => self.toast(
+                    ToastKind::Error,
+                    format!("Couldn't save the password. {err}"),
+                ),
+            }
+        }
+        if forget {
+            match self.service.clear_archive_password() {
+                Ok(()) => {
+                    self.snapshot.archive_password_set = false;
+                    self.toast(ToastKind::Success, "Password removed.");
+                }
+                Err(err) => self.toast(
+                    ToastKind::Error,
+                    format!("Couldn't remove the password. {err}"),
+                ),
+            }
+        }
+    }
+
+    // ---- Destinations ----
+
+    fn page_destinations(&mut self, ui: &mut Ui, p: &Palette) {
+        page_header(ui, p, "Destinations", |_| {});
+        ui.add_space(8.0);
+        let idle = !self.is_busy();
+        let views = self.snapshot.connectors.clone();
+        let local = views.iter().find(|view| view.descriptor.id == LOCAL);
+        let drive = views.iter().find(|view| view.descriptor.id == DRIVE);
+        let local_on = self.connected(LOCAL);
+        let drive_on = self.connected(DRIVE);
+
+        let mut choice = match (
+            self.upload_draft.auto_upload,
+            self.upload_draft.connector_id.as_deref(),
+        ) {
+            (true, Some(LOCAL)) => 1,
+            (true, Some(DRIVE)) => 2,
+            _ => 0,
+        };
+        let mut chose = false;
+        section(ui, p, "", |ui, card| {
+            card.row(
+                ui,
+                "After each backup, copy it to",
+                "Set up a destination below to choose it.",
+                288.0,
+                |ui| {
+                    chose = segmented(
+                        ui,
+                        p,
+                        &["Nowhere", "Folder", "Google Drive"],
+                        &mut choice,
+                        idle,
+                    );
+                },
+            );
+        });
+        if chose {
+            match choice {
+                1 if !local_on => self.toast(ToastKind::Info, "Choose a folder below first."),
+                2 if !drive_on => self.toast(ToastKind::Info, "Connect Google Drive below first."),
+                _ => {
+                    self.upload_draft.auto_upload = choice > 0;
+                    if choice > 0 {
+                        self.upload_draft.connector_id =
+                            Some([LOCAL, DRIVE][choice - 1].to_string());
+                    }
+                }
+            }
+        }
+
+        let mut connect_folder = false;
+        let mut choose = false;
+        let mut copy_to = None;
+        let mut disconnect = None;
+        section(ui, p, "Folder", |ui, card| {
+            card.field(
+                ui,
+                "Keep a second copy on another drive or network share",
+                |ui| {
+                    let (field, clicked) = input_with_button(
+                        ui,
+                        p,
+                        &mut self.local_dir_draft,
+                        r"For example E:\Backups or \\server\backups",
+                        "Choose",
+                        Icon::Folder,
+                        idle,
+                    );
+                    choose = clicked;
+                    if field.lost_focus() {
+                        connect_folder = true;
+                    }
+                },
+            );
+            if let Some(view) = local {
+                if view.status.configured && !view.status.connected && view.record.is_some() {
+                    card.item(
+                        ui,
+                        (Icon::Alert, p.warning),
+                        "Not connected",
+                        "Choose the folder again to use it.",
+                        p.text_muted,
+                        0.0,
+                        |_| {},
+                    );
+                }
+            }
+            card.row(
+                ui,
+                "Check each copy",
+                "Reads the copy back to make sure it matches.",
+                40.0,
+                |ui| {
+                    if toggle_switch(ui, p, &mut self.local_verify_draft, idle).changed()
+                        && local_on
+                    {
+                        connect_folder = true;
+                    }
+                },
+            );
+            if local_on {
+                destination_actions(
+                    ui,
+                    p,
+                    card,
+                    "Connected",
+                    idle,
+                    LOCAL,
+                    &mut copy_to,
+                    &mut disconnect,
+                );
+            }
+        });
+
+        let mut sign_in = false;
+        let mut key_file = false;
+        section(ui, p, "Google Drive", |ui, card| {
+            let account = drive
+                .filter(|view| view.status.connected)
+                .map(|view| view.status.detail.clone());
+            if let Some(account) = account {
+                destination_actions(
+                    ui,
+                    p,
+                    card,
+                    &account,
+                    idle,
+                    DRIVE,
+                    &mut copy_to,
+                    &mut disconnect,
+                );
+            } else if self.drive_ready() {
+                let width = button_width(ui, "Connect", Some(Icon::External));
+                card.row(
+                    ui,
+                    "Connect your Google account",
+                    "Your browser opens so you can sign in.",
+                    width,
+                    |ui| {
+                        let primary = ButtonKind::Primary;
+                        sign_in =
+                            button(ui, p, "Connect", Some(Icon::External), primary, idle).clicked();
+                    },
+                );
+            } else {
+                let width = button_width(ui, "Add key file", Some(Icon::File));
+                card.row(
+                    ui,
+                    "Not set up in this version",
+                    "Add a Google key file (.json) to turn it on.",
+                    width,
+                    |ui| {
+                        let second = ButtonKind::Secondary;
+                        key_file =
+                            button(ui, p, "Add key file", Some(Icon::File), second, idle).clicked();
+                    },
+                );
+            }
+        });
+
+        advanced(ui, p, &mut self.copy_advanced);
+        if self.copy_advanced {
+            section(ui, p, "", |ui, card| {
+                card.field(ui, "Name of the copy", |ui| {
+                    let width = ui.available_width();
+                    text_input(
+                        ui,
+                        p,
+                        &mut self.upload_draft.remote_name,
+                        backitup_core::DEFAULT_ARCHIVE_NAME,
+                        width,
+                        false,
+                    );
+                });
+                card.field(ui, "Run after a successful copy", |ui| {
+                    hook_fields(ui, p, &mut self.upload_draft.on_success);
+                });
+                card.field(ui, "Run after a failed copy", |ui| {
+                    hook_fields(ui, p, &mut self.upload_draft.on_failure);
+                });
+            });
+        }
+
+        if choose {
+            self.pick(
+                ui.ctx(),
+                |dialog| {
+                    let dialog = dialog.set_title("Choose a folder for the second copy");
+                    dialog.pick_folder().into_iter().collect()
+                },
+                |app, _, picked| {
+                    if let Some(folder) = picked.first() {
+                        app.local_dir_draft = folder.to_string_lossy().to_string();
+                        app.connect_folder();
+                    }
+                },
+            );
+        }
+        if connect_folder {
+            self.connect_folder();
+        }
+        if sign_in {
+            self.spawn_connect(DRIVE, json!({}));
+        }
+        if key_file {
+            self.pick(
+                ui.ctx(),
+                |dialog| {
+                    let dialog = dialog
+                        .set_title("Choose your Google key file")
+                        .add_filter("Key file", &["json"]);
+                    dialog.pick_file().into_iter().collect()
+                },
+                |app, _, picked| {
+                    let Some(file) = picked.first() else {
+                        return;
+                    };
+                    match read_google_client_json(file) {
+                        Ok((id, secret)) => {
+                            app.spawn_connect(
+                                DRIVE,
+                                json!({"client_id": id, "client_secret": secret}),
+                            );
+                        }
+                        Err(err) => app.toast(ToastKind::Error, err),
+                    }
+                },
+            );
+        }
+        if let Some(id) = copy_to {
+            self.spawn_upload(Some(id.to_string()));
+        }
+        if let Some(id) = disconnect {
+            self.confirm = Some(ConfirmAction::Disconnect {
+                id: id.to_string(),
+                name: connector_name(id).to_string(),
+            });
+        }
+    }
+
+    /// Whether Google sign-in can start without a key file.
+    fn drive_ready(&self) -> bool {
+        backitup_connectors::google_has_bundled_client()
+            || self.snapshot.connectors.iter().any(|view| {
+                view.descriptor.id == DRIVE
+                    && view.record.as_ref().is_some_and(|record| {
+                        record
+                            .settings
+                            .get("client_id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|id| !id.is_empty())
+                    })
+            })
+    }
+
+    /// Connect the folder in the draft, if it differs from what is saved.
+    fn connect_folder(&mut self) {
+        let folder = self.local_dir_draft.trim().to_string();
+        if folder.is_empty() {
+            return;
+        }
+        let saved = self
+            .snapshot
+            .connectors
+            .iter()
+            .find(|view| view.descriptor.id == LOCAL)
+            .filter(|view| view.status.connected)
+            .and_then(|view| view.record.as_ref())
+            .map(|record| record.settings.clone());
+        let same = saved.is_some_and(|settings| {
+            settings.get("destination_dir").and_then(Value::as_str) == Some(folder.as_str())
+                && settings.get("verify_copy").and_then(Value::as_bool)
+                    == Some(self.local_verify_draft)
+        });
+        if !same {
+            let verify = self.local_verify_draft;
+            self.spawn_connect(
+                LOCAL,
+                json!({"destination_dir": folder, "verify_copy": verify}),
+            );
+        }
+    }
+
+    // ---- Tools ----
+
+    fn page_tools(&mut self, ui: &mut Ui, p: &Palette, ctx: &Context) {
+        let idle = !self.is_busy();
+        let restoring = self.tool_tab == 0;
+        let mut latest = false;
+        page_header(ui, p, "Tools", |ui| {
+            if restoring {
+                let second = ButtonKind::Secondary;
+                latest =
+                    button(ui, p, "Use latest backup", Some(Icon::Clock), second, idle).clicked();
+            }
+        });
+        ui.add_space(8.0);
+        tabs(
+            ui,
+            p,
+            &["Restore", "Compress", "Extract"],
+            &mut self.tool_tab,
+        );
+        match self.tool_tab {
+            0 => self.tool_restore(ui, p),
+            1 => self.tool_compress(ui, p, ctx),
+            _ => self.tool_extract(ui, p),
+        }
+        if latest {
+            self.use_latest_backup();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn use_latest_backup_for_test(&mut self) {
+        self.use_latest_backup();
+    }
+
+    fn use_latest_backup(&mut self) {
+        let found = self
+            .snapshot
+            .backups
+            .iter()
+            .filter(|run| run.status == RunStatus::Success)
+            .filter_map(|run| run.archive_path.as_deref().map(PathBuf::from))
+            .find(|path| path.is_file())
+            .or_else(|| Some(self.snapshot.config.archive_path()).filter(|path| path.is_file()));
+        match found {
+            Some(path) => self.choose_archive(path),
+            None => self.toast(
+                ToastKind::Warning,
+                "No backup file yet. Run a backup first.",
+            ),
+        }
+    }
+
+    fn choose_archive(&mut self, path: PathBuf) {
+        self.archive_path_draft = path.to_string_lossy().to_string();
+        self.archive_result = None;
+        self.inspect_current_archive();
+    }
+
+    fn tool_restore(&mut self, ui: &mut Ui, p: &Palette) {
+        let idle = !self.is_busy();
+        let mut choose = false;
+        let mut inspect = false;
+        let mut check = false;
+        section(ui, p, "Backup", |ui, card| {
+            card.field(ui, "File", |ui| {
+                let (field, clicked) = input_with_button(
+                    ui,
+                    p,
+                    &mut self.archive_path_draft,
+                    "A .zip or .tar.zst file",
+                    "Choose",
+                    Icon::Archive,
+                    idle,
+                );
+                choose = clicked;
+                if field.changed() {
+                    self.archive_info = None;
+                    self.archive_result = None;
+                }
+                if field.lost_focus() {
+                    inspect = true;
+                }
+            });
+            if let Some(info) = &self.archive_info {
+                let detail = format!(
+                    "{}  ·  {} unpacked",
+                    plural(info.files as usize, "file"),
+                    format_bytes(info.total_uncompressed_bytes)
+                );
+                let width = button_width(ui, "Check for damage", Some(Icon::Shield));
+                card.row(ui, "Contents", &detail, width, |ui| {
+                    let second = ButtonKind::Secondary;
+                    check = button(ui, p, "Check for damage", Some(Icon::Shield), second, idle)
+                        .clicked();
+                });
+            }
+        });
+
+        let mut browse = false;
+        let mut extract = false;
+        section(ui, p, "Restore to", |ui, card| {
+            card.field(ui, "Folder", |ui| {
+                browse = input_with_button(
+                    ui,
+                    p,
+                    &mut self.restore_dest_draft,
+                    "Where the files go",
+                    "Choose",
+                    Icon::Folder,
+                    idle,
+                )
+                .1;
+            });
+            card.row(
+                ui,
+                "Replace existing files",
+                "Off keeps files that are already there.",
+                40.0,
+                |ui| {
+                    toggle_switch(ui, p, &mut self.overwrite_restore, idle);
+                },
+            );
+            card.block(ui, |ui| {
+                right_panel(ui, CONTROL, Align::Center, |ui| {
+                    let ready = idle && !self.archive_path_draft.trim().is_empty();
+                    let primary = ButtonKind::Primary;
+                    extract = button(ui, p, "Restore files", Some(Icon::Download), primary, ready)
+                        .clicked();
+                });
+            });
+        });
+
+        let mut open = None;
+        if let Some(result) = &self.archive_result {
+            section(ui, p, "Result", |ui, card| match result {
+                ArchiveOpResult::Verified(report) => {
+                    let (icon, color, title) = if report.warnings.is_empty() {
+                        (Icon::Check, p.success, "No damage found")
+                    } else {
+                        (Icon::Alert, p.warning, "Some problems were found")
+                    };
+                    let detail = report.warnings.first().cloned().unwrap_or_else(|| {
+                        format!("{} checked", format_bytes(report.bytes_checked))
+                    });
+                    card.item(ui, (icon, color), title, &detail, p.text_muted, 0.0, |_| {});
+                }
+                ArchiveOpResult::Extracted(outcome) => {
+                    let mut detail = format!(
+                        "{} restored",
+                        plural(outcome.files_extracted as usize, "file")
+                    );
+                    if outcome.skipped_existing > 0 {
+                        detail.push_str(&format!(
+                            "  ·  {} kept as they were",
+                            outcome.skipped_existing
+                        ));
+                    }
+                    let width = button_width(ui, "Open folder", Some(Icon::External));
+                    card.item(
+                        ui,
+                        (Icon::Check, p.success),
+                        "Restore finished",
+                        &detail,
+                        p.text_muted,
+                        width,
+                        |ui| {
+                            let second = ButtonKind::Secondary;
+                            if button(ui, p, "Open folder", Some(Icon::External), second, true)
+                                .clicked()
+                            {
+                                open = Some(outcome.destination.clone());
+                            }
+                        },
+                    );
+                }
+            });
+        }
+
+        if choose {
+            self.pick(
+                ui.ctx(),
+                |dialog| {
+                    let dialog = dialog
+                        .set_title("Choose a backup")
+                        .add_filter("Backups", &["zip", "zst", "zstd", "age"]);
+                    dialog.pick_file().into_iter().collect()
+                },
+                |app, _, picked| {
+                    if let Some(file) = picked.into_iter().next() {
+                        app.choose_archive(file);
+                    }
+                },
+            );
+        }
+        if inspect && self.archive_info.is_none() && !self.archive_path_draft.trim().is_empty() {
+            self.inspect_current_archive();
+        }
+        if browse {
+            self.pick(
+                ui.ctx(),
+                |dialog| {
+                    let dialog = dialog.set_title("Choose where restored files go");
+                    dialog.pick_folder().into_iter().collect()
+                },
+                |app, _, picked| {
+                    if let Some(folder) = picked.first() {
+                        app.restore_dest_draft = folder.to_string_lossy().to_string();
+                    }
+                },
+            );
+        }
+        if check {
+            self.spawn_verify();
+        }
+        if extract {
+            self.spawn_extract();
+        }
+        if let Some(folder) = open {
+            self.open_reporting(&folder);
+        }
+    }
+
+    pub(super) fn add_compress_items(&mut self, paths: Vec<PathBuf>) {
+        for path in paths {
+            if !self.compress_items.contains(&path) {
+                self.compress_items.push(path);
+            }
+        }
+    }
+
+    fn tool_compress(&mut self, ui: &mut Ui, p: &Palette, ctx: &Context) {
+        let idle = !self.is_busy();
+        let mut files = false;
+        let mut folders = false;
+        let mut clear = false;
+        let mut go = false;
+        let mut remove = None;
+        section(ui, p, "", |ui, card| {
+            card.block(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let second = ButtonKind::Secondary;
+                    files = button(ui, p, "Add files", Some(Icon::File), second, idle).clicked();
+                    folders =
+                        button(ui, p, "Add folders", Some(Icon::Folder), second, idle).clicked();
+                    right_panel(ui, CONTROL, Align::Center, |ui| {
+                        let ready = idle && !self.compress_items.is_empty();
+                        let primary = ButtonKind::Primary;
+                        go = button(ui, p, "Compress", Some(Icon::Archive), primary, ready)
+                            .clicked();
+                        if ready {
+                            clear = button(ui, p, "Clear list", None, ButtonKind::Quiet, idle)
+                                .clicked();
+                        }
+                    });
+                });
+            });
+            picked_items(
+                ui,
+                p,
+                card,
+                &self.compress_items,
+                "Add what you want in one archive.",
+                &mut remove,
+            );
+        });
+        let mut show = None;
+        if let Some(path) = &self.last_compressed {
+            section(ui, p, "Result", |ui, card| {
+                let width = button_width(ui, "Show file", Some(Icon::External));
+                card.item(
+                    ui,
+                    (Icon::Check, p.success),
+                    &file_name_of(&path.to_string_lossy()),
+                    &path.to_string_lossy(),
+                    p.text_faint,
+                    width,
+                    |ui| {
+                        let second = ButtonKind::Secondary;
+                        if button(ui, p, "Show file", Some(Icon::External), second, true).clicked()
+                        {
+                            show = Some(path.clone());
+                        }
+                    },
+                );
+            });
+        }
+        if files {
+            self.pick(
+                ui.ctx(),
+                |dialog| dialog.pick_files().unwrap_or_default(),
+                |app, _, picked| app.add_compress_items(picked),
+            );
+        }
+        if folders {
+            self.pick(
+                ui.ctx(),
+                |dialog| dialog.pick_folders().unwrap_or_default(),
+                |app, _, picked| app.add_compress_items(picked),
+            );
+        }
+        if let Some(path) = remove {
+            self.compress_items.retain(|item| item != &path);
+        }
+        if clear {
+            self.compress_items.clear();
+        }
+        if go {
+            let items = self.compress_items.clone();
+            self.spawn_quick_compress(&items, ctx);
+        }
+        if let Some(path) = show {
+            self.show_reporting(&path);
+        }
+    }
+
+    fn tool_extract(&mut self, ui: &mut Ui, p: &Palette) {
+        let idle = !self.is_busy();
+        let mut add = false;
+        let mut go = false;
+        let mut remove = None;
+        section(ui, p, "", |ui, card| {
+            card.block(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let second = ButtonKind::Secondary;
+                    add =
+                        button(ui, p, "Add archives", Some(Icon::Archive), second, idle).clicked();
+                    right_panel(ui, CONTROL, Align::Center, |ui| {
+                        let ready = idle && !self.extract_items.is_empty();
+                        let primary = ButtonKind::Primary;
+                        go = button(ui, p, "Extract", Some(Icon::Download), primary, ready)
+                            .clicked();
+                    });
+                });
+            });
+            picked_items(
+                ui,
+                p,
+                card,
+                &self.extract_items,
+                "Each archive is extracted into a new folder beside it.",
+                &mut remove,
+            );
+        });
+        if add {
+            self.pick(
+                ui.ctx(),
+                |dialog| {
+                    let dialog = dialog.add_filter("Archives", &["zip", "zst", "zstd", "age"]);
+                    dialog.pick_files().unwrap_or_default()
+                },
+                |app, _, picked| {
+                    for path in picked {
+                        if !app.extract_items.contains(&path) {
+                            app.extract_items.push(path);
+                        }
+                    }
+                },
+            );
+        }
+        if let Some(path) = remove {
+            self.extract_items.retain(|item| item != &path);
+        }
+        if go {
+            let items = self.extract_items.clone();
+            self.spawn_quick_decompress(&items);
+        }
+    }
+
+    // ---- History ----
+
+    fn page_history(&mut self, ui: &mut Ui, p: &Palette) {
+        let any = !self.snapshot.backups.is_empty() || !self.snapshot.transfers.is_empty();
+        let idle = !self.is_busy();
+        let mut clear = false;
+        page_header(ui, p, "History", |ui| {
+            if any {
+                clear = button(ui, p, "Clear history", None, ButtonKind::Quiet, idle).clicked();
+            }
+        });
+        ui.add_space(8.0);
+        let mut tab = usize::from(self.activity_tab == ActivityTab::Uploads);
+        let mut filter = match self.history_filter {
+            HistoryFilter::All => 0,
+            HistoryFilter::Success => 1,
+            HistoryFilter::Failed => 2,
+        };
+        let mut filtered = false;
+        ui.horizontal(|ui| {
+            ui.allocate_ui(Vec2::new(200.0, CONTROL), |ui| {
+                segmented(ui, p, &["Backups", "Copies"], &mut tab, true);
+            });
+            right_panel(ui, CONTROL, Align::Center, |ui| {
+                ui.allocate_ui(Vec2::new(240.0, CONTROL), |ui| {
+                    filtered = segmented(ui, p, &["All", "Succeeded", "Failed"], &mut filter, true);
+                });
+            });
+        });
+        ui.add_space(16.0);
+        self.activity_tab = if tab == 0 {
+            ActivityTab::Backups
+        } else {
+            ActivityTab::Uploads
+        };
+
+        let mut show = None;
+        section(ui, p, "", |ui, card| {
+            let (empty, title) = match self.activity_tab {
+                ActivityTab::Backups => (self.snapshot.backups.is_empty(), "No backups to show"),
+                ActivityTab::Uploads => (self.snapshot.transfers.is_empty(), "No copies to show"),
+            };
+            if empty {
+                card.block(ui, |ui| {
+                    crate::widgets::empty_state(
+                        ui,
+                        Icon::Clock,
+                        p,
+                        title,
+                        "They appear here after they run.",
+                    );
+                });
+                return;
+            }
+            match self.activity_tab {
+                ActivityTab::Backups => {
+                    for run in &self.snapshot.backups {
+                        run_item(ui, p, card, run, &mut show);
+                    }
+                }
+                ActivityTab::Uploads => {
+                    for transfer in &self.snapshot.transfers {
+                        let (color, icon, _) = run_state(p, transfer.status);
+                        let detail = match &transfer.error {
+                            Some(error) => friendly(error),
+                            None => format!(
+                                "{}  ·  {}",
+                                time_short(transfer.started_at),
+                                format_bytes(transfer.bytes_sent)
+                            ),
+                        };
+                        let place = match transfer.connector_id.as_str() {
+                            DRIVE => "Google Drive",
+                            _ => "Folder",
+                        };
+                        let detail_color = if transfer.error.is_some() {
+                            p.danger
+                        } else {
+                            p.text_muted
+                        };
+                        card.item(
+                            ui,
+                            (icon, color),
+                            &format!("{}  ·  {place}", transfer.remote_name),
+                            &detail,
+                            detail_color,
+                            0.0,
+                            |_| {},
+                        );
+                    }
+                }
+            }
+        });
+
+        if clear {
+            self.confirm = Some(ConfirmAction::ClearHistory);
+        }
+        if filtered {
+            self.history_filter = [
+                HistoryFilter::All,
+                HistoryFilter::Success,
+                HistoryFilter::Failed,
+            ][filter];
+            if let Err(err) = self.reload() {
+                self.toast(ToastKind::Error, err);
+            }
+        }
+        if let Some(path) = show {
+            self.show_reporting(&path);
+        }
+    }
+
+    // ---- Settings ----
+
+    fn page_settings(&mut self, ui: &mut Ui, p: &Palette, ctx: &Context) {
+        page_header(ui, p, "Settings", |_| {});
+        ui.add_space(8.0);
+        let mut theme_choice =
+            usize::from(self.snapshot.config.general.theme == ThemePreference::Light);
+        let mut material = WindowMaterial::ALL
+            .iter()
+            .position(|item| *item == self.snapshot.config.general.window_material)
+            .unwrap_or(0);
+        let mut theme_changed = false;
+        let mut material_changed = false;
+        section(ui, p, "Appearance", |ui, card| {
+            card.row(ui, "Theme", "", 176.0, |ui| {
+                theme_changed = segmented(ui, p, &["Dark", "Light"], &mut theme_choice, true);
+            });
+            card.row(
+                ui,
+                "Window style",
+                "How much of your desktop shows through.",
+                264.0,
+                |ui| {
+                    let labels = WindowMaterial::ALL.map(WindowMaterial::label);
+                    material_changed = segmented(ui, p, &labels, &mut material, true);
+                },
+            );
+        });
+        if theme_changed {
+            self.save_general_theme([ThemePreference::Dark, ThemePreference::Light][theme_choice]);
+        }
+        if material_changed {
+            self.save_general_material(WindowMaterial::ALL[material]);
+        }
+
+        let mut notify = self.snapshot.config.general.allow_notifications;
+        let mut close = self.snapshot.config.general.close_after_archive_task;
+        let mut startup_check = self.snapshot.config.general.check_updates;
+        section(ui, p, "General", |ui, card| {
+            card.row(ui, "Show notifications", "", 40.0, |ui| {
+                if toggle_switch(ui, p, &mut notify, true).changed() {
+                    self.save_general(|general| general.allow_notifications = notify);
+                }
+            });
+            card.row(
+                ui,
+                "Close after compressing or extracting",
+                "Opens the folder with the result first.",
+                40.0,
+                |ui| {
+                    if toggle_switch(ui, p, &mut close, true).changed() {
+                        self.save_general(|general| general.close_after_archive_task = close);
+                    }
+                },
+            );
+        });
+
+        let newer = match &self.update_status {
+            Some(Ok(status)) if status.newer => Some(status.release_url.clone()),
+            _ => None,
+        };
+        let message = match (&self.update_rx, &self.update_status) {
+            (Some(_), _) => "Checking for updates".to_string(),
+            (None, Some(Ok(status))) if status.newer => {
+                format!("Version {} is available.", status.latest)
+            }
+            (None, Some(Ok(_))) => "You're up to date.".to_string(),
+            (None, Some(Err(_))) => "Couldn't check for updates. Try again later.".to_string(),
+            (None, None) => String::new(),
+        };
+        let checking = self.update_rx.is_some();
+        let mut check = false;
+        let mut release = false;
+        section(ui, p, "Updates", |ui, card| {
+            let label = if newer.is_some() {
+                "Get update"
+            } else {
+                "Check now"
+            };
+            let width = button_width(ui, label, Some(Icon::Refresh));
+            let version = format!("Version {}", env!("CARGO_PKG_VERSION"));
+            card.row(ui, &version, &message, width, |ui| {
+                if newer.is_some() {
+                    let primary = ButtonKind::Primary;
+                    release = button(ui, p, label, Some(Icon::External), primary, true).clicked();
+                } else {
+                    let second = ButtonKind::Secondary;
+                    check = button(ui, p, label, Some(Icon::Refresh), second, !checking).clicked();
+                }
+            });
+            card.row(ui, "Check when BackItUp starts", "", 40.0, |ui| {
+                if toggle_switch(ui, p, &mut startup_check, true).changed() {
+                    self.save_general(|general| general.check_updates = startup_check);
+                }
+            });
+        });
+
+        let mut data = false;
+        let mut log = false;
+        let mut reset = false;
+        let idle = !self.is_busy();
+        section(ui, p, "Data", |ui, card| {
+            let width = button_width(ui, "Open", Some(Icon::External));
+            let folder = self.snapshot.data_dir.to_string_lossy().to_string();
+            card.row(ui, "Settings and history", &folder, width, |ui| {
+                let second = ButtonKind::Secondary;
+                data = button(ui, p, "Open", Some(Icon::External), second, true).clicked();
+            });
+            let width = button_width(ui, "View", Some(Icon::File));
+            card.row(
+                ui,
+                "Problem log",
+                "Useful when something goes wrong.",
+                width,
+                |ui| {
+                    let second = ButtonKind::Secondary;
+                    log = button(ui, p, "View", Some(Icon::File), second, true).clicked();
+                },
+            );
+            let width = button_width(ui, "Reset", None);
+            card.row(
+                ui,
+                "Reset settings",
+                "Your files and backups stay.",
+                width,
+                |ui| {
+                    reset = button(ui, p, "Reset", None, ButtonKind::Danger, idle).clicked();
+                },
+            );
+        });
+
+        if check {
+            if maintenance::update_repo(&self.snapshot.config).is_none() {
+                self.toast(ToastKind::Info, "Updates aren't available in this version.");
+            } else {
+                self.update_status = None;
+                self.start_update_check(ctx);
+            }
+        }
+        if release {
+            if let Some(url) = newer {
+                if let Err(err) = open_link(&url) {
+                    self.toast(ToastKind::Error, format!("Couldn't open the page. {err}"));
+                }
+            }
+        }
+        if data {
+            let dir = self.snapshot.data_dir.clone();
+            self.open_reporting(&dir);
+        }
+        if log {
+            let path = maintenance::error_log_path(&self.snapshot.data_dir);
+            if !path.is_file() {
+                self.toast(ToastKind::Info, "No problems have been logged.");
+            } else if let Err(err) = Command::new("notepad.exe").arg(&path).spawn() {
+                self.toast(ToastKind::Error, format!("Couldn't open the log. {err}"));
+            }
+        }
+        if reset {
+            self.confirm = Some(ConfirmAction::ResetSettings);
+        }
+    }
+}
+
+/// Page tabs: the same control as a choice, sized to its labels.
+fn tabs(ui: &mut Ui, p: &Palette, labels: &[&str], selected: &mut usize) {
+    ui.allocate_ui(Vec2::new(128.0 * labels.len() as f32, CONTROL), |ui| {
+        segmented(ui, p, labels, selected, true);
+    });
+    ui.add_space(8.0);
+}
+
+/// The heading that shows and hides the less common settings.
+fn advanced(ui: &mut Ui, p: &Palette, open: &mut bool) {
+    let label = "Advanced";
+    let width = button_width(ui, label, Some(Icon::ChevronRight));
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, CONTROL), Sense::click());
+    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    let turn = ui
+        .ctx()
+        .animate_bool_with_time(response.id.with("turn"), *open, 0.16);
+    let color = if response.hovered() {
+        p.text
+    } else {
+        p.text_muted
+    };
+    let center = egui::pos2(rect.left() + 6.0, rect.center().y);
+    let angle = turn * std::f32::consts::FRAC_PI_2;
+    let turned = |x: f32, y: f32| {
+        center
+            + Vec2::new(
+                x * angle.cos() - y * angle.sin(),
+                x * angle.sin() + y * angle.cos(),
+            )
+    };
+    ui.painter().add(egui::Shape::line(
+        vec![turned(-2.0, -4.0), turned(2.0, 0.0), turned(-2.0, 4.0)],
+        Stroke::new(1.4_f32, color),
+    ));
+    ui.painter().text(
+        egui::pos2(rect.left() + 20.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        theme::semibold(13.0),
+        color,
+    );
+    if response.clicked() {
+        *open = !*open;
+    }
+    ui.add_space(8.0);
+}
+
+/// Program and arguments side by side.
+fn hook_fields(ui: &mut Ui, p: &Palette, hook: &mut HookConfig) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let room = ui.available_width() - 8.0;
+        let program = (room * 0.6).floor();
+        text_input(ui, p, &mut hook.program, "Program", program, false);
+        text_input(ui, p, &mut hook.args, "Options", room - program, false);
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn destination_actions(
+    ui: &mut Ui,
+    p: &Palette,
+    card: &mut Card,
+    title: &str,
+    idle: bool,
+    id: &'static str,
+    copy: &mut Option<&'static str>,
+    disconnect: &mut Option<&'static str>,
+) {
+    let width = button_width(ui, "Copy latest now", Some(Icon::Upload))
+        + button_width(ui, "Disconnect", None)
+        + 8.0;
+    card.item(
+        ui,
+        (Icon::Check, p.success),
+        title,
+        "",
+        p.text_muted,
+        width,
+        |ui| {
+            if button(ui, p, "Disconnect", None, ButtonKind::Danger, idle).clicked() {
+                *disconnect = Some(id);
+            }
+            let second = ButtonKind::Secondary;
+            if button(ui, p, "Copy latest now", Some(Icon::Upload), second, idle).clicked() {
+                *copy = Some(id);
+            }
+        },
+    );
+}
+
+fn picked_items(
+    ui: &mut Ui,
+    p: &Palette,
+    card: &mut Card,
+    items: &[PathBuf],
+    hint: &str,
+    remove: &mut Option<PathBuf>,
+) {
+    if items.is_empty() {
+        card.block(ui, |ui| {
+            ui.label(
+                RichText::new(hint)
+                    .font(theme::regular(12.0))
+                    .color(p.text_muted),
+            );
+        });
+    }
+    for item in items {
+        let full = item.to_string_lossy();
+        let icon = if item.is_dir() {
+            Icon::Folder
+        } else {
+            Icon::File
+        };
+        card.item(
+            ui,
+            (icon, p.text_muted),
+            &file_name_of(&full),
+            &full,
+            p.text_faint,
+            CONTROL,
+            |ui| {
+                if icon_button(ui, p, Icon::X, "Remove", true).clicked() {
+                    *remove = Some(item.clone());
+                }
+            },
+        );
+    }
+}
+
+fn run_state(p: &Palette, status: RunStatus) -> (Color32, Icon, &'static str) {
+    match status {
+        RunStatus::Success => (p.success, Icon::Check, "Succeeded"),
+        RunStatus::Failed => (p.danger, Icon::Alert, "Failed"),
+        RunStatus::Cancelled => (p.warning, Icon::X, "Cancelled"),
+        RunStatus::Running => (p.accent, Icon::Clock, "Running"),
+        RunStatus::Interrupted => (p.warning, Icon::Alert, "Interrupted"),
+    }
+}
+
+/// One backup in a list, with "Show" when its file is still known.
+fn run_item(
+    ui: &mut Ui,
+    p: &Palette,
+    card: &mut Card,
+    run: &backitup_store::BackupRun,
+    show: &mut Option<PathBuf>,
+) {
+    let (color, icon, word) = run_state(p, run.status);
+    let file = run
+        .archive_path
+        .as_deref()
+        .filter(|_| run.status == RunStatus::Success)
+        .map(PathBuf::from);
+    let detail = match run.status {
+        RunStatus::Success => {
+            let mut detail = format!(
+                "{}  ·  {}  ·  {}",
+                plural(run.backed_up_files as usize, "file"),
+                format_bytes(run.archive_bytes),
+                format_duration(Duration::from_millis(run.duration_ms))
+            );
+            if run.skipped_files_count > 0 {
+                detail.push_str(&format!("  ·  {} skipped", run.skipped_files_count));
+            }
+            detail
+        }
+        _ => run
+            .error
+            .as_deref()
+            .map(friendly)
+            .unwrap_or_else(|| word.to_string()),
+    };
+    let detail_color = if run.status == RunStatus::Failed {
+        p.danger
+    } else {
+        p.text_muted
+    };
+    let width = if file.is_some() {
+        button_width(ui, "Show", None)
+    } else {
+        0.0
+    };
+    card.item(
+        ui,
+        (icon, color),
+        &time_short(run.started_at),
+        &detail,
+        detail_color,
+        width,
+        |ui| {
+            if let Some(file) = file {
+                if button(ui, p, "Show", None, ButtonKind::Quiet, true).clicked() {
+                    *show = Some(file);
+                }
+            }
+        },
+    );
+}
+
+const JOB_SIZE: Vec2 = Vec2::new(408.0, 176.0);
+const JOB_MARGIN: i8 = 24;
+
+/// What was pressed in the progress window.
+#[derive(Default)]
+struct JobActions {
+    pause: bool,
+    cancel: bool,
+    done: bool,
+    show: Option<PathBuf>,
+    open: Option<PathBuf>,
+}
+
+fn job_body(
+    ui: &mut Ui,
+    p: &Palette,
+    running: &Option<Running>,
+    finished: &Option<Finished>,
+    actions: &mut JobActions,
+) {
+    let (rect, _) = ui.allocate_exact_size(JOB_SIZE, Sense::hover());
+    let buttons = Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - CONTROL), rect.max);
+    let mut row = ui.new_child(
+        UiBuilder::new()
+            .max_rect(buttons)
+            .layout(Layout::right_to_left(Align::Center)),
+    );
+    row.spacing_mut().item_spacing.x = 8.0;
+    let kind = ButtonKind::Secondary;
+    if let Some(job) = running {
+        paint_running(ui, p, rect, job);
+        actions.cancel |= button(&mut row, p, "Cancel", None, kind, true).clicked();
+        if job.can_pause {
+            let (label, icon) = if job.paused {
+                ("Resume", Icon::Play)
+            } else {
+                ("Pause", Icon::Pause)
+            };
+            actions.pause |= button(&mut row, p, label, Some(icon), kind, true).clicked();
+        }
+    } else if let Some(finished) = finished {
+        paint_finished(ui, p, rect, finished);
+        actions.done |= button(&mut row, p, "Done", None, ButtonKind::Primary, true).clicked();
+        if let Some(file) = &finished.file {
+            if button(&mut row, p, "Show file", None, kind, true).clicked() {
+                actions.show = Some(file.clone());
+            }
+        }
+        if let Some(folder) = &finished.folder {
+            if button(&mut row, p, "Open folder", None, kind, true).clicked() {
+                actions.open = Some(folder.clone());
+            }
+        }
+    }
+}
+
+/// What the progress screen says about the running job.
+struct Running {
+    title: String,
+    file: String,
+    fraction: Option<f32>,
+    /// Two rows of two facts: amount and speed, files and time left.
+    facts: [(String, String); 2],
+    paused: bool,
+    can_pause: bool,
+}
+
+fn time_left(done: u64, total: u64, elapsed: Duration) -> String {
+    if done == 0 || total <= done || elapsed.as_secs_f64() < 1.0 {
+        return String::new();
+    }
+    let seconds = elapsed.as_secs_f64() * (total - done) as f64 / done as f64;
+    if seconds < 60.0 {
+        "Less than a minute left".into()
+    } else if seconds < 3600.0 {
+        format!("About {} min left", (seconds / 60.0).ceil())
+    } else {
+        format!("About {:.1} hours left", seconds / 3600.0)
+    }
+}
+
+/// None for jobs that need no progress screen.
+fn describe_job(job: &ActiveJob) -> Option<Running> {
+    let amount = |done: u64, total: u64| {
+        if total == 0 {
+            String::new()
+        } else {
+            format!("{} of {}", format_bytes(done), format_bytes(total))
+        }
+    };
+    let count = |done: u64, total: u64| {
+        if total == 0 {
+            String::new()
+        } else {
+            format!("{done} of {total} files")
+        }
+    };
+    let share =
+        |done: u64, total: u64| (total > 0).then(|| (done as f32 / total as f32).clamp(0.0, 1.0));
+    let mut running = Running {
+        title: String::new(),
+        file: "Getting ready".into(),
+        fraction: None,
+        facts: Default::default(),
+        paused: job.paused,
+        can_pause: matches!(
+            job.kind,
+            ActiveJobKind::Backup | ActiveJobKind::Compress | ActiveJobKind::Extract
+        ) && job.upload.is_none(),
+    };
+    running.title = match &job.kind {
+        ActiveJobKind::Backup => "Backing up".into(),
+        ActiveJobKind::Compress => "Compressing".into(),
+        ActiveJobKind::Extract => "Extracting".into(),
+        ActiveJobKind::Verify => "Checking the backup".into(),
+        ActiveJobKind::Upload { connector_id } => {
+            format!("Copying to {}", connector_name(connector_id))
+        }
+        ActiveJobKind::Connect { .. } | ActiveJobKind::Schedule => return None,
+    };
+    if let Some(upload) = &job.upload {
+        let id = job.upload_connector.as_deref().unwrap_or_default();
+        if !id.is_empty() {
+            running.title = format!("Copying to {}", connector_name(id));
+        }
+        running.fraction = Some(upload.fraction());
+        running.file = upload.current_file.clone().unwrap_or_default();
+        running.facts[0].0 = amount(upload.bytes_done, upload.bytes_total);
+    } else if let Some(backup) = &job.backup {
+        running.file = backup.current_file.clone().unwrap_or_default();
+        if backup.phase == BackupPhase::Scanning {
+            running.title = "Looking through your files".into();
+            running.facts[0].0 = format!("{} found", plural(backup.files_done as usize, "file"));
+        } else {
+            running.fraction = Some(backup.fraction());
+            running.facts = [
+                (
+                    amount(backup.bytes_done, backup.bytes_total),
+                    format_speed(backup.speed_bytes_per_sec),
+                ),
+                (
+                    count(backup.files_done, backup.files_total),
+                    time_left(backup.bytes_done, backup.bytes_total, backup.elapsed),
+                ),
+            ];
+        }
+    } else if let Some(extract) = &job.extract {
+        running.file = extract.current_file.clone().unwrap_or_default();
+        running.fraction = share(extract.bytes_done, extract.bytes_total)
+            .or_else(|| share(extract.files_done, extract.files_total));
+        running.facts = [
+            (
+                amount(extract.bytes_done, extract.bytes_total),
+                String::new(),
+            ),
+            (
+                count(extract.files_done, extract.files_total),
+                time_left(extract.bytes_done, extract.bytes_total, extract.elapsed),
+            ),
+        ];
+    } else if let Some(verify) = &job.verify {
+        running.file = verify.current_file.clone().unwrap_or_default();
+        running.fraction = share(verify.bytes_done, verify.bytes_total)
+            .or_else(|| share(verify.entries_done, verify.entries_total));
+        running.facts = [
+            (amount(verify.bytes_done, verify.bytes_total), String::new()),
+            (
+                count(verify.entries_done, verify.entries_total),
+                time_left(verify.bytes_done, verify.bytes_total, verify.elapsed),
+            ),
+        ];
+    }
+    if running.paused {
+        running.title = "Paused".into();
+        running.facts[0].1.clear();
+        running.facts[1].1.clear();
+    }
+    Some(running)
+}
+
+/// Text on one line, cut short to fit. Returns its height.
+fn line_at(
+    ui: &Ui,
+    at: egui::Pos2,
+    width: f32,
+    text: &str,
+    font: egui::FontId,
+    color: Color32,
+    rows: usize,
+) {
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, color, width);
+    job.wrap.max_rows = rows;
+    job.wrap.break_anywhere = rows == 1;
+    let galley = ui.painter().layout_job(job);
+    ui.painter().galley(at, galley, color);
+}
+
+fn paint_running(ui: &mut Ui, p: &Palette, rect: Rect, job: &Running) {
+    let top = rect.top();
+    line_at(
+        ui,
+        rect.left_top(),
+        300.0,
+        &job.title,
+        theme::semibold(16.0),
+        p.text,
+        1,
+    );
+    if let Some(fraction) = job.fraction {
+        ui.painter().text(
+            egui::pos2(rect.right(), top),
+            Align2::RIGHT_TOP,
+            format!("{:.0}%", fraction * 100.0),
+            theme::semibold(16.0),
+            p.accent,
+        );
+    }
+    // Keep the end of a long path: the file name is the interesting part.
+    let length = job.file.chars().count();
+    let file = if length > 56 {
+        let tail: String = job.file.chars().skip(length - 54).collect();
+        format!("…{tail}")
+    } else {
+        job.file.clone()
+    };
+    let at = egui::pos2(rect.left(), top + 28.0);
+    line_at(
+        ui,
+        at,
+        rect.width(),
+        &file,
+        theme::regular(12.0),
+        p.text_muted,
+        1,
+    );
+    let mut bar = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(
+        egui::pos2(rect.left(), top + 56.0),
+        Vec2::new(rect.width(), 4.0),
+    )));
+    let color = if job.paused { p.warning } else { p.accent };
+    progress_bar(&mut bar, p, job.fraction, color);
+    for (index, (left, right)) in job.facts.iter().enumerate() {
+        let y = top + 74.0 + index as f32 * 20.0;
+        ui.painter().text(
+            egui::pos2(rect.left(), y),
+            Align2::LEFT_TOP,
+            left,
+            theme::regular(12.0),
+            p.text,
+        );
+        ui.painter().text(
+            egui::pos2(rect.right(), y),
+            Align2::RIGHT_TOP,
+            right,
+            theme::regular(12.0),
+            p.text_muted,
+        );
+    }
+}
+
+fn paint_finished(ui: &mut Ui, p: &Palette, rect: Rect, finished: &Finished) {
+    let (color, icon, _) = run_state(p, finished.state);
+    paint_icon(
+        ui.painter(),
+        icon,
+        Rect::from_min_size(rect.left_top(), Vec2::splat(24.0)),
+        color,
+    );
+    let title = egui::pos2(rect.left(), rect.top() + 40.0);
+    line_at(
+        ui,
+        title,
+        rect.width(),
+        &finished.title,
+        theme::semibold(16.0),
+        p.text,
+        1,
+    );
+    let detail = egui::pos2(rect.left(), rect.top() + 68.0);
+    line_at(
+        ui,
+        detail,
+        rect.width(),
+        &finished.detail,
+        theme::regular(13.0),
+        p.text_muted,
+        3,
+    );
+}

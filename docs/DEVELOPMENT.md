@@ -43,6 +43,44 @@ git push origin v0.1.0
 
 The tag must match the version, or the workflow stops.
 
+## One-click Google Drive
+
+The button needs the app's own Google key, which is added at build time and never committed.
+
+1. In Google Cloud Console, enable the Drive API and create an OAuth client of type "Desktop app".
+2. For local builds, save its JSON file as `secrets/google-client.json` (git ignores the folder).
+3. For releases, add its ID and secret as the GitHub repository secrets `BACKITUP_GOOGLE_CLIENT_ID` and `BACKITUP_GOOGLE_CLIENT_SECRET`.
+
+Before others use it, set the consent screen to "In production". In "Testing", only listed accounts can sign in and sign-ins expire after 7 days.
+
+Without a key, the Destinations page offers "Add key file" instead.
+
+## Working on the UI
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\dev-ui.ps1
+```
+
+(or `make dev`). It opens the app, and each time you save a file under `crates` it rebuilds and reopens it. It uses `target\devdata`, not your real settings. Errors and `println!` / `dbg!` output appear in the same terminal.
+
+In the app press **F12** (debug builds only):
+
+| Section | Use it to |
+| --- | --- |
+| Style, spacing and colours | Try values live. Under Debug, tick "Show widget info on hover" to see each widget's size. |
+| Inspection | See what is under the mouse and how many widgets are drawn. |
+| Memory | Reset window positions and scroll state. |
+
+Live changes are lost on restart: copy the values you like into the code. Red boxes saying "use of widget ID" mean two widgets share an ID and one will not get clicks.
+
+| To change | Edit, in `crates/backitup-app/src` |
+| --- | --- |
+| Colours, fonts, default spacing | `theme.rs` |
+| Buttons, cards, switches | `widgets.rs` |
+| Page layout | `app.rs`, functions `page_home`, `page_backup`, and so on |
+
+This is restart-on-save, not hot reload: the app opens on the Home page each time.
+
 ## Installer
 
 We use **Inno Setup** (`installer/backitup.iss`). It installs to `%LOCALAPPDATA%\Programs\BackItUp` without administrator rights, adds Start menu and optional desktop shortcuts, can add the right-click menu, and removes the menu and daily task on uninstall. Your settings and backups are left in place.

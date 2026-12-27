@@ -5,6 +5,7 @@
 #endif
 
 [Setup]
+CloseApplications=force
 AppId={{B6E1D0F4-2C8A-4E53-9D67-1A0C5F3B7E92}
 AppName=BackItUp
 AppVersion={#AppVersion}
@@ -29,19 +30,31 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
 
 [Files]
 Source: "..\target\release\backitup.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\backitupw.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\crates\backitup-app\assets\fonts\OFL.txt"; DestDir: "{app}"; DestName: "InstrumentSans-OFL.txt"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\BackItUp"; Filename: "{app}\backitup.exe"; Parameters: "ui"; AppUserModelID: "BackItUp"
-Name: "{userdesktop}\BackItUp"; Filename: "{app}\backitup.exe"; Parameters: "ui"; AppUserModelID: "BackItUp"; Tasks: desktopicon
+Name: "{group}\BackItUp"; Filename: "{app}\backitupw.exe"; Parameters: "ui"; AppUserModelID: "BackItUp"
+Name: "{userdesktop}\BackItUp"; Filename: "{app}\backitupw.exe"; Parameters: "ui"; AppUserModelID: "BackItUp"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\backitup.exe"; Parameters: "shell install"; Flags: runhidden; Tasks: contextmenu
-Filename: "{app}\backitup.exe"; Parameters: "ui"; Description: "Open BackItUp"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\backitupw.exe"; Parameters: "ui"; Description: "Open BackItUp"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
-; Backups and settings under %LOCALAPPDATA%\BackItUp are left in place.
+; The window may still be running in the tray.
+; By full path: the old BackItUp app has a program with the same name.
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -Command ""Get-Process backitup -ErrorAction SilentlyContinue | Where-Object Path -eq '{code:QuotedExe}' | Stop-Process -Force"""; Flags: runhidden; RunOnceId: "close"
+; Backups and settings under %LOCALAPPDATA%\BackItUp-v3 are left in place.
 Filename: "{app}\backitup.exe"; Parameters: "shell uninstall"; Flags: runhidden; RunOnceId: "shell"
 Filename: "{app}\backitup.exe"; Parameters: "schedule apply --disable"; Flags: runhidden; RunOnceId: "schedule"
+
+[Code]
+// The program path, safe inside a single-quoted PowerShell string.
+function QuotedExe(Param: String): String;
+begin
+  Result := ExpandConstant('{app}\backitup.exe');
+  StringChangeEx(Result, '''', '''''', True);
+end;

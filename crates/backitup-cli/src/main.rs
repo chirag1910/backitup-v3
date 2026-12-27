@@ -30,7 +30,7 @@ type CliResult<T> = Result<T, Box<dyn std::error::Error>>;
     long_about = "BackItUp is one executable: run it with no arguments (or `backitup ui`) for the desktop window, or use its command-line commands to configure sources and exclusions, tune compression and RAM preloading, run backups, restore archives, manage connectors, upload and schedule unattended jobs. Every capability is available from the CLI."
 )]
 struct Cli {
-    /// Use a custom data directory instead of %LOCALAPPDATA%\BackItUp\data
+    /// Use a custom data directory instead of %LOCALAPPDATA%\BackItUp-v3\data
     #[arg(long, global = true, value_name = "DIR")]
     data_dir: Option<PathBuf>,
     /// Emit machine-readable JSON instead of human-readable text
@@ -281,7 +281,7 @@ struct SettingsSetArgs {
     clear_archive_password: bool,
     #[arg(long, value_enum)]
     theme: Option<ThemeArg>,
-    /// Window material: solid, mica-alt or glass
+    /// Window material: acrylic, mica or glass
     #[arg(long, value_enum)]
     material: Option<MaterialArg>,
     /// Show Windows notifications for backup/upload start, completion and failure
@@ -470,17 +470,17 @@ impl From<ThemeArg> for ThemePreference {
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum MaterialArg {
-    Solid,
-    #[value(name = "mica-alt")]
-    MicaAlt,
+    Acrylic,
+    #[value(alias = "mica-alt")]
+    Mica,
     Glass,
 }
 
 impl From<MaterialArg> for WindowMaterial {
     fn from(value: MaterialArg) -> Self {
         match value {
-            MaterialArg::Solid => Self::Solid,
-            MaterialArg::MicaAlt => Self::MicaAlt,
+            MaterialArg::Acrylic => Self::Acrylic,
+            MaterialArg::Mica => Self::Mica,
             MaterialArg::Glass => Self::Glass,
         }
     }
@@ -1354,7 +1354,9 @@ fn cmd_compress(service: &AppService, cli: &Cli, args: CompressArgs) -> CliResul
 fn cmd_shell(cli: &Cli, command: ShellCmd) -> CliResult<u8> {
     match command {
         ShellCmd::Install => {
-            backitup_shell::install_shell_integration(&std::env::current_exe()?)?;
+            backitup_shell::install_shell_integration(&backitup_service::windowless_exe(
+                std::env::current_exe()?,
+            ))?;
         }
         ShellCmd::Uninstall => backitup_shell::uninstall_shell_integration()?,
         ShellCmd::Status => {}
@@ -2363,7 +2365,7 @@ fn cmd_schedule(service: &AppService, cli: &Cli, command: ScheduleCmd) -> CliRes
             };
             let executable = match exe {
                 Some(path) => std::path::absolute(path)?,
-                None => std::env::current_exe()?,
+                None => backitup_service::windowless_exe(std::env::current_exe()?),
             };
             let message = service.configure_schedule(!disable, minutes, &executable)?;
             if cli.json {

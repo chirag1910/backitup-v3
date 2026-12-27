@@ -3,6 +3,7 @@ name = "backitup-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+default-run = "backitup"
 
 [[bin]]
 name = "backitup"
