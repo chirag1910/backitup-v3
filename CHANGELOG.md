@@ -1,5 +1,12 @@
 # Changes
 
+## 0.4.2
+
+- Fixed: copying to Google Drive failed with error 404 once a backup was already there.
+- Google Drive errors are shown in a sentence instead of a web page.
+- With more than one version to keep, copies no longer overwrite each other: each destination keeps the same number.
+- "Faster small files" is now called "Preloading".
+
 ## 0.4.1
 
 - Exclusions can be edited.

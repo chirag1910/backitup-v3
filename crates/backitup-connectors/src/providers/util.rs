@@ -7,6 +7,58 @@ pub(crate) fn validate_remote_name(name: &str) -> Result<(), ConnectorError> {
         .map_err(|err| ConnectorError::Config(format!("invalid remote file name: {err}")))
 }
 
+/// Of the files at a destination, the dated copies beyond the newest `keep`.
+/// `current` is the copy just made and always counts as one of those kept.
+pub(crate) fn expired_versions<T>(
+    files: impl IntoIterator<Item = (String, T)>,
+    base: &str,
+    current: &str,
+    keep: u32,
+) -> Vec<T> {
+    let mut older: Vec<((String, u32), T)> = files
+        .into_iter()
+        .filter(|(name, _)| !name.eq_ignore_ascii_case(current))
+        .filter_map(|(name, file)| {
+            let stamp = backitup_core::version_stamp(&name, base)?;
+            let (time, again) = stamp.split_at(15);
+            let again = again.trim_start_matches('-').parse().unwrap_or(1);
+            Some(((time.to_string(), again), file))
+        })
+        .collect();
+    older.sort_by(|a, b| b.0.cmp(&a.0));
+    let others = (keep as usize).saturating_sub(1);
+    older
+        .into_iter()
+        .skip(others)
+        .map(|(_, file)| file)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_oldest_dated_copies_expire() {
+        let names = [
+            "Cloud.zip",
+            "Cloud 20261224-090000.zip",
+            "Cloud 20261226-090000.zip",
+            "Cloud 20261226-090000-2.tar.zst",
+            "Cloud 20261227-090000.zip.age",
+            "Cloud 20261228-090000.zip",
+            "Cloud notes.zip",
+            "Cloud 20261201-090000.txt",
+            "Other 20261201-090000.zip",
+        ];
+        let files = names.map(|name| (name.to_string(), name));
+        assert_eq!(
+            expired_versions(files, "cloud", "Cloud 20261228-090000.zip", 3),
+            ["Cloud 20261226-090000.zip", "Cloud 20261224-090000.zip"]
+        );
+    }
+}
+
 /// Replace a local or network destination atomically. Canonicalizing the
 /// parent gives an extended-length path on Windows, so destinations longer
 /// than 260 characters work too.

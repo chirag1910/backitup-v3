@@ -1368,7 +1368,7 @@ impl BackitupApp {
             card.row(
                 ui,
                 "Versions to keep",
-                "With more than one, each backup gets its own dated file.",
+                "With more than one, each backup and its copies get their own dated files.",
                 88.0,
                 |ui| {
                     ui.spacing_mut().interact_size = Vec2::new(88.0, CONTROL);
@@ -1450,8 +1450,8 @@ impl BackitupApp {
                 );
                 card.row(
                     ui,
-                    "Faster small files",
-                    "Uses more memory while backing up.",
+                    "Preloading",
+                    "Reads small files ahead for a faster backup. Uses more memory.",
                     40.0,
                     |ui| {
                         toggle_switch(ui, p, &mut self.backup_draft.allow_file_preload, true);

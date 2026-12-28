@@ -2291,6 +2291,10 @@ fn friendly(error: &str) -> String {
             _ => BLOCKED.into(),
         }
     } else {
+        let error = error.replace(
+            "remote service returned HTTP ",
+            "Google Drive returned error ",
+        );
         // Drop the labels the layers below put in front of their messages.
         [
             "connector configuration: ",
@@ -2301,7 +2305,7 @@ fn friendly(error: &str) -> String {
             "authentication failed: ",
         ]
         .iter()
-        .fold(error.to_string(), |text, label| text.replace(label, ""))
+        .fold(error, |text, label| text.replace(label, ""))
     }
 }
 

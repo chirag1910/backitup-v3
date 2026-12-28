@@ -433,6 +433,31 @@ pub fn default_downloads_dir() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
+/// The `YYYYMMDD-HHMMSS[-n]` stamp of a dated copy of the archive called
+/// `base`. Anything else returns `None`, so it is never treated as ours.
+pub fn version_stamp(name: &str, base: &str) -> Option<String> {
+    let lower = name.to_ascii_lowercase();
+    let rest = lower.strip_prefix(&format!("{} ", base.to_ascii_lowercase()))?;
+    let stamp = [
+        ".tar.zst.age",
+        ".tar.zstd.age",
+        ".zip.age",
+        ".tar.zst",
+        ".tar.zstd",
+        ".zip",
+    ]
+    .iter()
+    .find_map(|suffix| rest.strip_suffix(suffix))?;
+    let bytes = stamp.as_bytes();
+    let digits = |part: &[u8]| !part.is_empty() && part.iter().all(u8::is_ascii_digit);
+    let valid = bytes.len() >= 15
+        && digits(&bytes[0..8])
+        && bytes[8] == b'-'
+        && digits(&bytes[9..15])
+        && (bytes.len() == 15 || (bytes[15] == b'-' && digits(&bytes[16..])));
+    valid.then(|| stamp.to_string())
+}
+
 pub fn strip_archive_extensions(name: &str) -> String {
     let lower = name.to_ascii_lowercase();
     for suffix in [".tar.zst", ".tar.zstd", ".zip", ".tar", ".zst"] {

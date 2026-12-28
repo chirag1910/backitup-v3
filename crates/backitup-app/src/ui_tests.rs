@@ -390,7 +390,7 @@ fn backup_choices_save_on_their_own() {
     h.click("High");
     h.click("Delete oldest");
     h.click("Advanced");
-    h.toggle("Faster small files");
+    h.toggle("Preloading");
     h.toggle("Skip files that can't be read");
     h.type_into("BackItUp Backup", "Renamed");
     let before = h.time_text();

@@ -1,4 +1,4 @@
-use crate::providers::util::validate_remote_name;
+use crate::providers::util::{expired_versions, validate_remote_name};
 use crate::types::{
     AuthEvent, CancelFlag, Connector, ConnectorDescriptor, ConnectorIcon, ConnectorStatus,
     TransferProgress, UploadReceipt, UploadRequest,
@@ -133,6 +133,22 @@ fn sanitize_body(text: &str) -> String {
     }
 }
 
+/// Google's own explanation when it sends one, otherwise the status name, so a
+/// web error page never reaches the screen.
+fn error_message(status: reqwest::StatusCode, body: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|json| json["error"]["message"].as_str().map(sanitize_body))
+        .unwrap_or_else(|| {
+            let body = body.trim();
+            if body.is_empty() || body.starts_with('<') {
+                status.canonical_reason().unwrap_or("Unknown error").into()
+            } else {
+                sanitize_body(body)
+            }
+        })
+}
+
 fn ensure_success(response: Response) -> Result<Response, ConnectorError> {
     let status = response.status();
     if status.is_success() {
@@ -141,7 +157,7 @@ fn ensure_success(response: Response) -> Result<Response, ConnectorError> {
         let body = response.text().unwrap_or_default();
         Err(ConnectorError::Remote {
             status: status.as_u16(),
-            message: sanitize_body(&body),
+            message: error_message(status, &body),
         })
     }
 }
@@ -260,6 +276,8 @@ struct DriveFile {
 #[serde(default)]
 struct DriveFileList {
     files: Vec<DriveFile>,
+    #[serde(rename = "nextPageToken")]
+    next_page_token: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -862,7 +880,8 @@ impl Connector for GoogleDriveConnector {
         let fields = "id,name,size,webViewLink";
         let (method, url) = match existing.as_ref().and_then(|file| file.id.as_deref()) {
             Some(file_id) => (
-                Method::PUT,
+                // Drive v3 replaces a file with PATCH; PUT is answered with 404.
+                Method::PATCH,
                 format!(
                     "{}/files/{}?uploadType=resumable&fields={fields}",
                     settings.upload_base(),
@@ -939,6 +958,61 @@ impl Connector for GoogleDriveConnector {
         })
     }
 
+    fn prune(
+        &self,
+        settings: &serde_json::Value,
+        base: &str,
+        current: &str,
+        keep: u32,
+    ) -> Result<(), ConnectorError> {
+        let settings = parse_settings(settings)?;
+        let token = self.access_token(&settings)?;
+        let folder_id = self.ensure_folder(&settings, &token)?;
+        let query = format!(
+            "'{}' in parents and trashed = false",
+            escape_query_value(&folder_id)
+        );
+        let mut files = Vec::new();
+        let mut page = String::new();
+        loop {
+            let mut params = vec![
+                ("q", query.as_str()),
+                ("spaces", "drive"),
+                ("fields", "nextPageToken,files(id,name)"),
+                ("pageSize", "1000"),
+            ];
+            if !page.is_empty() {
+                params.push(("pageToken", page.as_str()));
+            }
+            let response = self
+                .http
+                .get(format!("{}/files", settings.api_base()))
+                .bearer_auth(&token)
+                .query(&params)
+                .send()?;
+            let list: DriveFileList = ensure_success(response)?.json()?;
+            files.extend(
+                list.files
+                    .into_iter()
+                    .filter_map(|file| Some((file.name?, file.id?))),
+            );
+            match list.next_page_token {
+                Some(next) => page = next,
+                None => break,
+            }
+        }
+        // Deleted outright: the trash would still count against the quota.
+        for id in expired_versions(files, base, current, keep) {
+            let response = self
+                .http
+                .delete(format!("{}/files/{id}", settings.api_base()))
+                .bearer_auth(&token)
+                .send()?;
+            ensure_success(response)?;
+        }
+        Ok(())
+    }
+
     fn disconnect(&self, settings: &serde_json::Value) -> Result<(), ConnectorError> {
         let parsed = parse_settings(settings).unwrap_or_default();
         if let Some(secret) = self.load_secret()? {
@@ -1000,6 +1074,15 @@ mod tests {
         assert_eq!(mime_type("backup.tar.zstd"), "application/zstd");
         assert_eq!(mime_type("backup.bin"), "application/octet-stream");
         assert_eq!(sanitize_body(" a \n b "), "a b");
+        let not_found = reqwest::StatusCode::NOT_FOUND;
+        assert_eq!(
+            error_message(not_found, "<!DOCTYPE html><title>Error 404</title>"),
+            "Not Found"
+        );
+        assert_eq!(
+            error_message(not_found, r#"{"error":{"message":"File not found."}}"#),
+            "File not found."
+        );
         let long = "x".repeat(600);
         let sanitized = sanitize_body(&long);
         assert_eq!(sanitized.chars().count(), 501);

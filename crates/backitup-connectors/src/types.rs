@@ -146,6 +146,17 @@ pub trait Connector: Send + Sync {
         cancel: &CancelFlag,
         progress: Arc<dyn Fn(TransferProgress) + Send + Sync>,
     ) -> Result<UploadReceipt, ConnectorError>;
+    /// Delete the oldest dated copies of `base` so at most `keep` remain,
+    /// never touching `current` or files that are not dated copies of it.
+    fn prune(
+        &self,
+        _settings: &serde_json::Value,
+        _base: &str,
+        _current: &str,
+        _keep: u32,
+    ) -> Result<(), ConnectorError> {
+        Ok(())
+    }
     /// Remove cached credentials. Non-secret configuration is left intact.
     fn disconnect(&self, settings: &serde_json::Value) -> Result<(), ConnectorError>;
 }

@@ -960,6 +960,20 @@ impl AppService {
         let started = Instant::now();
         let result = connector.upload(&request, &cancel, progress);
         let mut hook_errors = Vec::new();
+        if result.is_ok() && config.backup.keep_snapshots > 1 {
+            let base = backitup_core::strip_archive_extensions(config.upload.remote_name.trim());
+            if let Err(err) = connector.prune(
+                &record.settings,
+                &base,
+                &request.remote_name,
+                config.backup.keep_snapshots,
+            ) {
+                let message = format!("Could not remove old copies: {err}");
+                let _ = events.send(JobEvent::Info(message.clone()));
+                self.log_error("upload", &message);
+                hook_errors.push(message);
+            }
+        }
         let (run_status, error, receipt) = match result {
             Ok(receipt) => (RunStatus::Success, None, Some(receipt)),
             Err(err) => {
@@ -1207,19 +1221,6 @@ fn path_key(path: &Path) -> String {
     path.to_string_lossy().to_ascii_lowercase()
 }
 
-fn is_snapshot_stamp(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    if bytes.len() < 15 {
-        return false;
-    }
-    let digits =
-        |range: std::ops::Range<usize>| bytes[range].iter().all(|byte| byte.is_ascii_digit());
-    if !digits(0..8) || bytes[8] != b'-' || !digits(9..15) {
-        return false;
-    }
-    bytes.len() == 15 || (bytes[15] == b'-' && bytes.len() > 16 && digits(16..bytes.len()))
-}
-
 /// True for a timestamped snapshot produced by this app for the same archive
 /// base in the currently configured save folder. We never treat arbitrary
 /// third-party `.zip` files as ours to delete.
@@ -1230,23 +1231,7 @@ fn is_managed_snapshot(config: &AppConfig, path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
     };
-    let lower_name = name.to_ascii_lowercase();
-    let prefix = format!("{} ", config.archive_stem().to_ascii_lowercase());
-    let Some(rest) = lower_name.strip_prefix(&prefix) else {
-        return false;
-    };
-    const SUFFIXES: [&str; 6] = [
-        ".tar.zst.age",
-        ".tar.zstd.age",
-        ".zip.age",
-        ".tar.zst",
-        ".tar.zstd",
-        ".zip",
-    ];
-    SUFFIXES
-        .iter()
-        .find_map(|suffix| rest.strip_suffix(suffix))
-        .is_some_and(is_snapshot_stamp)
+    backitup_core::version_stamp(name, &config.archive_stem()).is_some()
 }
 
 /// Existing managed snapshots for the current archive base, oldest first.
@@ -1591,6 +1576,15 @@ fn remote_file_name_for_source(config: &AppConfig, source: &Path) -> Result<Stri
     } else {
         config.backup.format.extension()
     };
+    // Kept versions need their own names, or each copy overwrites the last.
+    let version = (config.backup.keep_snapshots > 1)
+        .then(|| source.file_name()?.to_str())
+        .flatten()
+        .and_then(|name| backitup_core::version_stamp(name, &config.archive_stem()));
+    let base = match version {
+        Some(stamp) => format!("{base} {stamp}"),
+        None => base,
+    };
     Ok(if encrypted {
         format!("{base}.{extension}.age")
     } else {
@@ -1633,6 +1627,20 @@ mod retention_tests {
     use super::*;
     use std::collections::VecDeque;
     use std::sync::mpsc;
+
+    #[test]
+    fn kept_versions_are_copied_under_their_own_names() {
+        let mut config = AppConfig::default();
+        config.upload.remote_name = "Cloud".into();
+        let source = config
+            .backup
+            .save_location
+            .join(format!("{} 20261228-142910.zip", config.archive_stem()));
+        let name = |config: &AppConfig| remote_file_name_for_source(config, &source).unwrap();
+        assert_eq!(name(&config), "Cloud.zip");
+        config.backup.keep_snapshots = 3;
+        assert_eq!(name(&config), "Cloud 20261228-142910.zip");
+    }
 
     fn storage_full() -> EngineError {
         EngineError::Io(std::io::Error::new(

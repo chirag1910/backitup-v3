@@ -297,7 +297,7 @@ fn drive_handler(
             state.lock().unwrap().resumable_creates += 1;
             return MockResponse::json(200, json!({})).with_header("Location", "/session/create");
         }
-        if request.method == "PUT" && path.starts_with("/upload/drive/v3/files/") {
+        if request.method == "PATCH" && path.starts_with("/upload/drive/v3/files/") {
             state.lock().unwrap().resumable_updates += 1;
             return MockResponse::json(200, json!({})).with_header("Location", "/session/update");
         }
@@ -462,7 +462,7 @@ fn drive_upload_refreshes_token_creates_folder_uploads_and_then_updates() {
     let all_requests = server.requests();
     let update_initiate = all_requests
         .iter()
-        .find(|r| r.method == "PUT" && r.path() == "/upload/drive/v3/files/file-1")
+        .find(|r| r.method == "PATCH" && r.path() == "/upload/drive/v3/files/file-1")
         .unwrap();
     assert_eq!(
         update_initiate.query("uploadType").as_deref(),
@@ -898,4 +898,50 @@ fn token_and_refresh_edge_cases_cover_rotation_and_empty_optional_fields() {
         })
         .unwrap();
     connector.disconnect(&settings).unwrap();
+}
+
+#[test]
+fn drive_prune_deletes_only_the_oldest_dated_copies() {
+    let server = MockServer::start(|request| {
+        if request.method == "POST" && request.path() == "/token" {
+            return MockResponse::json(200, json!({"access_token": "a", "expires_in": 3600}));
+        }
+        if request.method == "DELETE" {
+            return MockResponse::text(204, "");
+        }
+        let q = request.query("q").unwrap_or_default();
+        if q.contains("mimeType") {
+            return MockResponse::json(200, json!({"files": [{"id": "folder-1"}]}));
+        }
+        if request.query("pageToken").is_none() {
+            return MockResponse::json(
+                200,
+                json!({"nextPageToken": "2", "files": [
+                    {"id": "new", "name": "Cloud 20261228-090000.zip"},
+                    {"id": "old", "name": "Cloud 20261226-090000.zip"}
+                ]}),
+            );
+        }
+        MockResponse::json(
+            200,
+            json!({"files": [
+                {"id": "mid", "name": "Cloud 20261227-090000.zip"},
+                {"id": "plain", "name": "Cloud.zip"}
+            ]}),
+        )
+    });
+    let vault = Arc::new(MemoryVault::new());
+    let connector = GoogleDriveConnector::new(vault).unwrap();
+    connector.save_secret(&connected_secret()).unwrap();
+    let settings = serde_json::to_value(settings_for(&server.base)).unwrap();
+    connector
+        .prune(&settings, "Cloud", "Cloud 20261228-090000.zip", 2)
+        .unwrap();
+    let deleted: Vec<String> = server
+        .requests()
+        .iter()
+        .filter(|request| request.method == "DELETE")
+        .map(|request| request.path().to_string())
+        .collect();
+    assert_eq!(deleted, ["/drive/v3/files/old"]);
 }
