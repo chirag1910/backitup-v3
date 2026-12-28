@@ -204,14 +204,30 @@ impl Stash {
                 GetWindowPlacement(hwnd, &mut placement);
                 let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
                 self.saved = Some((placement.head, placement.body, style));
-                ShowWindow(hwnd, SW_HIDE);
-                SetWindowLongPtrW(
-                    hwnd,
-                    GWL_EXSTYLE,
-                    (style | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW,
-                );
-                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                SetWindowPos(hwnd, 0, -32000, -32000, 0, 0, SWP_KEEP_SIZE_ORDER_FOCUS);
+                park(hwnd, style);
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = frame;
+    }
+
+    /// Windows that start out hidden are shown once their first frame is
+    /// drawn, which puts the taskbar button back. Take it away again.
+    pub fn keep_hidden(&mut self, frame: &eframe::Frame) {
+        if !self.hidden {
+            return;
+        }
+        #[cfg(windows)]
+        if let Some(hwnd) = window_of(frame) {
+            // SAFETY: `hwnd` is the live window of this app.
+            unsafe {
+                let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                if IsWindowVisible(hwnd) != 0 && style & WS_EX_APPWINDOW != 0 {
+                    if let Some(saved) = &mut self.saved {
+                        saved.2 = style;
+                    }
+                    park(hwnd, style);
+                }
             }
         }
         #[cfg(not(windows))]
@@ -243,6 +259,22 @@ impl Stash {
         let _ = frame;
         self.hidden = false;
     }
+}
+
+/// Move a window off screen and out of the taskbar.
+///
+/// # Safety
+/// `hwnd` must be a live window of this process.
+#[cfg(windows)]
+unsafe fn park(hwnd: isize, style: isize) {
+    ShowWindow(hwnd, SW_HIDE);
+    SetWindowLongPtrW(
+        hwnd,
+        GWL_EXSTYLE,
+        (style | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW,
+    );
+    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    SetWindowPos(hwnd, 0, -32000, -32000, 0, 0, SWP_KEEP_SIZE_ORDER_FOCUS);
 }
 
 #[cfg(windows)]
@@ -284,6 +316,7 @@ unsafe extern "system" {
         -> i32;
     fn ShowWindow(hwnd: isize, command: i32) -> i32;
     fn SetForegroundWindow(hwnd: isize) -> i32;
+    fn IsWindowVisible(hwnd: isize) -> i32;
 }
 
 #[cfg(not(windows))]

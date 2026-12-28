@@ -1409,7 +1409,7 @@ impl BackitupApp {
                 }
             }
             Some(false) => self.stash.hide(frame),
-            None => {}
+            None => self.stash.keep_hidden(frame),
         }
     }
 

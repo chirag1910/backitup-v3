@@ -1,5 +1,9 @@
 # Changes
 
+## 3.4.4
+
+- Fixed: a scheduled backup left an empty window on the taskbar.
+
 ## 3.4.3
 
 Version numbers now start with 3, for BackItUp v3; 3.4.3 follows 0.4.2.
