@@ -42,6 +42,8 @@ Name: "{userdesktop}\BackItUp"; Filename: "{app}\backitupw.exe"; Parameters: "ui
 [Run]
 Filename: "{app}\backitup.exe"; Parameters: "shell install"; Flags: runhidden; Tasks: contextmenu
 Filename: "{app}\backitupw.exe"; Parameters: "ui"; Description: "Open BackItUp"; Flags: nowait postinstall skipifsilent
+; "Update now" in the app installs silently; open it again afterwards.
+Filename: "{app}\backitupw.exe"; Parameters: "ui"; Flags: nowait; Check: WizardSilent
 
 [UninstallRun]
 ; The window may still be running in the tray.

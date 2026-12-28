@@ -11,7 +11,8 @@ use backitup_engine::{
 };
 use backitup_service::{
     maintenance::{self, UpdateStatus},
-    normalize_source_path, AppService, AppSnapshot, BackupJobResult, JobEvent, UploadJobResult,
+    normalize_source_path, AppService, AppSnapshot, BackupJobResult, HistoryPage, JobEvent,
+    UploadJobResult,
 };
 use backitup_store::{ConnectorRecord, HistoryFilter, RunStatus};
 use chrono::{DateTime, Local};
@@ -28,12 +29,9 @@ use std::process::Command;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{
-    MouseButton as TrayMouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
-};
 
 const HISTORY_LIMIT: usize = 250;
+const HISTORY_PAGE: usize = 20;
 const TOAST_SECONDS: f32 = 4.8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -233,6 +231,9 @@ pub struct BackitupApp {
     snapshot: AppSnapshot,
     page: Page,
     logo: TextureHandle,
+    /// Which icon the progress window wears, and each one ready to use.
+    job_art: JobArt,
+    job_icons: [(Arc<egui::IconData>, TextureHandle); 4],
     applied_theme: ThemePreference,
     applied_material_request: Option<WindowMaterial>,
     applied_effective_material: Option<Option<WindowMaterial>>,
@@ -250,6 +251,7 @@ pub struct BackitupApp {
     local_verify_draft: bool,
     archive_password_draft: String,
     new_exclusion_draft: String,
+    exclusion_check: exclusions::Check,
 
     archive_path_draft: String,
     restore_dest_draft: String,
@@ -260,6 +262,7 @@ pub struct BackitupApp {
     archive_result: Option<ArchiveOpResult>,
 
     history_filter: HistoryFilter,
+    history: HistoryPage,
     activity_tab: ActivityTab,
 
     event_rx: Option<Receiver<JobEvent>>,
@@ -270,7 +273,10 @@ pub struct BackitupApp {
 
     toasts: Vec<Toast>,
     confirm: Option<ConfirmAction>,
-    tray_icon: Option<TrayIcon>,
+    tray: Option<tray::Tray>,
+    /// The progress window was closed while its job runs on.
+    job_hidden: bool,
+    told_about_hidden_job: bool,
     stash: crate::platform::Stash,
     /// Set when a tray or close request should show or hide the window.
     want_shown: Option<bool>,
@@ -288,11 +294,15 @@ pub struct BackitupApp {
     picking: Option<Picking>,
     /// The main window, while it is on screen.
     owner: isize,
+    /// When the last right-click request came in.
+    shell_arrived: Option<Instant>,
     shell_queue: VecDeque<backitup_shell::ShellRequest>,
     compress_items: Vec<PathBuf>,
     last_compressed: Option<PathBuf>,
     compressing_to: PathBuf,
     update_rx: Option<Receiver<std::result::Result<UpdateStatus, String>>>,
+    update_download: Option<Receiver<std::result::Result<PathBuf, String>>>,
+    update_checked: Instant,
     update_status: Option<std::result::Result<UpdateStatus, String>>,
     /// F12 panel, only in debug builds.
     #[cfg(debug_assertions)]
@@ -352,6 +362,8 @@ impl BackitupApp {
             snapshot,
             page: Page::Home,
             logo,
+            job_art: JobArt::Archive,
+            job_icons: load_job_icons(ctx),
             applied_theme: theme_preference,
             applied_material_request: None,
             applied_effective_material: None,
@@ -366,6 +378,7 @@ impl BackitupApp {
             local_verify_draft: false,
             archive_password_draft: String::new(),
             new_exclusion_draft: String::new(),
+            exclusion_check: Default::default(),
             archive_path_draft: String::new(),
             restore_dest_draft: restore_dest.to_string_lossy().to_string(),
             overwrite_restore: false,
@@ -373,6 +386,7 @@ impl BackitupApp {
             inspecting: None,
             archive_result: None,
             history_filter: HistoryFilter::All,
+            history: HistoryPage::default(),
             activity_tab: ActivityTab::Backups,
             event_rx: None,
             done_rx: None,
@@ -381,7 +395,9 @@ impl BackitupApp {
             upload_cancel: None,
             toasts: Vec::new(),
             confirm: None,
-            tray_icon: None,
+            tray: None,
+            job_hidden: false,
+            told_about_hidden_job: false,
             stash: Default::default(),
             want_shown: None,
             probe: Default::default(),
@@ -394,11 +410,14 @@ impl BackitupApp {
             picking: None,
             owner: 0,
             shell_queue: VecDeque::new(),
+            shell_arrived: None,
             compress_items: Vec::new(),
             last_compressed: None,
             compressing_to: PathBuf::new(),
             update_rx: None,
             update_status: None,
+            update_download: None,
+            update_checked: Instant::now(),
             #[cfg(debug_assertions)]
             devtools_open: false,
         };
@@ -409,7 +428,7 @@ impl BackitupApp {
         app.sync_schedule_draft();
         // Tests must not put icons in the real notification area.
         if !cfg!(test) {
-            app.tray_icon = create_tray_icon();
+            app.tray = tray::Tray::start(ctx);
         }
         app
     }
@@ -477,13 +496,14 @@ impl BackitupApp {
         self.probe.refresh();
         let snapshot = self
             .service
-            .snapshot(self.history_filter, HISTORY_LIMIT)
+            .snapshot(HistoryFilter::All, HISTORY_LIMIT)
             .map_err(|err| err.to_string())?;
         // A draft nobody is editing follows changes made elsewhere (the CLI,
         // the Explorer menu); autosave must not write the old value back.
         let backup_clean = !self.backup_dirty();
         let upload_clean = !self.upload_dirty();
         self.snapshot = snapshot;
+        self.load_history(self.history.page);
         if backup_clean {
             self.load_backup_draft();
         }
@@ -491,6 +511,18 @@ impl BackitupApp {
             self.upload_draft = self.snapshot.config.upload.clone();
         }
         Ok(())
+    }
+
+    /// Read the page of history now on screen.
+    fn load_history(&mut self, page: usize) {
+        let uploads = self.activity_tab == ActivityTab::Uploads;
+        match self
+            .service
+            .history_page(self.history_filter, uploads, page, HISTORY_PAGE)
+        {
+            Ok(found) => self.history = found,
+            Err(err) => self.toast(ToastKind::Error, err.to_string()),
+        }
     }
 
     fn load_backup_draft(&mut self) {
@@ -634,6 +666,7 @@ impl BackitupApp {
         if self.update_rx.is_some() {
             return;
         }
+        self.update_checked = Instant::now();
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         let spawned = std::thread::Builder::new()
@@ -645,6 +678,93 @@ impl BackitupApp {
             });
         if spawned.is_ok() {
             self.update_rx = Some(rx);
+        }
+    }
+
+    /// The version waiting to be installed.
+    fn newer_version(&self) -> Option<String> {
+        match &self.update_status {
+            Some(Ok(status)) if status.newer => {
+                Some(status.latest.trim_start_matches(['v', 'V']).to_string())
+            }
+            _ => None,
+        }
+    }
+
+    /// Download the new setup program, then run it. A copy that was not
+    /// installed by setup opens the download page instead.
+    fn start_update(&mut self, ctx: &Context) {
+        if self.update_download.is_some() {
+            return;
+        }
+        let Some(Ok(status)) = &self.update_status else {
+            return;
+        };
+        let installed = std::env::current_exe()
+            .ok()
+            .is_some_and(|exe| exe.with_file_name("unins000.exe").is_file());
+        let Some(installer) = status.installer.clone().filter(|_| installed) else {
+            if let Err(err) = open_link(&status.release_url) {
+                self.toast(ToastKind::Error, format!("Could not open it: {err}"));
+            }
+            return;
+        };
+        if self.active_job.is_some() {
+            self.toast(ToastKind::Info, "Update after the current job finishes.");
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("backitup-update".into())
+            .spawn(move || {
+                let folder = std::env::temp_dir().join("BackItUp-update");
+                let result = maintenance::download_installer(&installer, &folder)
+                    .map_err(|err| err.to_string());
+                let _ = tx.send(result);
+                ctx.request_repaint();
+            });
+        if spawned.is_ok() {
+            self.update_download = Some(rx);
+        }
+    }
+
+    fn poll_update(&mut self, ctx: &Context) {
+        // The app can sit in the tray for days.
+        if self.snapshot.config.general.check_updates
+            && self.update_checked.elapsed() > Duration::from_secs(12 * 60 * 60)
+        {
+            self.start_update_check(ctx);
+        }
+        let Some(download) = &self.update_download else {
+            return;
+        };
+        // Setup closes the app, so it waits for a running job.
+        if self.active_job.is_some() {
+            return;
+        }
+        let Ok(result) = download.try_recv() else {
+            return;
+        };
+        self.update_download = None;
+        let started = result.and_then(|setup| {
+            std::process::Command::new(setup)
+                .args(["/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART"])
+                .spawn()
+                .map_err(|err| err.to_string())
+        });
+        match started {
+            Ok(_) => {
+                self.quitting = true;
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            Err(err) => {
+                self.service.log_error("update", &err);
+                self.toast(
+                    ToastKind::Error,
+                    "The update couldn't be installed. Try again later.",
+                );
+            }
         }
     }
 
@@ -764,6 +884,7 @@ impl BackitupApp {
                 self.done_rx = Some(done_rx);
                 self.job_control = Some(control);
                 self.upload_cancel = None;
+                self.job_hidden = false;
                 self.active_job = Some(ActiveJob::new(ActiveJobKind::Backup));
                 self.send_notification(
                     "Backup started",
@@ -817,6 +938,7 @@ impl BackitupApp {
                 self.done_rx = Some(done_rx);
                 self.upload_cancel = Some(cancel);
                 self.job_control = None;
+                self.job_hidden = false;
                 self.active_job = Some(ActiveJob::new(ActiveJobKind::Upload {
                     connector_id: connector,
                 }));
@@ -880,6 +1002,7 @@ impl BackitupApp {
                 self.done_rx = Some(done_rx);
                 self.job_control = None;
                 self.upload_cancel = None;
+                self.job_hidden = false;
                 self.active_job = Some(ActiveJob::new(ActiveJobKind::Connect { connector_id: id }));
             }
             Err(err) => self.toast(ToastKind::Error, format!("Couldn't connect. {err}")),
@@ -914,6 +1037,7 @@ impl BackitupApp {
                 self.done_rx = Some(done_rx);
                 self.job_control = Some(control);
                 self.upload_cancel = None;
+                self.job_hidden = false;
                 self.active_job = Some(ActiveJob::new(ActiveJobKind::Verify));
             }
             Err(err) => self.toast(
@@ -957,6 +1081,7 @@ impl BackitupApp {
                 self.done_rx = Some(done_rx);
                 self.job_control = Some(control);
                 self.upload_cancel = None;
+                self.job_hidden = false;
                 self.active_job = Some(ActiveJob::new(ActiveJobKind::Extract));
             }
             Err(err) => self.toast(
@@ -1004,6 +1129,7 @@ impl BackitupApp {
                 self.done_rx = Some(done_rx);
                 self.job_control = None;
                 self.upload_cancel = None;
+                self.job_hidden = false;
                 self.active_job = Some(ActiveJob::new(ActiveJobKind::Schedule));
             }
             Err(err) => self.toast(
@@ -1180,7 +1306,7 @@ impl BackitupApp {
     /// Closing the window keeps BackItUp in the tray; only Exit ends it.
     fn handle_close(&mut self, ctx: &Context, frame: &eframe::Frame) {
         let closing = ctx.input(|input| input.viewport().close_requested());
-        if closing && !self.quitting && self.tray_icon.is_some() {
+        if closing && !self.quitting && self.tray.is_some() {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.want_shown = Some(false);
             if !self.told_about_tray {
@@ -1212,30 +1338,34 @@ impl BackitupApp {
         let show_request = self.snapshot.data_dir.join("show-request");
         if show_request.is_file() {
             let _ = fs::remove_file(&show_request);
+            self.job_hidden = false;
             self.show_window(ctx);
         }
-        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
-            if let TrayIconEvent::Click {
-                button: TrayMouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = event
-            {
-                self.toggle_window(ctx);
-            }
-        }
-        while let Ok(event) = MenuEvent::receiver().try_recv() {
-            match event.id.0.as_str() {
-                "backitup-show" => self.show_window(ctx),
-                "backitup-exit" => self.quit(ctx),
-                _ => {}
+        while let Some(asked) = self.tray.as_ref().and_then(tray::Tray::next) {
+            // The icon brings back a progress window that was closed to it.
+            let job_was_hidden = self.job_hidden;
+            self.job_hidden = false;
+            match asked {
+                tray::Asked::Toggle if job_was_hidden => {}
+                tray::Asked::Toggle => self.toggle_window(ctx),
+                tray::Asked::Show => self.show_window(ctx),
+                tray::Asked::Exit => self.quit(ctx),
             }
         }
         let data_dir = self.snapshot.data_dir.clone();
         for request in backitup_shell::take_pending_requests(&data_dir) {
-            self.shell_queue.push_back(request);
+            merge_request(&mut self.shell_queue, request);
+            self.shell_arrived = Some(Instant::now());
         }
-        if !self.shell_queue.is_empty() && !self.is_busy() {
+        // Some file managers send one request for each selected item, so
+        // wait until they have stopped coming.
+        let settled = self
+            .shell_arrived
+            .is_none_or(|at| at.elapsed() >= SHELL_SETTLE);
+        if !settled {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        if settled && !self.shell_queue.is_empty() && !self.is_busy() {
             // Compressing and extracting have a window of their own, so the
             // main one only comes out for changes to the file lists.
             let lists_changed = self.shell_queue.iter().any(|request| {
@@ -1438,6 +1568,7 @@ impl BackitupApp {
                 self.done_rx = Some(done_rx);
                 self.job_control = Some(control);
                 self.upload_cancel = None;
+                self.job_hidden = false;
                 self.active_job = Some(ActiveJob::new(ActiveJobKind::Compress));
                 self.compressing_to = output.clone();
                 self.send_notification(
@@ -1573,6 +1704,7 @@ impl BackitupApp {
                 self.done_rx = Some(done_rx);
                 self.job_control = Some(control);
                 self.upload_cancel = None;
+                self.job_hidden = false;
                 self.active_job = Some(ActiveJob::new(ActiveJobKind::Extract));
                 self.send_notification(
                     "Decompression started",
@@ -1916,6 +2048,38 @@ impl BackitupApp {
     }
 }
 
+/// The order of `load_job_icons`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JobArt {
+    Archive,
+    Upload,
+    Extract,
+    App,
+}
+
+fn load_job_icons(ctx: &Context) -> [(Arc<egui::IconData>, TextureHandle); 4] {
+    let art: [(&str, &[u8]); 4] = [
+        ("job-archive", include_bytes!("../assets/job-archive.png")),
+        ("job-upload", include_bytes!("../assets/job-upload.png")),
+        ("job-extract", include_bytes!("../assets/job-extract.png")),
+        ("job-app", include_bytes!("../assets/icon.png")),
+    ];
+    art.map(|(name, bytes)| {
+        let rgba = image::load_from_memory(bytes)
+            .expect("embedded job icon must decode")
+            .to_rgba8();
+        let size = [rgba.width() as usize, rgba.height() as usize];
+        let pixels = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+        let icon = egui::IconData {
+            rgba: rgba.into_raw(),
+            width: size[0] as u32,
+            height: size[1] as u32,
+        };
+        let texture = ctx.load_texture(name, pixels, TextureOptions::LINEAR);
+        (Arc::new(icon), texture)
+    })
+}
+
 fn load_logo(ctx: &Context) -> TextureHandle {
     let bytes = include_bytes!("../assets/icon.png");
     let decoded = image::load_from_memory(bytes).expect("embedded application icon must decode");
@@ -1951,6 +2115,7 @@ impl eframe::App for BackitupApp {
         self.poll_inspect(ctx);
         self.poll_workers(ctx);
         self.poll_quit(ctx);
+        self.poll_update(ctx);
         self.poll_auxiliary_signals(ctx);
         if let Some(result) = self.update_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.update_rx = None;
@@ -2010,6 +2175,26 @@ impl eframe::App for BackitupApp {
     }
 }
 
+const SHELL_SETTLE: Duration = Duration::from_millis(700);
+
+/// Add a request to the queue, joining it to the one before when both ask for
+/// the same thing.
+fn merge_request(
+    queue: &mut VecDeque<backitup_shell::ShellRequest>,
+    request: backitup_shell::ShellRequest,
+) {
+    match queue.back_mut() {
+        Some(last) if last.action == request.action => {
+            for path in request.paths {
+                if !last.paths.contains(&path) {
+                    last.paths.push(path);
+                }
+            }
+        }
+        _ => queue.push_back(request),
+    }
+}
+
 fn extension_for(format: ArchiveFormat, encrypt: bool) -> String {
     let base = format.extension();
     if encrypt {
@@ -2040,27 +2225,6 @@ fn quick_archive_stem(path: &Path) -> Option<String> {
         }
     }
     None
-}
-
-fn create_tray_icon() -> Option<TrayIcon> {
-    let menu = Menu::new();
-    let show = MenuItem::with_id("backitup-show", "Open BackItUp", true, None);
-    let separator = PredefinedMenuItem::separator();
-    let exit = MenuItem::with_id("backitup-exit", "Exit", true, None);
-    menu.append_items(&[&show, &separator, &exit]).ok()?;
-
-    let source = image::load_from_memory(include_bytes!("../assets/icon.png"))
-        .ok()?
-        .to_rgba8();
-    let resized = image::imageops::resize(&source, 32, 32, image::imageops::FilterType::Lanczos3);
-    let icon = tray_icon::Icon::from_rgba(resized.into_raw(), 32, 32).ok()?;
-    TrayIconBuilder::new()
-        .with_menu(Box::new(menu))
-        .with_tooltip("BackItUp")
-        .with_icon(icon)
-        .with_menu_on_left_click(false)
-        .build()
-        .ok()
 }
 
 /// Right-aligned content inside a bounded height. Using `Ui::with_layout`
@@ -2184,8 +2348,12 @@ fn open_folder(path: &Path) -> std::io::Result<()> {
     crate::platform::open_path(path)
 }
 
+#[path = "exclusions.rs"]
+mod exclusions;
 #[path = "probe.rs"]
 mod probe;
+#[path = "tray.rs"]
+mod tray;
 #[path = "views.rs"]
 mod views;
 use views::plural;

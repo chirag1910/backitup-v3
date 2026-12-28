@@ -50,4 +50,4 @@ The menu entries are registered for the current user. When chosen, Windows start
 - Google sign-in uses PKCE and a local callback. No client secret ships with the app.
 - Extraction rejects paths that would leave the target folder, links and reserved Windows names. Existing files are kept unless you ask to overwrite.
 - Hooks run programs you configure, with your own user rights.
-- The update check only reads the latest GitHub release and opens its page. It never downloads or runs anything.
+- The update check only reads the latest GitHub release. "Update now" downloads that release's setup program, checks it against the release's `SHA256SUMS.txt` and runs it. The checksum catches a broken download; it is not a signature.

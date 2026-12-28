@@ -71,7 +71,18 @@ If you lose the archive password, encrypted backups cannot be opened.
 
 ### Exclusions
 
-A plain word such as `node_modules` matches anywhere in a path. A pattern with `*` or `?` is a glob. Matching ignores upper and lower case. Links and junctions are never followed.
+Patterns work like `.gitignore` lines, ignoring upper and lower case:
+
+| Pattern | Leaves out |
+|---|---|
+| `temp` | Files and folders named exactly `temp`, at any depth |
+| `*.tmp` | Anything ending in `.tmp` |
+| `build/` | Folders named `build` |
+| `/docs`, `src/gen` | That path, counted from the top of each selected folder |
+| `!keep.log` | Nothing: brings it back |
+| `D:\work\build` | That item and everything inside it |
+
+Links and junctions are never followed.
 
 ## Destinations
 

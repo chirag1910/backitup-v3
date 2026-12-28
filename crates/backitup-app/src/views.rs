@@ -1,6 +1,7 @@
 //! Everything on screen: the window frame and the seven pages.
 //! docs/DESIGN.md says where each control belongs and how it looks.
 
+use super::exclusions;
 use super::probe::{PathState, Probe};
 use super::*;
 use crate::widgets::{
@@ -305,6 +306,51 @@ impl BackitupApp {
             Page::Settings,
             open,
         );
+        if self.update_available() {
+            let rect = slot(area.bottom() - 8.0 - 2.0 * CONTROL - 8.0);
+            self.update_pill(ui, p, rect, open);
+        }
+    }
+
+    /// A filled button above Settings while an update waits.
+    fn update_pill(&mut self, ui: &mut Ui, p: &Palette, rect: Rect, open: f32) {
+        let response = ui
+            .interact(rect, Id::new("backitup-update"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let hover = ui
+            .ctx()
+            .animate_bool_with_time(response.id, response.hovered(), 0.14);
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(6),
+            lerp_color(p.accent, p.text, hover * 0.12),
+        );
+        paint_icon(
+            ui.painter(),
+            Icon::Download,
+            Rect::from_center_size(
+                egui::pos2(rect.left() + 20.0, rect.center().y),
+                Vec2::splat(16.0),
+            ),
+            p.on_accent,
+        );
+        if open > 0.0 {
+            let mut painter = ui.painter().with_clip_rect(rect);
+            painter.multiply_opacity(open);
+            painter.text(
+                egui::pos2(rect.left() + 40.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                "Update now",
+                theme::medium(13.0),
+                p.on_accent,
+            );
+        }
+        if response.clicked() {
+            self.start_update(ui.ctx());
+        }
+        if open < 0.5 {
+            response.on_hover_text("Update now");
+        }
     }
 
     fn sidebar_item(&mut self, ui: &mut Ui, p: &Palette, rect: Rect, page: Page, open: f32) {
@@ -352,13 +398,6 @@ impl BackitupApp {
                 page.title(),
                 theme::medium(13.0),
                 if selected { p.text } else { p.text_muted },
-            );
-        }
-        if page == Page::Settings && self.update_available() {
-            ui.painter().circle_filled(
-                egui::pos2(rect.left() + 29.0, rect.center().y - 7.0),
-                3.0,
-                p.accent,
             );
         }
         if response.clicked() {
@@ -410,6 +449,19 @@ impl BackitupApp {
                 return;
             }
         };
+        if let Some(job) = &self.active_job {
+            self.job_art = match job.kind {
+                _ if job.upload.is_some() => JobArt::Upload,
+                ActiveJobKind::Upload { .. } => JobArt::Upload,
+                ActiveJobKind::Extract => JobArt::Extract,
+                ActiveJobKind::Verify => JobArt::App,
+                _ => JobArt::Archive,
+            };
+        }
+        if self.job_hidden {
+            self.job_theme = None;
+            return;
+        }
         let size = JOB_SIZE + Vec2::splat(2.0 * JOB_MARGIN as f32) + Vec2::new(0.0, TITLEBAR);
         let mut builder = egui::ViewportBuilder::default()
             .with_title(format!("{title} - BackItUp"))
@@ -418,9 +470,9 @@ impl BackitupApp {
             .with_transparent(true)
             .with_resizable(false)
             .with_maximize_button(false);
-        if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
-            builder = builder.with_icon(icon);
-        }
+        let (icon, art) = &self.job_icons[self.job_art as usize];
+        builder = builder.with_icon(Arc::clone(icon));
+        let art = art.id();
         let fill = p.bg;
         self.style_popup(&format!("{title} - BackItUp"));
 
@@ -428,7 +480,6 @@ impl BackitupApp {
         let retheme = self.job_theme != Some(dark);
         self.job_theme = Some(dark);
         let mut actions = JobActions::default();
-        let logo = self.logo.id();
         ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("backitup-job"),
             builder,
@@ -461,7 +512,7 @@ impl BackitupApp {
                     .frame(Frame::new().fill(fill))
                     .show(ctx, |ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        close = job_titlebar(ui, p, logo);
+                        close = job_titlebar(ui, p, art);
                         paint_sheet(ui, p);
                         Frame::new()
                             .inner_margin(Margin::same(JOB_MARGIN))
@@ -472,9 +523,9 @@ impl BackitupApp {
                     });
                 if close || ctx.input(|input| input.viewport().close_requested()) {
                     if running.is_some() {
-                        // The job carries on; the window stays in the taskbar.
+                        // The job carries on, reached from the tray icon.
                         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        actions.hide = true;
                     } else {
                         actions.done = true;
                     }
@@ -485,6 +536,21 @@ impl BackitupApp {
             },
         );
 
+        if actions.hide {
+            if self.tray.is_some() {
+                self.job_hidden = true;
+                if !self.told_about_hidden_job {
+                    self.told_about_hidden_job = true;
+                    self.send_notification(
+                        "Still working",
+                        "Click the tray icon to see the progress.",
+                    );
+                }
+                ctx.request_repaint();
+            } else {
+                self.toast(ToastKind::Info, "The job is still running.");
+            }
+        }
         if actions.pause {
             self.toggle_pause();
         }
@@ -774,6 +840,35 @@ impl BackitupApp {
         let mut run = false;
         let mut goto = None;
         let busy = self.is_busy();
+        if let Some(version) = self.newer_version() {
+            let downloading = self.update_download.is_some();
+            let mut update = false;
+            section(ui, p, "", |ui, card| {
+                let label = "Update now";
+                let width = button_width(ui, label, Some(Icon::Download));
+                let detail = if downloading {
+                    "Downloading. BackItUp will restart."
+                } else {
+                    "It takes a moment, and BackItUp restarts."
+                };
+                card.item(
+                    ui,
+                    (Icon::Download, p.accent),
+                    &format!("BackItUp {version} is ready"),
+                    detail,
+                    p.text_muted,
+                    width,
+                    |ui| {
+                        let primary = ButtonKind::Primary;
+                        update = button(ui, p, label, Some(Icon::Download), primary, !downloading)
+                            .clicked();
+                    },
+                );
+            });
+            if update {
+                self.start_update(ui.ctx());
+            }
+        }
         section(ui, p, "", |ui, card| {
             let label = if sources == 0 {
                 "Add files"
@@ -884,6 +979,27 @@ impl BackitupApp {
         }
     }
 
+    /// Leave out files and folders picked from disk.
+    fn add_excluded_paths(&mut self, paths: Vec<PathBuf>) {
+        let mut added = 0usize;
+        let mut failed = None;
+        for path in &paths {
+            match self.service.add_exclusion(&path.to_string_lossy()) {
+                Ok(true) => added += 1,
+                Ok(false) => {}
+                Err(err) => failed = Some(err.to_string()),
+            }
+        }
+        if let Err(err) = self.reload() {
+            self.toast(ToastKind::Error, err);
+        }
+        if let Some(err) = failed {
+            self.toast(ToastKind::Error, format!("Couldn't add it. {err}"));
+        } else if added == 0 && !paths.is_empty() {
+            self.toast(ToastKind::Info, "Already in the list.");
+        }
+    }
+
     fn add_exclusion_draft(&mut self) {
         let pattern = self.new_exclusion_draft.trim().to_string();
         if pattern.is_empty() {
@@ -916,12 +1032,10 @@ impl BackitupApp {
         let mut files = false;
         let mut clear = false;
         page_header(ui, p, "Files", |ui| {
-            if included {
-                let primary = ButtonKind::Primary;
-                folders = button(ui, p, "Add folder", Some(Icon::Plus), primary, idle).clicked();
-                let second = ButtonKind::Secondary;
-                files = button(ui, p, "Add files", Some(Icon::File), second, idle).clicked();
-            }
+            let primary = ButtonKind::Primary;
+            folders = button(ui, p, "Add folder", Some(Icon::Plus), primary, idle).clicked();
+            let second = ButtonKind::Secondary;
+            files = button(ui, p, "Add files", Some(Icon::File), second, idle).clicked();
             if any {
                 clear = button(ui, p, "Remove all", None, ButtonKind::Quiet, idle).clicked();
             }
@@ -978,6 +1092,11 @@ impl BackitupApp {
                 }
             });
         } else {
+            let check = self.exclusion_check.line(
+                ui.ctx(),
+                &self.new_exclusion_draft,
+                &self.snapshot.sources,
+            );
             section(ui, p, "", |ui, card| {
                 card.field(ui, "Leave out anything matching", |ui| {
                     let ready = idle && !self.new_exclusion_draft.trim().is_empty();
@@ -985,7 +1104,7 @@ impl BackitupApp {
                         ui,
                         p,
                         &mut self.new_exclusion_draft,
-                        "A name such as node_modules or *.tmp",
+                        "A name, a pattern such as *.tmp, or a full path",
                         "Add",
                         Icon::Plus,
                         ready,
@@ -993,6 +1112,18 @@ impl BackitupApp {
                     add = clicked
                         || (field.lost_focus()
                             && ui.input(|input| input.key_pressed(egui::Key::Enter)));
+                    if let Some((line, warning)) = &check {
+                        ui.add_space(8.0);
+                        let color = if *warning { p.warning } else { p.text_muted };
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(line)
+                                    .font(theme::regular(12.0))
+                                    .color(color),
+                            )
+                            .wrap(),
+                        );
+                    }
                 });
                 card.row(
                     ui,
@@ -1008,7 +1139,7 @@ impl BackitupApp {
                         ui,
                         (Icon::X, p.text_muted),
                         pattern,
-                        "",
+                        &exclusions::describe(pattern),
                         p.text_faint,
                         CONTROL,
                         |ui| {
@@ -1021,24 +1152,31 @@ impl BackitupApp {
             });
         }
 
-        if folders {
+        if folders || files {
+            let title = match (included, folders) {
+                (true, true) => "Choose folders to back up",
+                (true, false) => "Choose files to back up",
+                (false, true) => "Choose folders to leave out",
+                (false, false) => "Choose files to leave out",
+            };
             self.pick(
                 ui.ctx(),
-                |dialog| {
-                    let dialog = dialog.set_title("Choose folders to back up");
-                    dialog.pick_folders().unwrap_or_default()
+                move |dialog| {
+                    let dialog = dialog.set_title(title);
+                    let picked = if folders {
+                        dialog.pick_folders()
+                    } else {
+                        dialog.pick_files()
+                    };
+                    picked.unwrap_or_default()
                 },
-                |app, _, picked| app.add_sources(picked),
-            );
-        }
-        if files {
-            self.pick(
-                ui.ctx(),
-                |dialog| {
-                    let dialog = dialog.set_title("Choose files to back up");
-                    dialog.pick_files().unwrap_or_default()
+                move |app, _, picked| {
+                    if included {
+                        app.add_sources(picked);
+                    } else {
+                        app.add_excluded_paths(picked);
+                    }
                 },
-                |app, _, picked| app.add_sources(picked),
             );
         }
         if clear {
@@ -1968,6 +2106,7 @@ impl BackitupApp {
 
     fn page_history(&mut self, ui: &mut Ui, p: &Palette) {
         let any = !self.snapshot.backups.is_empty() || !self.snapshot.transfers.is_empty();
+        let was = (self.activity_tab, self.history_filter);
         let idle = !self.is_busy();
         let mut clear = false;
         page_header(ui, p, "History", |ui| {
@@ -2000,11 +2139,21 @@ impl BackitupApp {
             ActivityTab::Uploads
         };
 
+        if filtered {
+            self.history_filter = [
+                HistoryFilter::All,
+                HistoryFilter::Success,
+                HistoryFilter::Failed,
+            ][filter];
+        }
+        if was != (self.activity_tab, self.history_filter) {
+            self.load_history(0);
+        }
         let mut show = None;
         section(ui, p, "", |ui, card| {
             let (empty, title) = match self.activity_tab {
-                ActivityTab::Backups => (self.snapshot.backups.is_empty(), "No backups to show"),
-                ActivityTab::Uploads => (self.snapshot.transfers.is_empty(), "No copies to show"),
+                ActivityTab::Backups => (self.history.backups.is_empty(), "No backups to show"),
+                ActivityTab::Uploads => (self.history.transfers.is_empty(), "No copies to show"),
             };
             if empty {
                 card.block(ui, |ui| {
@@ -2020,12 +2169,12 @@ impl BackitupApp {
             }
             match self.activity_tab {
                 ActivityTab::Backups => {
-                    for run in &self.snapshot.backups {
+                    for run in &self.history.backups {
                         run_item(ui, p, card, run, &mut show);
                     }
                 }
                 ActivityTab::Uploads => {
-                    for transfer in &self.snapshot.transfers {
+                    for transfer in &self.history.transfers {
                         let (color, icon, _) = run_state(p, transfer.status);
                         let detail = match &transfer.error {
                             Some(error) => friendly(error),
@@ -2061,14 +2210,26 @@ impl BackitupApp {
         if clear {
             self.confirm = Some(ConfirmAction::ClearHistory);
         }
-        if filtered {
-            self.history_filter = [
-                HistoryFilter::All,
-                HistoryFilter::Success,
-                HistoryFilter::Failed,
-            ][filter];
-            if let Err(err) = self.reload() {
-                self.toast(ToastKind::Error, err);
+        let (page, pages) = (self.history.page, self.history.pages);
+        if pages > 1 {
+            let mut turn = None;
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                let second = ButtonKind::Secondary;
+                if button(ui, p, "Newer", None, second, page > 0).clicked() {
+                    turn = Some(page - 1);
+                }
+                if button(ui, p, "Older", None, second, page + 1 < pages).clicked() {
+                    turn = Some(page + 1);
+                }
+                ui.label(
+                    egui::RichText::new(format!("Page {} of {pages}", page + 1))
+                        .font(theme::regular(12.0))
+                        .color(p.text_muted),
+                );
+            });
+            if let Some(page) = turn {
+                self.load_history(page);
             }
         }
         if let Some(path) = show {
@@ -2133,11 +2294,10 @@ impl BackitupApp {
             );
         });
 
-        let newer = match &self.update_status {
-            Some(Ok(status)) if status.newer => Some(status.release_url.clone()),
-            _ => None,
-        };
+        let newer = self.newer_version();
+        let downloading = self.update_download.is_some();
         let message = match (&self.update_rx, &self.update_status) {
+            _ if downloading => "Downloading the update".to_string(),
             (Some(_), _) => "Checking for updates".to_string(),
             (None, Some(Ok(status))) if status.newer => {
                 format!("Version {} is available.", status.latest)
@@ -2151,7 +2311,7 @@ impl BackitupApp {
         let mut release = false;
         section(ui, p, "Updates", |ui, card| {
             let label = if newer.is_some() {
-                "Get update"
+                "Update now"
             } else {
                 "Check now"
             };
@@ -2160,7 +2320,8 @@ impl BackitupApp {
             card.row(ui, &version, &message, width, |ui| {
                 if newer.is_some() {
                     let primary = ButtonKind::Primary;
-                    release = button(ui, p, label, Some(Icon::External), primary, true).clicked();
+                    release =
+                        button(ui, p, label, Some(Icon::Download), primary, !downloading).clicked();
                 } else {
                     let second = ButtonKind::Secondary;
                     check = button(ui, p, label, Some(Icon::Refresh), second, !checking).clicked();
@@ -2216,11 +2377,7 @@ impl BackitupApp {
             }
         }
         if release {
-            if let Some(url) = newer {
-                if let Err(err) = open_link(&url) {
-                    self.toast(ToastKind::Error, format!("Couldn't open the page. {err}"));
-                }
-            }
+            self.start_update(ctx);
         }
         if data {
             let dir = self.snapshot.data_dir.clone();
@@ -2468,6 +2625,8 @@ const JOB_MARGIN: i8 = 24;
 struct JobActions {
     pause: bool,
     cancel: bool,
+    /// Put the window away while the job runs on.
+    hide: bool,
     done: bool,
     show: Option<PathBuf>,
     open: Option<PathBuf>,

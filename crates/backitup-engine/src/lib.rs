@@ -6,6 +6,7 @@
 
 mod archive;
 mod control;
+mod exclude;
 mod preload;
 mod restore;
 mod scanner;
@@ -13,6 +14,7 @@ mod types;
 
 pub use archive::run_backup;
 pub use control::JobControl;
+pub use exclude::{check_exclusion, preview_exclusion, tidy_exclusion, ExclusionPreview};
 pub use restore::{extract_archive, inspect_archive, verify_archive};
 pub use types::{
     ArchiveEntry, ArchiveFormat, ArchiveInfo, BackupOutcome, BackupPhase, BackupPlan,

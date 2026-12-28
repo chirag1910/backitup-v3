@@ -17,7 +17,7 @@ shell-words.workspace = true
 reqwest.workspace = true
 age.workspace = true
 tempfile.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
-sha2.workspace = true
 hex.workspace = true

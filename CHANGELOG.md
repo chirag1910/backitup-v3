@@ -1,5 +1,15 @@
 # Changes
 
+## 0.4.0
+
+- Exclusions read like `.gitignore` lines and match whole names; full paths cover only that item. Check old patterns that relied on matching part of a name.
+- Excluded files and folders can be picked from disk, and the app says what a pattern leaves out.
+- History is shown a page at a time.
+- "Update now" installs a new version from the app.
+- Closing the progress window sends it to the tray; each kind of job has its own icon.
+- Right-click requests that arrive one item at a time are handled together.
+- Fixed: Exit in the tray menu could leave the app running.
+
 ## 0.3.0
 
 - Several destinations can be on at once, each with its own switch.

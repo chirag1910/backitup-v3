@@ -40,7 +40,18 @@ pub fn with_archive_suffix(
     text.push(suffix);
     text.into()
 }
+pub use backitup_engine::{preview_exclusion, tidy_exclusion, ExclusionPreview};
 pub use error::{Result, ServiceError};
+/// Part of the history, for a list that is shown a page at a time.
+#[derive(Clone, Debug, Default)]
+pub struct HistoryPage {
+    /// Counted from zero.
+    pub page: usize,
+    pub pages: usize,
+    pub backups: Vec<BackupRun>,
+    pub transfers: Vec<TransferRecord>,
+}
+
 pub use schedule::{apply_schedule, schedule_query, TASK_NAME};
 
 use backitup_connectors::{
@@ -374,12 +385,13 @@ impl AppService {
     }
 
     pub fn add_exclusion(&self, raw: &str) -> Result<bool> {
-        let pattern = raw.trim();
+        let pattern = tidy_exclusion(raw);
         if pattern.is_empty() {
             return Err(ServiceError::InvalidInput(
                 "exclusion pattern cannot be empty".into(),
             ));
         }
+        backitup_engine::check_exclusion(pattern)?;
         Ok(self.store()?.add_exclusion(pattern)?)
     }
 
@@ -389,6 +401,36 @@ impl AppService {
 
     pub fn clear_exclusions(&self) -> Result<()> {
         Ok(self.store()?.clear_exclusions()?)
+    }
+
+    /// One page of history. A page past the end comes back as the last one.
+    pub fn history_page(
+        &self,
+        filter: HistoryFilter,
+        uploads: bool,
+        page: usize,
+        size: usize,
+    ) -> Result<HistoryPage> {
+        let store = self.store()?;
+        let total = if uploads {
+            store.count_transfers(filter)?
+        } else {
+            store.count_backups(filter)?
+        };
+        let pages = total.div_ceil(size.max(1)).max(1);
+        let page = page.min(pages - 1);
+        let skip = page * size;
+        let (backups, transfers) = if uploads {
+            (Vec::new(), store.list_transfers_from(skip, size, filter)?)
+        } else {
+            (store.list_backups_from(skip, size, filter)?, Vec::new())
+        };
+        Ok(HistoryPage {
+            page,
+            pages,
+            backups,
+            transfers,
+        })
     }
 
     pub fn list_backups(&self, limit: usize, filter: HistoryFilter) -> Result<Vec<BackupRun>> {

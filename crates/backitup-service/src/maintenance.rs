@@ -3,6 +3,7 @@
 use crate::{AppService, Result, ServiceError};
 use backitup_core::{AppConfig, DATABASE_FILE};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -58,6 +59,80 @@ pub struct UpdateStatus {
     pub latest: String,
     pub newer: bool,
     pub release_url: String,
+    /// What "Update now" downloads, when the release carries it.
+    pub installer: Option<Installer>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct Installer {
+    pub name: String,
+    pub url: String,
+    pub checksums_url: String,
+}
+
+/// The setup program and its checksum list, only from this release's own files.
+fn installer_in(repo: &str, release: &serde_json::Value) -> Option<Installer> {
+    let from = format!("https://github.com/{repo}/releases/download/");
+    let find = |wanted: &dyn Fn(&str) -> bool| {
+        release["assets"].as_array()?.iter().find_map(|asset| {
+            let name = asset["name"].as_str()?;
+            let url = asset["browser_download_url"].as_str()?;
+            (wanted(name) && url.starts_with(&from)).then(|| (name.to_string(), url.to_string()))
+        })
+    };
+    let (name, url) = find(&|name| {
+        name.starts_with("BackItUp-Setup-") && name.ends_with(".exe") && !name.contains(['/', '\\'])
+    })?;
+    let (_, checksums_url) = find(&|name| name == "SHA256SUMS.txt")?;
+    Some(Installer {
+        name,
+        url,
+        checksums_url,
+    })
+}
+
+/// The hash listed for `name` in a `sha256sum` style file.
+fn listed_hash(list: &str, name: &str) -> Option<String> {
+    list.lines().find_map(|line| {
+        let (hash, file) = line.trim().split_once(char::is_whitespace)?;
+        (file.trim().trim_start_matches('*') == name && hash.len() == 64)
+            .then(|| hash.to_ascii_lowercase())
+    })
+}
+
+/// Download the setup program into `folder` and check it against the release's
+/// checksum. Blocks; call off the UI thread.
+pub fn download_installer(installer: &Installer, folder: &Path) -> Result<std::path::PathBuf> {
+    let failed = |err: reqwest::Error| ServiceError::Config(format!("download failed: {err}"));
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(300))
+        .user_agent("BackItUp-update")
+        .build()
+        .map_err(failed)?;
+    let fetch = |url: &str| {
+        client
+            .get(url)
+            .send()
+            .and_then(|response| response.error_for_status())
+            .map_err(failed)
+    };
+    let list = fetch(&installer.checksums_url)?.text().map_err(failed)?;
+    let expected = listed_hash(&list, &installer.name)
+        .ok_or_else(|| ServiceError::Config("the release has no checksum".into()))?;
+    let bytes = fetch(&installer.url)?.bytes().map_err(failed)?;
+    let actual: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    if actual != expected {
+        return Err(ServiceError::Config(
+            "the download does not match its checksum".into(),
+        ));
+    }
+    fs::create_dir_all(folder)?;
+    let path = folder.join(&installer.name);
+    fs::write(&path, &bytes)?;
+    Ok(path)
 }
 
 /// Accept `owner/name` only, so the value cannot change the request's host or path.
@@ -136,6 +211,7 @@ pub fn check_for_update(repo: &str) -> Result<UpdateStatus> {
         latest: latest.into(),
         newer: is_newer(latest, current),
         release_url: format!("https://github.com/{repo}/releases/latest"),
+        installer: installer_in(repo, &body),
     })
 }
 
@@ -161,6 +237,27 @@ impl AppService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_releases_own_installer_is_used() {
+        let release = |url: &str| {
+            serde_json::json!({ "assets": [
+                { "name": "BackItUp-Setup-9.0.0.exe", "browser_download_url": url },
+                { "name": "SHA256SUMS.txt",
+                  "browser_download_url": "https://github.com/a/b/releases/download/v9/SHA256SUMS.txt" },
+            ]})
+        };
+        let good = "https://github.com/a/b/releases/download/v9/BackItUp-Setup-9.0.0.exe";
+        assert!(installer_in("a/b", &release(good)).is_some());
+        assert!(installer_in("a/b", &release("https://example.com/x.exe")).is_none());
+        let hash = "A".repeat(64);
+        let list = format!("{hash}  BackItUp-Setup-9.0.0.exe\n");
+        assert_eq!(
+            listed_hash(&list, "BackItUp-Setup-9.0.0.exe"),
+            Some("a".repeat(64))
+        );
+        assert_eq!(listed_hash(&list, "other.exe"), None);
+    }
 
     #[test]
     fn versions_compare_numerically() {

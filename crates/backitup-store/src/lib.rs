@@ -548,21 +548,33 @@ impl Store {
     }
 
     pub fn list_backups(&self, limit: usize, filter: HistoryFilter) -> Result<Vec<BackupRun>> {
-        let status_clause = match filter {
-            HistoryFilter::All => "",
-            HistoryFilter::Success => "WHERE status = 'success'",
-            HistoryFilter::Failed => "WHERE status IN ('failed', 'cancelled', 'interrupted')",
-        };
+        self.list_backups_from(0, limit, filter)
+    }
+
+    pub fn count_backups(&self, filter: HistoryFilter) -> Result<usize> {
+        let sql = format!("SELECT COUNT(*) FROM backup_runs {}", run_clause(filter));
+        let count: i64 = self.conn.query_row(&sql, [], |row| row.get(0))?;
+        Ok(count as usize)
+    }
+
+    /// Newest first, leaving out the first `skip`.
+    pub fn list_backups_from(
+        &self,
+        skip: usize,
+        limit: usize,
+        filter: HistoryFilter,
+    ) -> Result<Vec<BackupRun>> {
+        let status_clause = run_clause(filter);
         let sql = format!(
             "SELECT id, started_at, finished_at, status, format, archive_path,
                     total_files, backed_up_files, skipped_files_count,
                     bytes_total, bytes_processed, archive_bytes, duration_ms,
                     error, skipped_json, preload_hit_files, preload_hit_bytes
              FROM backup_runs {status_clause}
-             ORDER BY started_at DESC, id DESC LIMIT ?1"
+             ORDER BY started_at DESC, id DESC LIMIT ?1 OFFSET ?2"
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![limit as i64], map_backup_run)?;
+        let rows = stmt.query_map(params![limit as i64, skip as i64], map_backup_run)?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
@@ -659,19 +671,47 @@ impl Store {
         limit: usize,
         filter: HistoryFilter,
     ) -> Result<Vec<TransferRecord>> {
-        let condition = match filter {
-            HistoryFilter::All => "1",
-            HistoryFilter::Success => "status = 'success'",
-            HistoryFilter::Failed => "status NOT IN ('success', 'running')",
-        };
+        self.list_transfers_from(0, limit, filter)
+    }
+
+    pub fn count_transfers(&self, filter: HistoryFilter) -> Result<usize> {
+        let condition = transfer_condition(filter);
+        let sql = format!("SELECT COUNT(*) FROM transfers WHERE {condition}");
+        let count: i64 = self.conn.query_row(&sql, [], |row| row.get(0))?;
+        Ok(count as usize)
+    }
+
+    pub fn list_transfers_from(
+        &self,
+        skip: usize,
+        limit: usize,
+        filter: HistoryFilter,
+    ) -> Result<Vec<TransferRecord>> {
+        let condition = transfer_condition(filter);
         let mut stmt = self.conn.prepare(&format!(
             "SELECT id, backup_run_id, connector_id, started_at, finished_at, status,
                     source_path, remote_name, remote_id, remote_url,
                     bytes_total, bytes_sent, duration_ms, error, account
-             FROM transfers WHERE {condition} ORDER BY started_at DESC, id DESC LIMIT ?1"
+             FROM transfers WHERE {condition} ORDER BY started_at DESC, id DESC LIMIT ?1 OFFSET ?2"
         ))?;
-        let rows = stmt.query_map(params![limit as i64], map_transfer)?;
+        let rows = stmt.query_map(params![limit as i64, skip as i64], map_transfer)?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+}
+
+fn run_clause(filter: HistoryFilter) -> &'static str {
+    match filter {
+        HistoryFilter::All => "",
+        HistoryFilter::Success => "WHERE status = 'success'",
+        HistoryFilter::Failed => "WHERE status IN ('failed', 'cancelled', 'interrupted')",
+    }
+}
+
+fn transfer_condition(filter: HistoryFilter) -> &'static str {
+    match filter {
+        HistoryFilter::All => "1",
+        HistoryFilter::Success => "status = 'success'",
+        HistoryFilter::Failed => "status NOT IN ('success', 'running')",
     }
 }
 
@@ -905,6 +945,17 @@ mod growth_tests {
             .unwrap();
         let all = store.list_backups(10_000, HistoryFilter::All).unwrap();
         assert_eq!(all.len(), HISTORY_KEPT);
+        assert_eq!(
+            store.count_backups(HistoryFilter::All).unwrap(),
+            HISTORY_KEPT
+        );
+        let second = store.list_backups_from(25, 25, HistoryFilter::All).unwrap();
+        assert_eq!(second.len(), 25);
+        assert_eq!(second[0].id, all[25].id);
+        let last = store
+            .list_backups_from(HISTORY_KEPT - 3, 25, HistoryFilter::All)
+            .unwrap();
+        assert_eq!(last.len(), 3);
         assert_eq!(all[0].skipped.len(), SKIPPED_LISTED);
         assert_eq!(all[0].skipped_files_count, SKIPPED_LISTED as u64 + 50);
     }

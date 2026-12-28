@@ -1,6 +1,6 @@
+use crate::exclude::ExclusionMatcher;
 use crate::types::{ArchiveEntry, BackupPlan, EntryKind, SkippedEntry};
 use crate::{temp_output_path, EngineError, JobControl};
-use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -17,79 +17,6 @@ pub(crate) struct ScanResult {
 
 /// Exclusion rules support both original-style substring matches (for example
 /// `node_modules`) and glob patterns (for example `**/*.tmp` or `cache/**`).
-pub(crate) struct ExclusionMatcher {
-    globs: Option<GlobSet>,
-    substrings: Vec<String>,
-}
-
-impl ExclusionMatcher {
-    pub fn new(patterns: &[String]) -> Result<Self, EngineError> {
-        let mut builder = GlobSetBuilder::new();
-        let mut glob_count = 0usize;
-        let mut substrings = Vec::new();
-        for raw in patterns {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let normalized = trimmed.replace('\\', "/");
-            if normalized.contains(['*', '?', '[', '{']) {
-                let mut add = |pattern: &str| -> Result<(), EngineError> {
-                    let glob = GlobBuilder::new(pattern)
-                        .literal_separator(true)
-                        .case_insensitive(true)
-                        .build()
-                        .map_err(|err| {
-                            EngineError::InvalidPlan(format!(
-                                "invalid exclusion {trimmed:?}: {err}"
-                            ))
-                        })?;
-                    builder.add(glob);
-                    glob_count += 1;
-                    Ok(())
-                };
-                add(&normalized)?;
-                // Patterns like `*.tmp` or `cache/**` are written relative to
-                // the selected source root, so also match them at any depth.
-                let anchored = normalized.starts_with("**/")
-                    || normalized.starts_with('/')
-                    || normalized.as_bytes().get(1) == Some(&b':');
-                if !anchored {
-                    add(&format!("**/{normalized}"))?;
-                }
-            } else {
-                substrings.push(normalized.to_lowercase());
-            }
-        }
-        let globs = if glob_count > 0 {
-            Some(builder.build().map_err(|err| {
-                EngineError::InvalidPlan(format!("invalid exclusion pattern: {err}"))
-            })?)
-        } else {
-            None
-        };
-        Ok(Self { globs, substrings })
-    }
-
-    pub fn matches(&self, absolute: &Path, archive_path: &str) -> bool {
-        let absolute_normalized = absolute.to_string_lossy().replace('\\', "/");
-        let absolute_lower = absolute_normalized.to_lowercase();
-        if self
-            .substrings
-            .iter()
-            .any(|part| absolute_lower.contains(part) || archive_path.to_lowercase().contains(part))
-        {
-            return true;
-        }
-        if let Some(globs) = &self.globs {
-            if globs.is_match(&absolute_normalized) || globs.is_match(archive_path) {
-                return true;
-            }
-        }
-        false
-    }
-}
-
 fn sanitize_archive_base(source: &Path) -> String {
     let raw = match source.file_name() {
         Some(name) => name.to_string_lossy().to_string(),
@@ -216,7 +143,7 @@ pub(crate) fn scan_sources(
         }
         let base = unique_archive_base(source, &mut used_bases);
         if metadata.is_file() {
-            if matcher.matches(source, &base)
+            if matcher.matches(source, &base, false)
                 || is_output_artifact(source, &plan.output_path, &temp)
             {
                 continue;
@@ -304,7 +231,11 @@ pub(crate) fn scan_sources(
             } else {
                 format!("{}/{}", base, relative.to_string_lossy().replace('\\', "/"))
             };
-            if matcher.matches(dir_entry.path(), &archive_path) {
+            if matcher.matches(
+                dir_entry.path(),
+                &archive_path,
+                dir_entry.file_type().is_dir(),
+            ) {
                 if dir_entry.file_type().is_dir() {
                     walker.skip_current_dir();
                 }
@@ -455,7 +386,11 @@ fn scan_gitaware_directory(
                     relative.to_string_lossy().replace('\\', "/")
                 )
             };
-            if matcher_for_filter.matches(path, &archive_path) {
+            if matcher_for_filter.matches(
+                path,
+                &archive_path,
+                entry.file_type().is_some_and(|kind| kind.is_dir()),
+            ) {
                 return false;
             }
             !is_output_artifact(path, &output_for_filter, &temp_for_filter)
@@ -506,8 +441,11 @@ fn scan_gitaware_directory(
         };
         // The filter normally removes these before they are yielded; keep the
         // guard here as well for the root entry and future walker changes.
-        if matcher.matches(path, &archive_path)
-            || is_output_artifact(path, &plan.output_path, &temp)
+        if matcher.matches(
+            path,
+            &archive_path,
+            dir_entry.file_type().is_some_and(|kind| kind.is_dir()),
+        ) || is_output_artifact(path, &plan.output_path, &temp)
         {
             continue;
         }
@@ -594,20 +532,6 @@ fn ignore_error_path(error: &ignore::Error) -> Option<&Path> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn substring_and_glob_exclusions_both_work() {
-        let matcher =
-            ExclusionMatcher::new(&["node_modules".into(), "**/*.tmp".into(), "cache/**".into()])
-                .unwrap();
-        assert!(matcher.matches(
-            Path::new("D:\\work\\node_modules\\x.js"),
-            "work/node_modules/x.js"
-        ));
-        assert!(matcher.matches(Path::new("D:\\work\\a.tmp"), "work/a.tmp"));
-        assert!(matcher.matches(Path::new("D:\\work\\cache\\x.bin"), "work/cache/x.bin"));
-        assert!(!matcher.matches(Path::new("D:\\work\\main.rs"), "work/main.rs"));
-    }
 
     #[test]
     fn archive_base_names_are_sanitized_and_unique() {

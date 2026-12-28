@@ -447,8 +447,8 @@ fn included_and_excluded_are_separate_tabs() {
     h.open("Files");
     assert!(h.sees("Add folder"));
     h.click("Excluded (0)");
-    assert!(!h.sees("Add folder"));
-    h.type_into("A name such as node_modules or *.tmp", "*.tmp");
+    assert!(h.sees("Add folder"));
+    h.type_into("A name, a pattern such as *.tmp, or a full path", "*.tmp");
     assert_eq!(h.app.snapshot.exclusions, ["*.tmp"]);
     h.click("Remove all");
     h.click("Cancel");
@@ -681,4 +681,85 @@ fn the_progress_screen_keeps_one_size() {
     h.finish_job();
     assert_eq!(card(&h), running);
     h.done("Extraction finished");
+}
+
+#[test]
+fn an_exclusion_says_what_it_would_leave_out() {
+    let mut h = Harness::new();
+    h.add_files_source();
+    h.open("Files");
+    h.click("Excluded (0)");
+    h.click_last("A name, a pattern such as *.tmp, or a full path");
+    h.run(vec![Event::Text("*.tmp".into())]);
+    for _ in 0..500 {
+        h.settle();
+        if h.sees("Leaves out") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(h.sees("Leaves out 1 file: b.tmp"));
+    h.press(Key::Enter);
+    h.settle();
+    assert_eq!(h.app.snapshot.exclusions, ["*.tmp"]);
+    assert!(h.sees("Any file or folder matching this pattern"));
+}
+
+#[test]
+fn history_is_shown_a_page_at_a_time() {
+    let mut h = Harness::new();
+    h.add_files_source();
+    for _ in 0..HISTORY_PAGE + 1 {
+        h.app.spawn_backup();
+        h.finish_job();
+        h.app.finished = None;
+    }
+    h.settle();
+    h.open("History");
+    assert!(h.sees("Page 1 of 2"));
+    assert_eq!(h.app.history.backups.len(), HISTORY_PAGE);
+    h.click("Older");
+    assert!(h.sees("Page 2 of 2"));
+    assert_eq!(h.app.history.backups.len(), 1);
+    h.click("Newer");
+    assert!(h.sees("Page 1 of 2"));
+    // Home still looks at the newest runs, whatever History is filtering.
+    h.click("Failed");
+    h.open("Home");
+    assert!(h.sees("Your files are backed up"));
+}
+
+#[test]
+fn a_new_version_is_hard_to_miss() {
+    let mut h = Harness::new();
+    assert!(!h.sees("Update now"));
+    h.app.update_status = Some(Ok(maintenance::UpdateStatus {
+        current: "0.1.0".into(),
+        latest: "v9.0.0".into(),
+        newer: true,
+        release_url: String::new(),
+        installer: None,
+    }));
+    h.settle();
+    assert!(h.sees("BackItUp 9.0.0 is ready"));
+    // The banner's button and the one in the sidebar.
+    assert_eq!(h.find("Update now").len(), 2);
+}
+
+#[test]
+fn requests_for_the_same_thing_are_joined() {
+    let request = |action, path: &str| backitup_shell::ShellRequest {
+        id: path.into(),
+        action,
+        paths: vec![PathBuf::from(path)],
+        created_at_ms: 0,
+    };
+    use backitup_shell::ShellAction::{Compress, Decompress};
+    let mut queue = VecDeque::new();
+    merge_request(&mut queue, request(Decompress, "a.zip"));
+    merge_request(&mut queue, request(Decompress, "b.zip"));
+    merge_request(&mut queue, request(Decompress, "a.zip"));
+    merge_request(&mut queue, request(Compress, "c"));
+    assert_eq!(queue.len(), 2);
+    assert_eq!(queue[0].paths.len(), 2);
 }
