@@ -1,5 +1,13 @@
 # Changes
 
+## 3.4.5
+
+- Only one backup runs at a time; another one started meanwhile waits for it.
+- The tray icon shows only while something is running, with that job's picture; closing the main window otherwise ends the app.
+- Fixed: a daily backup missed while the computer was off or asleep now runs when it is back.
+- Fixed: the daily backup no longer skips or stops when on battery.
+- Fixed: the daily backup was refused (error 0x800710E0) while the app from an earlier scheduled run was still open.
+
 ## 3.4.4
 
 - Fixed: a scheduled backup left an empty window on the taskbar.

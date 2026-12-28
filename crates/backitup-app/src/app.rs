@@ -279,7 +279,8 @@ pub struct BackitupApp {
     tray: Option<tray::Tray>,
     /// The progress window was closed while its job runs on.
     job_hidden: bool,
-    /// Started only to run the scheduled backup: ends with it unless opened.
+    /// The main window is put away while something runs or shows its result:
+    /// the app ends with that unless the window is opened again.
     background: bool,
     /// The backup running now was started by the schedule.
     scheduled_run: bool,
@@ -1353,12 +1354,6 @@ impl BackitupApp {
         ctx.request_repaint();
     }
 
-    fn toggle_window(&mut self, ctx: &Context) {
-        let minimized = ctx.input(|input| input.viewport().minimized.unwrap_or(false));
-        self.want_shown = Some(self.stash.hidden() || minimized);
-        ctx.request_repaint();
-    }
-
     /// Really exit, asking first if a job would be cut short.
     /// Close once the cancelled job has removed its partial file. Some steps,
     /// such as waiting for a sign-in, can't be stopped, hence the limit.
@@ -1385,13 +1380,17 @@ impl BackitupApp {
         }
     }
 
-    /// Closing the window keeps BackItUp in the tray; only Exit ends it.
+    /// Closing the window ends BackItUp, unless a job would go with it: then the
+    /// window is put away and the job carries on.
     fn handle_close(&mut self, ctx: &Context, frame: &eframe::Frame) {
         let closing = ctx.input(|input| input.viewport().close_requested());
-        if closing && !self.quitting && self.tray.is_some() {
+        let working = self.active_job.is_some();
+        let showing = self.finished.is_some() && !self.job_hidden;
+        if closing && !self.quitting && self.tray.is_some() && (working || showing) {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.want_shown = Some(false);
-            if !self.told_about_tray {
+            self.background = true;
+            if working && !self.told_about_tray {
                 self.told_about_tray = true;
                 self.send_notification(
                     "BackItUp is still running",
@@ -1425,11 +1424,12 @@ impl BackitupApp {
         }
         while let Some(asked) = self.tray.as_ref().and_then(tray::Tray::next) {
             // The icon brings back a progress window that was closed to it.
-            let job_was_hidden = self.job_hidden;
             self.job_hidden = false;
             match asked {
-                tray::Asked::Toggle if job_was_hidden => {}
-                tray::Asked::Toggle => self.toggle_window(ctx),
+                tray::Asked::Job => ctx.send_viewport_cmd_to(
+                    egui::ViewportId::from_hash_of("backitup-job"),
+                    ViewportCommand::Focus,
+                ),
                 tray::Asked::Show => self.show_window(ctx),
                 tray::Asked::Exit => self.quit(ctx),
             }
@@ -2241,7 +2241,8 @@ impl eframe::App for BackitupApp {
         self.handle_close(ctx, frame);
         self.leave_when_done(ctx);
         if let Some(tray) = &self.tray {
-            tray.set_status(self.status_line());
+            let job = self.active_job.is_some().then_some(self.job_art as usize);
+            tray.set_status(job, self.status_line());
         }
         if self.active_job.is_some() {
             self.finished = None;

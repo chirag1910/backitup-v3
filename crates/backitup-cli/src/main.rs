@@ -646,6 +646,7 @@ fn main() -> ExitCode {
             }
             Ok(gui_instance::Acquire::Primary(guard)) => {
                 backitup_app::hide_private_console();
+                repair_task(&data_dir);
                 let code = backitup_app::run_gui_for_data_dir(Some(&data_dir));
                 drop(guard);
                 return ExitCode::from(code);
@@ -673,6 +674,21 @@ fn main() -> ExitCode {
     }
 }
 
+/// Update a daily task made by an earlier version. Only the real app does:
+/// the task belongs to it, not to a copy run on another data folder.
+fn repair_task(data_dir: &Path) {
+    let usual = backitup_service::default_data_dir();
+    if std::path::absolute(&usual).unwrap_or(usual) != data_dir {
+        return;
+    }
+    let data_dir = data_dir.to_path_buf();
+    std::thread::spawn(move || {
+        if let Err(err) = backitup_service::repair_schedule() {
+            maintenance::append_error(&data_dir, "schedule", &err.to_string());
+        }
+    });
+}
+
 const BACKGROUND: &str = "BACKITUP_BACKGROUND";
 
 /// Hand the scheduled backup to the running app, or start one out of sight.
@@ -690,6 +706,7 @@ fn scheduled_in_app(cli: &Cli) -> Option<ExitCode> {
         }
         gui_instance::Acquire::Primary(guard) => {
             backitup_app::hide_private_console();
+            repair_task(&data_dir);
             let code = backitup_app::run_scheduled_backup(&data_dir);
             drop(guard);
             code.map(ExitCode::from)

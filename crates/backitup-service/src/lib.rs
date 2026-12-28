@@ -53,7 +53,7 @@ pub struct HistoryPage {
     pub transfers: Vec<TransferRecord>,
 }
 
-pub use schedule::{apply_schedule, schedule_query, TASK_NAME};
+pub use schedule::{apply_schedule, repair_schedule, schedule_query, TASK_NAME};
 
 use backitup_connectors::{
     AuthEvent, CancelFlag, ConnectorRegistry, ConnectorStatus, KeyringVault, MemoryVault,
@@ -567,6 +567,18 @@ impl AppService {
         control: Option<Arc<JobControl>>,
     ) -> Result<BackupJobResult> {
         let _running = run_lock::running(&self.data_dir);
+        let control = control.unwrap_or_else(|| Arc::new(JobControl::new()));
+        // Held to the end, so the next backup can't write over one still being
+        // written or copied. A cancelled wait is recorded as a cancelled run.
+        let _turn = run_lock::turn(
+            &self.data_dir,
+            || control.is_cancelled(),
+            || {
+                let _ = events.send(JobEvent::Info(
+                    "Waiting for another backup to finish.".into(),
+                ));
+            },
+        );
         config.validate()?;
         let store = self.store()?;
         let sources = store.list_sources()?;
@@ -609,7 +621,6 @@ impl AppService {
                 .then(|| PreloadConfig::from_gb(config.backup.preload_cache_gb)),
         };
         remove_stale_partials(&config.backup.save_location, &config.backup.archive_name);
-        let control = control.unwrap_or_else(|| Arc::new(JobControl::new()));
         let started = Instant::now();
         let mut warnings = Vec::new();
         let result = run_archive_with_policy(

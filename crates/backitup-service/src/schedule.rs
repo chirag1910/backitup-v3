@@ -68,6 +68,63 @@ fn remove_earlier_task() {
     }
 }
 
+/// `schtasks` cannot ask for these: run a missed backup once the computer is
+/// back, and don't skip or stop one because it is on battery. A run the user
+/// opened stays in the tray, so the next one must be allowed to start beside it
+/// (it hands over and leaves), and Windows must not end it after three days.
+fn settings_script(task: &str) -> String {
+    format!(
+        "$ErrorActionPreference = 'Stop'; \
+         $s = New-ScheduledTaskSettingsSet -StartWhenAvailable \
+         -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries \
+         -MultipleInstances Parallel -ExecutionTimeLimit ([TimeSpan]::Zero); \
+         Set-ScheduledTask -TaskName '{task}' -Settings $s | Out-Null"
+    )
+}
+
+#[cfg(windows)]
+fn set_task_settings(task: &str) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let output = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command"])
+        .arg(settings_script(task))
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|err| ServiceError::Scheduler(format!("could not run PowerShell: {err}")))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(ServiceError::Scheduler(
+            String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        ))
+    }
+}
+
+/// Whether a task's definition is one of ours that still has the old settings.
+fn needs_settings(xml: &str) -> bool {
+    xml.contains("--auto-backup") && !xml.contains("<StartWhenAvailable>true<")
+}
+
+/// Bring a task made by an earlier version up to date, keeping its time and
+/// program. Does nothing when there is no task.
+#[cfg(windows)]
+pub fn repair_schedule() -> Result<()> {
+    let found = schtasks()
+        .args(["/Query", "/TN", TASK_NAME, "/XML"])
+        .output()
+        .map_err(|err| ServiceError::Scheduler(format!("could not run schtasks: {err}")))?;
+    if found.status.success() && needs_settings(&String::from_utf8_lossy(&found.stdout)) {
+        set_task_settings(TASK_NAME)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn repair_schedule() -> Result<()> {
+    Ok(())
+}
+
 /// Create, update or remove the current user's daily BackItUp task.
 #[cfg(windows)]
 pub fn apply_schedule(enabled: bool, time_minutes: u16, executable: &Path) -> Result<String> {
@@ -81,6 +138,9 @@ pub fn apply_schedule(enabled: bool, time_minutes: u16, executable: &Path) -> Re
         .output()
         .map_err(|err| ServiceError::Scheduler(format!("could not run schtasks: {err}")))?;
     if output.status.success() {
+        if enabled {
+            set_task_settings(TASK_NAME)?;
+        }
         remove_earlier_task();
         return Ok(if enabled {
             format!(
@@ -135,6 +195,17 @@ pub fn schedule_query() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_our_outdated_tasks_need_new_settings() {
+        let ours = "<Arguments>--auto-backup</Arguments>";
+        assert!(needs_settings(ours));
+        assert!(!needs_settings(&format!(
+            "<StartWhenAvailable>true</StartWhenAvailable>{ours}"
+        )));
+        assert!(!needs_settings("<Arguments>--startzip 1</Arguments>"));
+        assert!(settings_script("A b").contains("-TaskName 'A b'"));
+    }
 
     #[test]
     fn create_args_quote_the_executable_and_format_time() {

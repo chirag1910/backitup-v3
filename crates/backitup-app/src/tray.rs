@@ -1,6 +1,7 @@
-//! The notification-area icon, on a thread of its own. Its menu runs a message
-//! loop of Windows' own while it is open, which left the window's thread
-//! spinning when it shared one, so Exit was never seen.
+//! The progress window's notification-area icon: up only while a job runs, and
+//! showing that kind of job. It lives on a thread of its own, because its menu
+//! runs a message loop of Windows' own while open, which left the window's
+//! thread spinning when it shared one, so Exit was never seen.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -16,17 +17,27 @@ const EXIT_PATIENCE: Duration = Duration::from_secs(5);
 
 pub(crate) enum Asked {
     /// The icon was clicked.
-    Toggle,
+    Job,
     Show,
     Exit,
 }
+
+/// Which picture the icon has, or none to take it down, and what it says.
+type Status = (Option<usize>, String);
+
+/// In the order of the app's job pictures.
+const PICTURES: [&[u8]; 4] = [
+    include_bytes!("../assets/job-archive.png"),
+    include_bytes!("../assets/job-upload.png"),
+    include_bytes!("../assets/job-extract.png"),
+    include_bytes!("../assets/icon.png"),
+];
 
 pub(crate) struct Tray {
     asked: Receiver<Asked>,
     /// Set once the window has taken in the last Exit.
     heard: Arc<AtomicBool>,
-    /// What the icon says when pointed at.
-    status: Arc<Mutex<String>>,
+    status: Arc<Mutex<Status>>,
     thread: u32,
 }
 
@@ -45,7 +56,7 @@ impl Tray {
                 ..
             } = event
             {
-                let _ = tx_click.send(Asked::Toggle);
+                let _ = tx_click.send(Asked::Job);
                 ctx_click.request_repaint();
             }
         }));
@@ -64,17 +75,35 @@ impl Tray {
             ctx_menu.request_repaint();
         })));
 
-        let status = Arc::new(Mutex::new(String::new()));
+        let status = Arc::new(Mutex::new(Status::default()));
         let shown = Arc::clone(&status);
         std::thread::Builder::new()
             .name("backitup-tray".into())
             .spawn(move || {
-                let icon = create_icon();
-                let _ = ready.send(icon.is_some().then(current_thread));
-                if let Some(icon) = icon {
+                // Make one now to learn whether it can be done, then take it
+                // away: a hidden icon still holds its place with Windows.
+                let works = create_icon().is_some();
+                let _ = ready.send(works.then(current_thread));
+                if works {
+                    let mut icon: Option<TrayIcon> = None;
+                    let mut drawn = None;
                     run_messages(|| {
-                        let text = shown.lock().map(|text| text.clone()).unwrap_or_default();
-                        let _ = icon.set_tooltip(Some(text));
+                        let (job, text) = shown.lock().map(|now| now.clone()).unwrap_or_default();
+                        let Some(job) = job else {
+                            icon = None;
+                            return;
+                        };
+                        if icon.is_none() {
+                            icon = create_icon();
+                            drawn = None;
+                        }
+                        if let Some(icon) = &icon {
+                            if drawn != Some(job) {
+                                drawn = Some(job);
+                                let _ = icon.set_icon(picture(PICTURES[job]));
+                            }
+                            let _ = icon.set_tooltip(Some(text));
+                        }
                     });
                 }
             })
@@ -88,9 +117,11 @@ impl Tray {
         })
     }
 
-    pub(crate) fn set_status(&self, text: String) {
+    /// `job` is the picture to show, or `None` when nothing is running.
+    pub(crate) fn set_status(&self, job: Option<usize>, text: String) {
+        let new = (job, text);
         match self.status.lock() {
-            Ok(mut status) if *status != text => *status = text,
+            Ok(mut status) if *status != new => *status = new,
             _ => return,
         }
         wake(self.thread);
@@ -123,6 +154,12 @@ fn end_if_unheard(heard: Arc<AtomicBool>) {
     });
 }
 
+fn picture(png: &[u8]) -> Option<tray_icon::Icon> {
+    let source = image::load_from_memory(png).ok()?.to_rgba8();
+    let resized = image::imageops::resize(&source, 32, 32, image::imageops::FilterType::Lanczos3);
+    tray_icon::Icon::from_rgba(resized.into_raw(), 32, 32).ok()
+}
+
 fn create_icon() -> Option<TrayIcon> {
     let menu = Menu::new();
     let show = MenuItem::with_id("backitup-show", "Open BackItUp", true, None);
@@ -130,15 +167,10 @@ fn create_icon() -> Option<TrayIcon> {
     let exit = MenuItem::with_id("backitup-exit", "Exit", true, None);
     menu.append_items(&[&show, &separator, &exit]).ok()?;
 
-    let source = image::load_from_memory(include_bytes!("../assets/icon.png"))
-        .ok()?
-        .to_rgba8();
-    let resized = image::imageops::resize(&source, 32, 32, image::imageops::FilterType::Lanczos3);
-    let icon = tray_icon::Icon::from_rgba(resized.into_raw(), 32, 32).ok()?;
     TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_tooltip("BackItUp")
-        .with_icon(icon)
+        .with_icon(picture(PICTURES[0])?)
         .with_menu_on_left_click(false)
         .build()
         .ok()

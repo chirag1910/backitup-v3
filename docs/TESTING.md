@@ -43,7 +43,8 @@ Only what needs real Windows. Use a small test folder.
 - [ ] App opens with no console window; drag, resize, minimize, maximize and close work.
 - [ ] No second set of window buttons shows behind the title bar, also after maximizing.
 - [ ] Acrylic, Mica and Glass each look different and stay readable, in Dark and Light.
-- [ ] Close keeps the app in the tray; the icon opens it; right-click > Exit ends it.
+- [ ] With nothing running there is no tray icon, and closing the window ends the app.
+- [ ] During a job the icon is there; closing the window keeps the job running, and the app ends when it is done.
 - [ ] Minimize, then restore from the taskbar.
 - [ ] During a job, the progress window is separate and the main window still works.
 - [ ] Starting the app twice brings the first window forward.

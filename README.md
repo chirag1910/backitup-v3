@@ -27,7 +27,7 @@ The installer is not code-signed, so Windows SmartScreen may warn you the first 
 
 ## Use the app
 
-Open BackItUp from the Start menu. Add files on **Files**, choose where to save on **Backup**, then press **Back up now**. Closing the window keeps BackItUp in the tray.
+Open BackItUp from the Start menu. Add files on **Files**, choose where to save on **Backup**, then press **Back up now**. While a backup or another job runs, a tray icon shows it, and closing the window leaves the job running.
 
 ## Use the command line
 

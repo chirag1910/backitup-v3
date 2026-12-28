@@ -42,7 +42,7 @@ These follow the Windows (Fluent) desktop guidance.
 - Backup, compress, extract, check and copy show progress in their own window of one fixed size. The main window stays usable.
 - Closing the progress window while it works puts it away in the tray; clicking the tray icon brings it back.
 - The progress window's icon says what it is doing: backing up or compressing, copying, or extracting and restoring.
-- Closing the main window keeps BackItUp in the tray. Exit in the tray menu ends it, and asks first if a job is running.
+- The tray icon belongs to the progress window: it is there only while a job runs, has that job's picture, and clicking it brings the window back. Closing the main window ends BackItUp, unless a job is running or its result is on screen. Exit in the tray menu asks first if a job is running.
 
 ## Controls
 
