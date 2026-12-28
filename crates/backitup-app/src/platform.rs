@@ -418,6 +418,7 @@ pub fn hide_private_console() {
         unsafe extern "system" {
             fn GetConsoleProcessList(process_list: *mut u32, count: u32) -> u32;
             fn FreeConsole() -> i32;
+            fn SetStdHandle(which: u32, handle: isize) -> i32;
         }
         let mut processes = [0u32; 2];
         // SAFETY: the buffer holds two entries, the documented minimum needed
@@ -429,6 +430,12 @@ pub fn hide_private_console() {
             // SAFETY: no arguments; output written afterwards is discarded.
             unsafe {
                 FreeConsole();
+                // The console's handles are dead now, and every program
+                // started later would be handed them and fail to start.
+                // Input, output, error.
+                for which in [-10i32, -11, -12] {
+                    SetStdHandle(which as u32, 0);
+                }
             }
         }
     }

@@ -395,6 +395,18 @@ impl AppService {
         Ok(self.store()?.add_exclusion(pattern)?)
     }
 
+    /// False when `old` is no longer listed.
+    pub fn replace_exclusion(&self, old: &str, new: &str) -> Result<bool> {
+        let pattern = tidy_exclusion(new);
+        if pattern.is_empty() {
+            return Err(ServiceError::InvalidInput(
+                "exclusion pattern cannot be empty".into(),
+            ));
+        }
+        backitup_engine::check_exclusion(pattern)?;
+        Ok(self.store()?.replace_exclusion(old, pattern)?)
+    }
+
     pub fn remove_exclusion(&self, pattern: &str) -> Result<bool> {
         Ok(self.store()?.remove_exclusion(pattern)?)
     }

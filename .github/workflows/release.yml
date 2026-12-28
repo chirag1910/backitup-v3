@@ -46,7 +46,14 @@ jobs:
           "version=$version" >> $env:GITHUB_OUTPUT
 
       - run: cargo fmt --all --check
-      - run: cargo test --workspace --locked
+      # Tests are optimized like the program, so the libraries are compiled once.
+      # Keep both steps' settings the same, or they are compiled again. ci.yml
+      # also runs the tests unoptimized.
+      - run: cargo test --release --workspace --locked
+        env:
+          BACKITUP_DISABLE_NOTIFICATIONS: "1"
+          BACKITUP_GOOGLE_CLIENT_ID: ${{ secrets.BACKITUP_GOOGLE_CLIENT_ID }}
+          BACKITUP_GOOGLE_CLIENT_SECRET: ${{ secrets.BACKITUP_GOOGLE_CLIENT_SECRET }}
       - run: cargo build --release --locked -p backitup-cli
         env:
           # Makes "Connect Google Drive" one click. Without them the app asks

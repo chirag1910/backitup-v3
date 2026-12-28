@@ -251,6 +251,8 @@ pub struct BackitupApp {
     local_verify_draft: bool,
     archive_password_draft: String,
     new_exclusion_draft: String,
+    /// The exclusion now in the field to be changed.
+    editing_exclusion: Option<String>,
     exclusion_check: exclusions::Check,
 
     archive_path_draft: String,
@@ -378,6 +380,7 @@ impl BackitupApp {
             local_verify_draft: false,
             archive_password_draft: String::new(),
             new_exclusion_draft: String::new(),
+            editing_exclusion: None,
             exclusion_check: Default::default(),
             archive_path_draft: String::new(),
             restore_dest_draft: restore_dest.to_string_lossy().to_string(),
@@ -1797,15 +1800,16 @@ impl BackitupApp {
                                 "Your previous backup is unchanged.",
                             ),
                             _ => {
-                                let error = friendly(result.error.as_deref().unwrap_or_default());
+                                let error =
+                                    friendly_backup(result.error.as_deref().unwrap_or_default());
                                 self.send_notification("Backup failed", &error);
                                 ended(RunStatus::Failed, "Backup failed", &error)
                             }
                         }
                     }
                     Err(err) => {
-                        self.send_notification("Backup failed", &friendly(&err));
-                        ended(RunStatus::Failed, "Backup failed", &friendly(&err))
+                        self.send_notification("Backup failed", &friendly_backup(&err));
+                        ended(RunStatus::Failed, "Backup failed", &friendly_backup(&err))
                     }
                 });
             }
@@ -2002,6 +2006,8 @@ impl BackitupApp {
             },
             ConfirmAction::ClearExclusions => match self.service.clear_exclusions() {
                 Ok(()) => {
+                    self.editing_exclusion = None;
+                    self.new_exclusion_draft.clear();
                     if let Err(err) = self.reload() {
                         self.toast(ToastKind::Error, err);
                     }
@@ -2250,6 +2256,15 @@ fn clock(minutes: u16) -> String {
 }
 
 /// Turn the errors people actually hit into something they can act on.
+/// Why a backup failed, with what can be done about a file that is blocked.
+fn friendly_backup(error: &str) -> String {
+    let mut text = friendly(error);
+    if text.ends_with("Windows blocked access.") {
+        text.push_str(" Turn on \u{201c}Skip files that can't be read\u{201d} in Backup.");
+    }
+    text
+}
+
 fn friendly(error: &str) -> String {
     const DAMAGED: [&str; 4] = [
         "invalid Zip archive",
@@ -2267,7 +2282,14 @@ fn friendly(error: &str) -> String {
         };
     }
     if error.contains("os error 5") || error.contains("Access is denied") {
-        "Windows blocked access to a file or folder. Pick another one, or turn on \u{201c}Skip files that can't be read\u{201d} in Backup.".into()
+        const BLOCKED: &str = "Windows blocked access.";
+        // Keep what was being attempted, when the message starts with it.
+        match error.split_once(". ") {
+            Some((attempt, _)) if attempt.starts_with("Couldn't") => {
+                format!("{attempt}. {BLOCKED}")
+            }
+            _ => BLOCKED.into(),
+        }
     } else {
         // Drop the labels the layers below put in front of their messages.
         [

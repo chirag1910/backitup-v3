@@ -763,3 +763,33 @@ fn requests_for_the_same_thing_are_joined() {
     assert_eq!(queue.len(), 2);
     assert_eq!(queue[0].paths.len(), 2);
 }
+
+#[test]
+fn an_exclusion_can_be_changed_where_it_is() {
+    let mut h = Harness::new();
+    for pattern in ["*.tmp", ".pyc", "build/"] {
+        h.app.service.add_exclusion(pattern).unwrap();
+    }
+    h.app.reload().unwrap();
+    h.open("Files");
+    h.click("Excluded (3)");
+    h.app.editing_exclusion = Some(".pyc".into());
+    h.app.new_exclusion_draft = ".pyc".into();
+    h.settle();
+    assert!(h.sees("Change this exclusion"));
+    // The field is above the row that shows the same text.
+    h.click_nth(".pyc", 0);
+    h.run(vec![Event::Key {
+        key: Key::A,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::COMMAND,
+    }]);
+    h.run(vec![Event::Text("*.pyc".into())]);
+    h.press(Key::Enter);
+    h.settle();
+    assert_eq!(h.app.snapshot.exclusions, ["*.tmp", "*.pyc", "build/"]);
+    assert!(h.app.editing_exclusion.is_none());
+    assert!(h.sees("Leave out anything matching"));
+}

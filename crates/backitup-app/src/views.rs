@@ -818,7 +818,7 @@ impl BackitupApp {
                 Icon::Alert,
                 p.danger,
                 "The last backup failed",
-                friendly(run.error.as_deref().unwrap_or("Try again.")),
+                friendly_backup(run.error.as_deref().unwrap_or("Try again.")),
             ),
             (_, Some(run)) => (
                 Icon::Check,
@@ -1005,6 +1005,25 @@ impl BackitupApp {
         if pattern.is_empty() {
             return;
         }
+        if let Some(old) = self.editing_exclusion.clone() {
+            match self.service.replace_exclusion(&old, &pattern) {
+                Ok(changed) => {
+                    // Gone meanwhile, so keep what was typed as a new one.
+                    if !changed {
+                        if let Err(err) = self.service.add_exclusion(&pattern) {
+                            self.toast(ToastKind::Error, format!("Couldn't add it. {err}"));
+                            return;
+                        }
+                    }
+                    self.stop_editing_exclusion();
+                    if let Err(err) = self.reload() {
+                        self.toast(ToastKind::Error, err);
+                    }
+                }
+                Err(err) => self.toast(ToastKind::Error, format!("Couldn't save it. {err}")),
+            }
+            return;
+        }
         match self.service.add_exclusion(&pattern) {
             Ok(added) => {
                 if let Err(err) = self.reload() {
@@ -1018,6 +1037,11 @@ impl BackitupApp {
             }
             Err(err) => self.toast(ToastKind::Error, format!("Couldn't add it. {err}")),
         }
+    }
+
+    fn stop_editing_exclusion(&mut self) {
+        self.editing_exclusion = None;
+        self.new_exclusion_draft.clear();
     }
 
     fn page_files(&mut self, ui: &mut Ui, p: &Palette) {
@@ -1049,6 +1073,8 @@ impl BackitupApp {
 
         let mut remove = None;
         let mut add = false;
+        let mut change = None;
+        let mut cancel = false;
         if included {
             section(ui, p, "", |ui, card| {
                 if self.snapshot.sources.is_empty() {
@@ -1097,16 +1123,21 @@ impl BackitupApp {
                 &self.new_exclusion_draft,
                 &self.snapshot.sources,
             );
+            let editing = self.editing_exclusion.clone();
+            let (label, action, icon) = match editing {
+                Some(_) => ("Change this exclusion", "Save", Icon::Check),
+                None => ("Leave out anything matching", "Add", Icon::Plus),
+            };
             section(ui, p, "", |ui, card| {
-                card.field(ui, "Leave out anything matching", |ui| {
+                card.field(ui, label, |ui| {
                     let ready = idle && !self.new_exclusion_draft.trim().is_empty();
                     let (field, clicked) = input_with_button(
                         ui,
                         p,
                         &mut self.new_exclusion_draft,
                         "A name, a pattern such as *.tmp, or a full path",
-                        "Add",
-                        Icon::Plus,
+                        action,
+                        icon,
                         ready,
                     );
                     add = clicked
@@ -1123,6 +1154,12 @@ impl BackitupApp {
                             )
                             .wrap(),
                         );
+                    }
+                    if editing.is_some() {
+                        ui.add_space(8.0);
+                        let quiet = ButtonKind::Quiet;
+                        cancel = button(ui, p, "Cancel", None, quiet, true).clicked()
+                            || ui.input(|input| input.key_pressed(egui::Key::Escape));
                     }
                 });
                 card.row(
@@ -1141,10 +1178,14 @@ impl BackitupApp {
                         pattern,
                         &exclusions::describe(pattern),
                         p.text_faint,
-                        CONTROL,
+                        2.0 * CONTROL + 8.0,
                         |ui| {
+                            // Laid out from the right.
                             if icon_button(ui, p, Icon::Trash, "Remove", idle).clicked() {
                                 remove = Some(pattern.clone());
+                            }
+                            if icon_button(ui, p, Icon::Pencil, "Edit", idle).clicked() {
+                                change = Some(pattern.clone());
                             }
                         },
                     );
@@ -1188,6 +1229,13 @@ impl BackitupApp {
         }
         if add {
             self.add_exclusion_draft();
+        }
+        if let Some(pattern) = change {
+            self.new_exclusion_draft = pattern.clone();
+            self.editing_exclusion = Some(pattern);
+        }
+        if cancel || (!included && remove.is_some() && remove == self.editing_exclusion) {
+            self.stop_editing_exclusion();
         }
         if let Some(item) = remove {
             let result = if included {

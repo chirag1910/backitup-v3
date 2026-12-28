@@ -16,6 +16,7 @@ pub enum Icon {
     Check,
     X,
     Plus,
+    Pencil,
     Trash,
     ChevronRight,
     Refresh,
@@ -96,6 +97,22 @@ pub fn paint_icon(painter: &Painter, icon: Icon, rect: Rect, color: Color32) {
             painter.circle_filled(norm(square, 0.7, 0.67), scale * 0.042, color);
             painter.line_segment([norm(square, 0.27, 0.67), norm(square, 0.52, 0.67)], stroke);
             painter.line_segment([norm(square, 0.27, 0.38), norm(square, 0.55, 0.38)], stroke);
+        }
+        Icon::Pencil => {
+            polyline(
+                painter,
+                square,
+                &[
+                    (0.16, 0.84),
+                    (0.22, 0.62),
+                    (0.66, 0.18),
+                    (0.82, 0.34),
+                    (0.38, 0.78),
+                    (0.16, 0.84),
+                ],
+                stroke,
+            );
+            polyline(painter, square, &[(0.56, 0.28), (0.72, 0.44)], thin);
         }
         Icon::Folder => {
             polyline(

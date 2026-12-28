@@ -392,6 +392,23 @@ impl Store {
         Ok(changed > 0)
     }
 
+    /// Change a pattern where it stands, since the order matters for `!`. A
+    /// change to one that is already listed just drops the old one.
+    pub fn replace_exclusion(&self, old: &str, new: &str) -> Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE OR IGNORE exclusions SET pattern = ?2 WHERE pattern = ?1",
+            params![old, new],
+        )?;
+        if changed > 0 {
+            return Ok(true);
+        }
+        if self.list_exclusions()?.iter().any(|listed| listed == new) {
+            self.remove_exclusion(old)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub fn remove_exclusion(&self, pattern: &str) -> Result<bool> {
         Ok(self.conn.execute(
             "DELETE FROM exclusions WHERE pattern = ?1",
@@ -821,6 +838,20 @@ mod tests {
         assert_eq!(store.list_exclusions().unwrap(), vec!["*.tmp"]);
         assert!(store.remove_exclusion("*.tmp").unwrap());
         assert!(store.list_exclusions().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_changed_exclusion_keeps_its_place() {
+        let store = Store::open_in_memory().unwrap();
+        for pattern in ["a", "b", "c"] {
+            store.add_exclusion(pattern).unwrap();
+        }
+        assert!(store.replace_exclusion("b", "B2").unwrap());
+        assert_eq!(store.list_exclusions().unwrap(), ["a", "B2", "c"]);
+        assert!(store.replace_exclusion("B2", "c").unwrap());
+        assert_eq!(store.list_exclusions().unwrap(), ["a", "c"]);
+        assert!(store.replace_exclusion("a", "a").unwrap());
+        assert!(!store.replace_exclusion("missing", "x").unwrap());
     }
 
     #[test]

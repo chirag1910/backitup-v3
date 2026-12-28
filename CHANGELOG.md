@@ -1,5 +1,11 @@
 # Changes
 
+## 0.4.1
+
+- Exclusions can be edited.
+- Fixed: the app could fail to open web pages or other programs, including the update.
+- Fixed: an unrelated error suggested skipping unreadable files.
+
 ## 0.4.0
 
 - Exclusions read like `.gitignore` lines and match whole names; full paths cover only that item. Check old patterns that relied on matching part of a name.
