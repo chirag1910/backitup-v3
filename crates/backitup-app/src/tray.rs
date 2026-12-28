@@ -4,7 +4,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use eframe::egui::Context;
@@ -25,6 +25,8 @@ pub(crate) struct Tray {
     asked: Receiver<Asked>,
     /// Set once the window has taken in the last Exit.
     heard: Arc<AtomicBool>,
+    /// What the icon says when pointed at.
+    status: Arc<Mutex<String>>,
     thread: u32,
 }
 
@@ -62,13 +64,18 @@ impl Tray {
             ctx_menu.request_repaint();
         })));
 
+        let status = Arc::new(Mutex::new(String::new()));
+        let shown = Arc::clone(&status);
         std::thread::Builder::new()
             .name("backitup-tray".into())
             .spawn(move || {
                 let icon = create_icon();
                 let _ = ready.send(icon.is_some().then(current_thread));
-                if icon.is_some() {
-                    run_messages();
+                if let Some(icon) = icon {
+                    run_messages(|| {
+                        let text = shown.lock().map(|text| text.clone()).unwrap_or_default();
+                        let _ = icon.set_tooltip(Some(text));
+                    });
                 }
             })
             .ok()?;
@@ -76,8 +83,17 @@ impl Tray {
         Some(Self {
             asked,
             heard,
+            status,
             thread,
         })
+    }
+
+    pub(crate) fn set_status(&self, text: String) {
+        match self.status.lock() {
+            Ok(mut status) if *status != text => *status = text,
+            _ => return,
+        }
+        wake(self.thread);
     }
 
     pub(crate) fn next(&self) -> Option<Asked> {
@@ -164,14 +180,18 @@ fn current_thread() -> u32 {
     0
 }
 
-/// Serve the icon until asked to stop. Returning drops it.
-fn run_messages() {
+/// Serve the icon until asked to stop. Returning drops it. `woken` runs when
+/// there is something new for the icon to show.
+fn run_messages(mut woken: impl FnMut()) {
     #[cfg(windows)]
     {
         // SAFETY: a zeroed MSG is valid, and each one is filled before use.
         unsafe {
             let mut message: Message = std::mem::zeroed();
             while GetMessageW(&mut message, 0, 0, 0) > 0 {
+                if message.window == 0 && message.message == WM_WAKE {
+                    woken();
+                }
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
@@ -179,8 +199,22 @@ fn run_messages() {
     }
     #[cfg(not(windows))]
     loop {
+        woken();
         std::thread::park();
     }
+}
+
+#[cfg(windows)]
+const WM_WAKE: u32 = 0x8001;
+
+fn wake(thread: u32) {
+    #[cfg(windows)]
+    // SAFETY: posting to a thread id has no memory requirements.
+    unsafe {
+        PostThreadMessageW(thread, WM_WAKE, 0, 0);
+    }
+    #[cfg(not(windows))]
+    let _ = thread;
 }
 
 fn stop_messages(thread: u32) {

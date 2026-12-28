@@ -11,6 +11,9 @@ fn main() -> ExitCode {
     };
     let mut command = Command::new(exe.with_file_name("backitup.exe"));
     command.args(std::env::args_os().skip(1));
+    if std::env::args_os().any(|arg| arg == "--auto-backup") {
+        command.env("BACKITUP_BACKGROUND", "1");
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

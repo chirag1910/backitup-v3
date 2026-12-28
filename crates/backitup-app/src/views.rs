@@ -402,6 +402,12 @@ impl BackitupApp {
         }
         if response.clicked() {
             self.page = page;
+            // A scheduled backup may have added to the history since.
+            if matches!(page, Page::History | Page::Home) {
+                if let Err(err) = self.reload() {
+                    self.toast(ToastKind::Error, err);
+                }
+            }
         }
         if open < 0.5 {
             response.on_hover_text(page.title());
@@ -2859,6 +2865,19 @@ fn time_left(done: u64, total: u64, elapsed: Duration) -> String {
         format!("About {} min left", (seconds / 60.0).ceil())
     } else {
         format!("About {:.1} hours left", seconds / 3600.0)
+    }
+}
+
+impl BackitupApp {
+    /// What the tray icon says when pointed at.
+    pub(super) fn status_line(&self) -> String {
+        match self.active_job.as_ref().and_then(describe_job) {
+            Some(job) => match job.fraction {
+                Some(share) => format!("BackItUp: {} {:.0}%", job.title, share * 100.0),
+                None => format!("BackItUp: {}", job.title),
+            },
+            None => "BackItUp".into(),
+        }
     }
 }
 

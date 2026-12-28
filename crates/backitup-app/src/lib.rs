@@ -16,6 +16,8 @@ use app::BackitupApp;
 use backitup_service::{maintenance, AppService};
 use eframe::egui;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 pub use platform::hide_private_console;
 pub use platform::set_process_app_user_model_id;
@@ -57,9 +59,38 @@ pub fn run_gui_for_data_dir(data_dir: Option<&Path>) -> u8 {
     run_gui(service)
 }
 
+/// Run the scheduled backup in the app, hidden in the tray. Returns the exit
+/// code, or `None` when the app could not start and the caller should run the
+/// backup without it.
+pub fn run_scheduled_backup(data_dir: &Path) -> Option<u8> {
+    set_process_app_user_model_id(notifications::APP_USER_MODEL_ID);
+    let service = AppService::with_data_dir(data_dir).ok()?;
+    let failed = Arc::new(AtomicBool::new(false));
+    run_window(service, Some(Arc::clone(&failed))).ok()?;
+    Some(u8::from(failed.load(Ordering::SeqCst)))
+}
+
 /// Open the window using an already-opened service. Kept public so other
 /// embedding front ends can reuse the same UI without duplicating startup.
 pub fn run_gui(service: AppService) -> u8 {
+    match run_window(service, None) {
+        Ok(()) => 0,
+        Err(err) => {
+            show_error_dialog(
+                "BackItUp could not open its window",
+                &format!(
+                    "The desktop renderer could not start.\n\n{err}\n\nAll backup features remain available from the same executable: run `backitup --help` in a terminal."
+                ),
+            );
+            1
+        }
+    }
+}
+
+fn run_window(
+    service: AppService,
+    scheduled: Option<Arc<AtomicBool>>,
+) -> Result<(), eframe::Error> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("BackItUp")
         .with_inner_size([1240.0, 800.0])
@@ -75,23 +106,17 @@ pub fn run_gui(service: AppService) -> u8 {
         centered: true,
         ..Default::default()
     };
-    let result = eframe::run_native(
+    eframe::run_native(
         "BackItUp",
         options,
-        Box::new(move |cc| Ok(Box::new(BackitupApp::new(cc, service)))),
-    );
-    match result {
-        Ok(()) => 0,
-        Err(err) => {
-            show_error_dialog(
-                "BackItUp could not open its window",
-                &format!(
-                    "The desktop renderer could not start.\n\n{err}\n\nAll backup features remain available from the same executable: run `backitup --help` in a terminal."
-                ),
-            );
-            1
-        }
-    }
+        Box::new(move |cc| {
+            let mut app = BackitupApp::new(cc, service);
+            if let Some(failed) = scheduled {
+                app.start_in_background(failed);
+            }
+            Ok(Box::new(app))
+        }),
+    )
 }
 
 /// The old app's Retry/Reset recovery, without deleting anything.

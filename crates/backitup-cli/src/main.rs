@@ -623,6 +623,12 @@ fn main() -> ExitCode {
         return ExitCode::from(u8::try_from(code).unwrap_or(1));
     }
     let cli = Cli::parse();
+    // The daily task's launcher asks for the app, hidden in the tray.
+    if cli.auto_backup && cli.command.is_none() && std::env::var_os(BACKGROUND).is_some() {
+        if let Some(code) = scheduled_in_app(&cli) {
+            return code;
+        }
+    }
     let gui_mode = !cli.auto_backup && matches!(cli.command, None | Some(Commands::Ui));
     if gui_mode {
         let raw_dir = cli
@@ -663,6 +669,30 @@ fn main() -> ExitCode {
             eprintln!("error: {err}");
             maintenance::append_error(&data_dir, "cli", &err.to_string());
             ExitCode::from(1)
+        }
+    }
+}
+
+const BACKGROUND: &str = "BACKITUP_BACKGROUND";
+
+/// Hand the scheduled backup to the running app, or start one out of sight.
+/// `None` leaves it to run here, without a window.
+fn scheduled_in_app(cli: &Cli) -> Option<ExitCode> {
+    let raw_dir = cli
+        .data_dir
+        .clone()
+        .unwrap_or_else(backitup_service::default_data_dir);
+    let data_dir = std::path::absolute(&raw_dir).unwrap_or(raw_dir);
+    match gui_instance::acquire(&data_dir).ok()? {
+        gui_instance::Acquire::AlreadyRunning => {
+            std::fs::write(data_dir.join("backup-request"), b"backup").ok()?;
+            Some(ExitCode::SUCCESS)
+        }
+        gui_instance::Acquire::Primary(guard) => {
+            backitup_app::hide_private_console();
+            let code = backitup_app::run_scheduled_backup(&data_dir);
+            drop(guard);
+            code.map(ExitCode::from)
         }
     }
 }

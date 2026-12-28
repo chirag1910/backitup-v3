@@ -6,6 +6,7 @@
 mod archive_io;
 pub mod error;
 pub mod maintenance;
+mod run_lock;
 pub mod schedule;
 
 pub use archive_io::is_encrypted_archive;
@@ -242,7 +243,9 @@ impl AppService {
         std::fs::create_dir_all(&absolute)?;
         let db_path = absolute.join(DATABASE_FILE);
         let store = Store::open(&db_path)?;
-        store.recover_interrupted_runs()?;
+        if let Some(_idle) = run_lock::idle(&absolute) {
+            store.recover_interrupted_runs()?;
+        }
         if store.get_meta("initialized")?.is_none() {
             let config = store.load_config()?;
             config.validate()?;
@@ -563,6 +566,7 @@ impl AppService {
         events: &Sender<JobEvent>,
         control: Option<Arc<JobControl>>,
     ) -> Result<BackupJobResult> {
+        let _running = run_lock::running(&self.data_dir);
         config.validate()?;
         let store = self.store()?;
         let sources = store.list_sources()?;

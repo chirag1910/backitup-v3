@@ -26,6 +26,7 @@ use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -278,6 +279,12 @@ pub struct BackitupApp {
     tray: Option<tray::Tray>,
     /// The progress window was closed while its job runs on.
     job_hidden: bool,
+    /// Started only to run the scheduled backup: ends with it unless opened.
+    background: bool,
+    /// The backup running now was started by the schedule.
+    scheduled_run: bool,
+    /// Set when a scheduled backup did not fully succeed.
+    scheduled_failed: Arc<AtomicBool>,
     told_about_hidden_job: bool,
     stash: crate::platform::Stash,
     /// Set when a tray or close request should show or hide the window.
@@ -400,6 +407,9 @@ impl BackitupApp {
             confirm: None,
             tray: None,
             job_hidden: false,
+            background: false,
+            scheduled_run: false,
+            scheduled_failed: Default::default(),
             told_about_hidden_job: false,
             stash: Default::default(),
             want_shown: None,
@@ -427,6 +437,7 @@ impl BackitupApp {
         if app.snapshot.config.general.check_updates {
             app.start_update_check(ctx);
         }
+        app.load_history(0);
         app.load_connector_draft();
         app.sync_schedule_draft();
         // Tests must not put icons in the real notification area.
@@ -1269,6 +1280,74 @@ impl BackitupApp {
         }
     }
 
+    /// Start hidden in the tray for the scheduled backup.
+    pub(crate) fn start_in_background(&mut self, failed: Arc<AtomicBool>) {
+        self.background = true;
+        self.scheduled_failed = failed;
+        self.want_shown = Some(false);
+        self.told_about_tray = true;
+        self.start_scheduled_backup();
+    }
+
+    /// The scheduled backup runs out of sight; the tray icon opens it.
+    fn start_scheduled_backup(&mut self) {
+        self.spawn_backup();
+        self.job_hidden = true;
+        self.scheduled_run = true;
+    }
+
+    fn end_scheduled_run(&mut self, result: &std::result::Result<BackupJobResult, String>) {
+        let (line, ok) = match result {
+            Ok(result) => (
+                format!(
+                    "run {} status={} archive={} error={}{}",
+                    result.run_id,
+                    result.status.as_str(),
+                    result
+                        .archive_path
+                        .as_ref()
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_default(),
+                    result.error.as_deref().unwrap_or(""),
+                    result
+                        .upload_error
+                        .as_ref()
+                        .map(|err| format!("; upload failed: {err}"))
+                        .unwrap_or_default()
+                ),
+                result.status == RunStatus::Success && result.upload_error.is_none(),
+            ),
+            Err(err) => (format!("automatic backup could not run: {err}"), false),
+        };
+        maintenance::append_log(&self.snapshot.data_dir, "auto-backup.log", &line);
+        if !ok {
+            self.scheduled_failed.store(true, Ordering::SeqCst);
+        }
+        // With no window up, a failed copy would otherwise go unnoticed.
+        if let Ok(result) = result {
+            if let Some(error) = &result.upload_error {
+                self.send_notification("Backed up, but not copied", &friendly(error));
+            }
+        }
+    }
+
+    /// A run started for the schedule leaves once there is nothing to look at.
+    fn leave_when_done(&mut self, ctx: &Context) {
+        if !self.background {
+            return;
+        }
+        if !self.stash.hidden() {
+            self.background = false;
+        } else if self.active_job.is_none()
+            && (self.job_hidden || self.finished.is_none())
+            && self.shell_queue.is_empty()
+        {
+            self.background = false;
+            self.quitting = true;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+    }
+
     fn show_window(&mut self, ctx: &Context) {
         self.want_shown = Some(true);
         ctx.request_repaint();
@@ -1356,6 +1435,10 @@ impl BackitupApp {
             }
         }
         let data_dir = self.snapshot.data_dir.clone();
+        let due = data_dir.join("backup-request");
+        if !self.is_busy() && due.is_file() && fs::remove_file(&due).is_ok() {
+            self.start_scheduled_backup();
+        }
         for request in backitup_shell::take_pending_requests(&data_dir) {
             merge_request(&mut self.shell_queue, request);
             self.shell_arrived = Some(Instant::now());
@@ -1770,6 +1853,9 @@ impl BackitupApp {
                 if let Err(err) = self.reload() {
                     self.toast(ToastKind::Error, err);
                 }
+                if std::mem::take(&mut self.scheduled_run) {
+                    self.end_scheduled_run(&result);
+                }
                 self.finished = Some(match result {
                     Ok(result) => {
                         let file = result.archive_path.clone().map(PathBuf::from);
@@ -2153,6 +2239,10 @@ impl eframe::App for BackitupApp {
         }
         crate::platform::hide_system_buttons(frame);
         self.handle_close(ctx, frame);
+        self.leave_when_done(ctx);
+        if let Some(tray) = &self.tray {
+            tray.set_status(self.status_line());
+        }
         if self.active_job.is_some() {
             self.finished = None;
         }

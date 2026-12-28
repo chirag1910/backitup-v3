@@ -1,5 +1,13 @@
 # Changes
 
+## 3.4.3
+
+Version numbers now start with 3, for BackItUp v3; 3.4.3 follows 0.4.2.
+
+- A scheduled backup runs in the tray, where it can be opened to see its progress.
+- Fixed: opening the app during a scheduled backup marked that backup as cut off.
+- Fixed: History was empty until you switched between its tabs.
+
 ## 0.4.2
 
 - Fixed: copying to Google Drive failed with error 404 once a backup was already there.
