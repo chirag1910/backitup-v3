@@ -1019,3 +1019,16 @@ fn times_are_checked_before_they_are_kept() {
     assert!(parse_times(&many[..48].join(",")).is_some());
     assert_eq!(parse_times(&many.join(",")), None);
 }
+
+#[test]
+fn a_plan_with_a_bad_value_on_screen_can_still_be_deleted() {
+    let mut h = Harness::new();
+    h.open("Home");
+    h.click("Duplicate");
+    let copy = h.app.snapshot.plan;
+    h.app.backup_draft.archive_name = "bad/name".into();
+    h.app.delete_plan(copy);
+    assert_eq!(h.app.snapshot.plans.len(), 1);
+    assert_ne!(h.app.snapshot.plan, copy);
+    assert_eq!(h.config().backup.archive_name, "BackItUp Backup");
+}

@@ -71,9 +71,18 @@ impl BackitupApp {
     pub(super) fn delete_plan(&mut self, id: i64) {
         // Move off the plan first, so nothing is left pointing at it.
         if id == self.snapshot.plan {
+            // It is going, so what was typed for it goes too. Left in place it
+            // could stop the move, or be saved into another plan.
+            self.load_backup_draft();
+            self.upload_draft = self.snapshot.config.upload.clone();
+            self.sync_schedule_draft();
+            self.save_error = None;
             let other = self.snapshot.plans.iter().find(|plan| plan.id != id);
             if let Some(other) = other.map(|plan| plan.id) {
                 self.select_plan(other);
+            }
+            if self.snapshot.plan == id {
+                return;
             }
         }
         if let Err(err) = self.service.delete_plan(id) {
