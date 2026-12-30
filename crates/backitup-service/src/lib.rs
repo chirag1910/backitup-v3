@@ -183,6 +183,9 @@ pub struct AppSnapshot {
     pub plans: Vec<Plan>,
     /// The plan that `config`, `sources` and `exclusions` belong to.
     pub plan: i64,
+    /// That plan's newest run, and its newest one that worked.
+    pub latest: Option<BackupRun>,
+    pub latest_success: Option<BackupRun>,
     pub config: AppConfig,
     pub sources: Vec<String>,
     pub exclusions: Vec<String>,
@@ -410,6 +413,8 @@ impl AppService {
         Ok(AppSnapshot {
             plans: store.plans()?,
             plan: store.plan(),
+            latest: store.latest_backup(HistoryFilter::All)?,
+            latest_success: store.latest_backup(HistoryFilter::Success)?,
             config,
             sources,
             exclusions,

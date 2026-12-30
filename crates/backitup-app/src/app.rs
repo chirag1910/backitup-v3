@@ -347,6 +347,8 @@ impl BackitupApp {
             .unwrap_or_else(|_| AppSnapshot {
                 plans: Vec::new(),
                 plan: backitup_service::FIRST_PLAN,
+                latest: None,
+                latest_success: None,
                 config: Default::default(),
                 sources: Vec::new(),
                 exclusions: Vec::new(),

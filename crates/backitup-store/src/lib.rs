@@ -860,6 +860,24 @@ impl Store {
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
+    /// The current plan's newest run that History lists, however many runs
+    /// other plans have had since.
+    pub fn latest_backup(&self, filter: HistoryFilter) -> Result<Option<BackupRun>> {
+        let sql = format!(
+            "SELECT id FROM backup_runs {} AND plan_id = ?1
+             ORDER BY started_at DESC, id DESC LIMIT 1",
+            run_clause(filter)
+        );
+        let id: Option<i64> = self
+            .conn
+            .query_row(&sql, [self.plan], |row| row.get(0))
+            .optional()?;
+        match id {
+            Some(id) => self.get_backup(id),
+            None => Ok(None),
+        }
+    }
+
     pub fn get_backup(&self, id: i64) -> Result<Option<BackupRun>> {
         Ok(self
             .conn
@@ -1157,6 +1175,12 @@ mod tests {
         store.set_plan(first).unwrap();
         assert_eq!(store.list_sources().unwrap(), ["C:/a"]);
         assert_eq!(store.load_config().unwrap().backup.archive_name, "Laptop");
+
+        let latest = |store: &Store| store.latest_backup(HistoryFilter::All).unwrap();
+        assert_eq!(latest(&store).unwrap().plan_id, first);
+        store.set_plan(copy).unwrap();
+        assert!(latest(&store).is_none(), "it has not run");
+        store.set_plan(first).unwrap();
 
         store.delete_plan(copy).unwrap();
         store.delete_plan(same_name).unwrap();

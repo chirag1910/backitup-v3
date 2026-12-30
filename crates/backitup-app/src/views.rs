@@ -865,10 +865,7 @@ impl BackitupApp {
     }
 
     fn last_success(&self) -> Option<&backitup_store::BackupRun> {
-        self.snapshot
-            .backups
-            .iter()
-            .find(|run| run.status == RunStatus::Success && run.plan_id == self.snapshot.plan)
+        self.snapshot.latest_success.as_ref()
     }
 
     fn connected(&self, id: &str) -> bool {
@@ -885,11 +882,7 @@ impl BackitupApp {
         ui.add_space(8.0);
 
         let sources = self.snapshot.sources.len();
-        let latest = self
-            .snapshot
-            .backups
-            .iter()
-            .find(|run| run.plan_id == self.snapshot.plan);
+        let latest = self.snapshot.latest.as_ref();
         let (icon, color, title, detail) = match (latest, self.last_success()) {
             _ if sources == 0 => (
                 Icon::Folder,
