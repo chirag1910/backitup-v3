@@ -1,9 +1,9 @@
 # Changes
 
-## Unreleased
+## 3.5.0
 
 - Several backup plans, each with its own files, options, destinations and history. Your current setup becomes the first one.
-- A plan can run at several times a day.
+- A plan can run at several times a day, up to 48.
 - A short guide on first run, replayed from "How to use" in the sidebar.
 - Once this version has run, older versions can't open the same settings.
 - History shows which files a backup skipped and why.
