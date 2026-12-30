@@ -361,11 +361,7 @@ impl BackitupApp {
         let save_location_draft = backup_draft.save_location.to_string_lossy().to_string();
         let upload_draft = snapshot.config.upload.clone();
         let schedule_enabled_draft = snapshot.config.schedule.enabled;
-        let schedule_time_draft = format!(
-            "{:02}:{:02}",
-            snapshot.config.schedule.time_minutes / 60,
-            snapshot.config.schedule.time_minutes % 60
-        );
+        let schedule_time_draft = snapshot.config.schedule.times_text();
         let restore_dest = std::env::var("USERPROFILE")
             .map(|profile| {
                 PathBuf::from(profile)
@@ -575,11 +571,7 @@ impl BackitupApp {
 
     fn sync_schedule_draft(&mut self) {
         self.schedule_enabled_draft = self.snapshot.config.schedule.enabled;
-        self.schedule_time_draft = format!(
-            "{:02}:{:02}",
-            self.snapshot.config.schedule.time_minutes / 60,
-            self.snapshot.config.schedule.time_minutes % 60
-        );
+        self.schedule_time_draft = self.snapshot.config.schedule.times_text();
     }
 
     /// Save what is on the Backup and Destinations pages. Changes apply on
@@ -637,12 +629,13 @@ impl BackitupApp {
     /// The daily backup switch and time apply as soon as they change.
     fn apply_schedule_draft(&mut self) {
         let saved = &self.snapshot.config.schedule;
-        let Some(minutes) = parse_time_input(&self.schedule_time_draft) else {
-            self.toast(ToastKind::Error, "Enter the time like 21:30.");
+        let Some(times) = parse_times(&self.schedule_time_draft) else {
+            self.toast(ToastKind::Error, "Enter times like 09:00, 21:30.");
             self.sync_schedule_draft();
             return;
         };
-        if self.schedule_enabled_draft == saved.enabled && minutes == saved.time_minutes {
+        if self.schedule_enabled_draft == saved.enabled && times == saved.times() {
+            self.sync_schedule_draft();
             return;
         }
         if self.schedule_enabled_draft || saved.enabled {
@@ -651,9 +644,12 @@ impl BackitupApp {
         }
         // Off and staying off: only the time to remember.
         let mut config = self.snapshot.config.clone();
-        config.schedule.time_minutes = minutes;
+        config.schedule.set_times(&times);
         match self.service.save_config(&config) {
-            Ok(()) => self.snapshot.config = config,
+            Ok(()) => {
+                self.snapshot.config = config;
+                self.sync_schedule_draft();
+            }
             Err(err) => self.toast(ToastKind::Error, format!("Couldn't save the time. {err}")),
         }
     }
@@ -1134,11 +1130,8 @@ impl BackitupApp {
         if self.is_busy() {
             return;
         }
-        let Some(minutes) = parse_time_input(&self.schedule_time_draft) else {
-            self.toast(
-                ToastKind::Error,
-                "Enter the backup time as HH:MM (for example 02:30).",
-            );
+        let Some(times) = parse_times(&self.schedule_time_draft) else {
+            self.toast(ToastKind::Error, "Enter times like 09:00, 21:30.");
             return;
         };
         let enabled = self.schedule_enabled_draft;
@@ -1158,7 +1151,7 @@ impl BackitupApp {
             .name("backitup-schedule".into())
             .spawn(move || {
                 let result = service
-                    .configure_schedule(enabled, minutes, &executable)
+                    .configure_schedule(enabled, &times, &executable)
                     .map_err(|err| err.to_string());
                 let _ = done_tx.send(WorkerDone::Schedule(result));
             });
@@ -2213,6 +2206,18 @@ fn load_logo(ctx: &Context) -> TextureHandle {
     let size = [rgba.width() as usize, rgba.height() as usize];
     let pixels = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
     ctx.load_texture("backitup-logo", pixels, TextureOptions::LINEAR)
+}
+
+/// One or more times of day, separated by commas.
+fn parse_times(value: &str) -> Option<Vec<u16>> {
+    let mut times = value
+        .split(',')
+        .filter(|part| !part.trim().is_empty())
+        .map(parse_time_input)
+        .collect::<Option<Vec<_>>>()?;
+    times.sort_unstable();
+    times.dedup();
+    (!times.is_empty()).then_some(times)
 }
 
 fn parse_time_input(value: &str) -> Option<u16> {

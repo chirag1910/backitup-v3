@@ -559,7 +559,7 @@ fn scheduled_alias_schedule_validation_and_invalid_archive_wrappers() {
     let result = svc.scheduled_backup(&tx).unwrap();
     assert_eq!(result.status, RunStatus::Success);
     assert!(matches!(
-        svc.configure_schedule(true, 1440, Path::new("x.exe")),
+        svc.configure_schedule(true, &[1440], Path::new("x.exe")),
         Err(ServiceError::InvalidInput(_))
     ));
     let (tx, _rx) = mpsc::channel();

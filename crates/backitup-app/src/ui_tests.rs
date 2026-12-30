@@ -395,7 +395,7 @@ fn backup_choices_save_on_their_own() {
     h.toggle("Skip files that can't be read");
     h.type_into("BackItUp Backup", "Renamed");
     let before = h.time_text();
-    h.type_into(&before, "21:30");
+    h.type_into(&before, "21:30, 09:00");
     let config = h.config();
     assert_eq!(config.backup.format, ArchiveFormat::TarZst);
     assert_eq!(config.backup.compression, CompressionLevel::High);
@@ -403,7 +403,7 @@ fn backup_choices_save_on_their_own() {
     assert!(config.backup.skip_files_on_error);
     assert_eq!(config.backup.on_disk_full, DiskFullPolicy::DeleteOldest);
     assert_eq!(config.backup.archive_name, "Renamed");
-    assert_eq!(config.schedule.time_minutes, 21 * 60 + 30);
+    assert_eq!(config.schedule.times(), [9 * 60, 21 * 60 + 30]);
     assert!(!config.schedule.enabled);
 
     h.open("Files");

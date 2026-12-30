@@ -311,6 +311,26 @@ impl Default for ScheduleConfig {
 }
 
 impl ScheduleConfig {
+    pub fn set_times(&mut self, times: &[u16]) {
+        let mut times = times.to_vec();
+        times.sort_unstable();
+        times.dedup();
+        if !times.is_empty() {
+            self.time_minutes = times.remove(0);
+            self.more_times = times;
+        }
+    }
+
+    /// The times as they are typed and shown: `09:00, 18:30`.
+    pub fn times_text(&self) -> String {
+        let times: Vec<String> = self
+            .times()
+            .iter()
+            .map(|time| format!("{:02}:{:02}", time / 60, time % 60))
+            .collect();
+        times.join(", ")
+    }
+
     /// Every time of day the backup runs, earliest first.
     pub fn times(&self) -> Vec<u16> {
         let mut times = self.more_times.clone();

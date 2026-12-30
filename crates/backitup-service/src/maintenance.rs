@@ -228,7 +228,7 @@ impl AppService {
         if current.schedule.enabled {
             let exe = std::env::current_exe()
                 .map_err(|err| ServiceError::Config(format!("cannot locate the program: {err}")))?;
-            self.configure_schedule(false, current.schedule.time_minutes, &exe)?;
+            self.configure_schedule(false, &current.schedule.times(), &exe)?;
         }
         self.save_config(&AppConfig::default())
     }

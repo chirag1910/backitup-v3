@@ -1352,8 +1352,9 @@ impl BackitupApp {
                         toggle_switch(ui, p, &mut self.schedule_enabled_draft, idle).changed();
                 },
             );
-            card.row(ui, "Time", "24-hour clock, for example 21:30", 88.0, |ui| {
-                let field = text_input(ui, p, &mut self.schedule_time_draft, "HH:MM", 88.0, false);
+            let hint = "24-hour clock. Separate several with commas.";
+            card.row(ui, "Times", hint, 220.0, |ui| {
+                let field = text_input(ui, p, &mut self.schedule_time_draft, "HH:MM", 220.0, false);
                 if field.lost_focus() {
                     schedule_changed = true;
                 }

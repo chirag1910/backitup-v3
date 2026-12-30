@@ -83,7 +83,7 @@ pub struct HistoryPage {
     pub transfers: Vec<TransferRecord>,
 }
 
-pub use schedule::{apply_schedule, repair_schedule, schedule_query, TASK_NAME};
+pub use schedule::{apply_schedule, repair_schedule, schedule_query, task_name, TASK_NAME};
 
 use backitup_connectors::{
     AuthEvent, CancelFlag, ConnectorRegistry, ConnectorStatus, KeyringVault, MemoryVault,
@@ -345,6 +345,12 @@ impl AppService {
                 "wait for the running backup to finish".into(),
             ));
         };
+        // Its task goes first, or Windows would keep asking for it.
+        let theirs = self.for_plan(id)?;
+        let schedule = theirs.load_config()?.schedule;
+        if schedule.enabled && self.plans()?.len() > 1 {
+            theirs.configure_schedule(false, &schedule.times(), Path::new("backitup.exe"))?;
+        }
         Ok(self.store()?.delete_plan(id)?)
     }
 
@@ -1246,22 +1252,23 @@ impl AppService {
 
     /// Apply the daily Windows scheduled task and save the corresponding
     /// schedule in SQLite only when the OS accepted the change.
+    /// Turn the current plan's daily task on or off.
     pub fn configure_schedule(
         &self,
         enabled: bool,
-        time_minutes: u16,
+        times: &[u16],
         executable: &Path,
     ) -> Result<String> {
-        if time_minutes >= 24 * 60 {
+        if times.is_empty() || times.iter().any(|time| *time >= 24 * 60) {
             return Err(ServiceError::InvalidInput(
                 "time must be between 00:00 and 23:59".into(),
             ));
         }
-        let message = apply_schedule(enabled, time_minutes, executable)?;
         let store = self.store()?;
+        let message = apply_schedule(enabled, times, executable, store.plan())?;
         let mut config = store.load_config()?;
         config.schedule.enabled = enabled;
-        config.schedule.time_minutes = time_minutes;
+        config.schedule.set_times(times);
         store.save_config(&config)?;
         Ok(message)
     }

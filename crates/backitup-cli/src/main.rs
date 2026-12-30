@@ -410,7 +410,7 @@ struct TransfersArgs {
 enum ScheduleCmd {
     Show,
     Apply {
-        /// Time of day HH:MM; defaults to the stored schedule time
+        /// Times of day HH:MM, separated by commas; defaults to the stored ones
         #[arg(long)]
         time: Option<String>,
         /// Executable to register; defaults to this CLI executable
@@ -2394,7 +2394,8 @@ fn cmd_schedule(service: &AppService, cli: &Cli, command: ScheduleCmd) -> CliRes
     match command {
         ScheduleCmd::Show => {
             let stored = service.load_config()?.schedule;
-            let query = backitup_service::schedule_query()?;
+            let query =
+                backitup_service::schedule_query(cli.plan.unwrap_or(backitup_service::FIRST_PLAN))?;
             if cli.json {
                 println!(
                     "{}",
@@ -2403,41 +2404,59 @@ fn cmd_schedule(service: &AppService, cli: &Cli, command: ScheduleCmd) -> CliRes
                             "enabled": stored.enabled,
                             "time_minutes": stored.time_minutes,
                             "time": format!("{:02}:{:02}", stored.time_minutes / 60, stored.time_minutes % 60),
+                            "times": stored.times_text(),
                         },
                         "windows_task": query,
                     }))?
                 );
             } else {
                 println!(
-                    "Stored preference: {} at {:02}:{:02}",
+                    "Stored preference: {} at {}",
                     if stored.enabled {
                         "enabled"
                     } else {
                         "disabled"
                     },
-                    stored.time_minutes / 60,
-                    stored.time_minutes % 60
+                    stored.times_text()
                 );
                 println!("{query}");
             }
         }
         ScheduleCmd::Apply { time, exe, disable } => {
             let config = service.load_config()?;
-            let minutes = match time {
-                Some(value) => parse_time(&value)?,
-                None => config.schedule.time_minutes,
+            let times = match time {
+                Some(value) => value
+                    .split(',')
+                    .map(|part| parse_time(part.trim()))
+                    .collect::<CliResult<Vec<_>>>()?,
+                None => config.schedule.times(),
             };
             let executable = match exe {
                 Some(path) => std::path::absolute(path)?,
                 None => backitup_service::windowless_exe(std::env::current_exe()?),
             };
-            let message = service.configure_schedule(!disable, minutes, &executable)?;
+            let message = service.configure_schedule(!disable, &times, &executable)?;
+            // Turning it off without naming a plan, as the uninstaller does,
+            // turns every plan's task off.
+            if disable && cli.plan.is_none() {
+                for plan in service.plans()? {
+                    let theirs = service.for_plan(plan.id)?;
+                    let schedule = theirs.load_config()?.schedule;
+                    if schedule.enabled {
+                        theirs.configure_schedule(false, &schedule.times(), &executable)?;
+                    }
+                }
+            }
             if cli.json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
                         "enabled": !disable,
-                        "time": format!("{:02}:{:02}", minutes / 60, minutes % 60),
+                        "time": times
+                            .iter()
+                            .map(|time| format!("{:02}:{:02}", time / 60, time % 60))
+                            .collect::<Vec<_>>()
+                            .join(", "),
                         "executable": executable,
                         "message": message,
                     }))?
