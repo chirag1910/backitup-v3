@@ -717,7 +717,14 @@ impl BackitupApp {
             ),
             ConfirmAction::Disconnect { name, .. } => (
                 "Disconnect?",
-                format!("Backups will no longer be copied to {name}. Copies already there stay."),
+                format!(
+                    "{} will no longer be copied to {name}. Copies already there stay.",
+                    if self.snapshot.plans.len() > 1 {
+                        "Backups of every plan"
+                    } else {
+                        "Backups"
+                    }
+                ),
                 "Disconnect",
             ),
             ConfirmAction::DeletePlan { name, .. } => (
@@ -1677,6 +1684,11 @@ impl BackitupApp {
         page_header(ui, p, "Destinations", |_| {});
         ui.add_space(8.0);
         self.plan_switcher(ui, p);
+        if self.snapshot.plans.len() > 1 {
+            let note = "The folder and accounts are shared by all plans. What each plan copies is its own.";
+            ui.label(egui::RichText::new(note).color(p.text_muted));
+            ui.add_space(12.0);
+        }
         let idle = !self.is_busy();
         let views = self.snapshot.connectors.clone();
         let local = views.iter().find(|view| view.descriptor.id == LOCAL);
@@ -2581,17 +2593,6 @@ impl BackitupApp {
         section(ui, p, "General", |ui, card| {
             card.row(
                 ui,
-                "Hide the How to use button",
-                "Takes the guide out of the sidebar.",
-                40.0,
-                |ui| {
-                    if toggle_switch(ui, p, &mut hide_guide, true).changed() {
-                        self.save_general(|general| general.hide_guide_button = hide_guide);
-                    }
-                },
-            );
-            card.row(
-                ui,
                 "Show notifications",
                 "Tells you when a backup finishes or fails.",
                 40.0,
@@ -2609,6 +2610,17 @@ impl BackitupApp {
                 |ui| {
                     if toggle_switch(ui, p, &mut close, true).changed() {
                         self.save_general(|general| general.close_after_archive_task = close);
+                    }
+                },
+            );
+            card.row(
+                ui,
+                "Hide the How to use button",
+                "Takes the guide out of the sidebar.",
+                40.0,
+                |ui| {
+                    if toggle_switch(ui, p, &mut hide_guide, true).changed() {
+                        self.save_general(|general| general.hide_guide_button = hide_guide);
                     }
                 },
             );
