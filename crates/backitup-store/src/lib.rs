@@ -157,7 +157,9 @@ pub struct FinishTransfer {
 }
 
 const HISTORY_KEPT: usize = 2000;
-const SKIPPED_LISTED: usize = 100;
+const SKIPPED_LISTED: usize = 500;
+/// Older runs keep only the count, so the lists don't grow the database.
+const SKIPPED_LISTS_KEPT: usize = 30;
 
 pub struct Store {
     conn: Connection,
@@ -513,7 +515,7 @@ impl Store {
     }
 
     pub fn finish_backup(&self, id: i64, finish: &FinishBackup) -> Result<()> {
-        // The full count is kept; the list only needs to show what kind.
+        // The full count is kept, however long the list is.
         let listed = &finish.skipped[..finish.skipped.len().min(SKIPPED_LISTED)];
         let skipped = serde_json::to_string(listed)?;
         let changed = self.conn.execute(
@@ -552,6 +554,15 @@ impl Store {
         if changed == 0 {
             return Err(StoreError::NotFound);
         }
+        self.conn.execute(
+            &format!(
+                "UPDATE backup_runs SET skipped_json = '[]'
+                 WHERE skipped_json <> '[]' AND id NOT IN
+                 (SELECT id FROM backup_runs WHERE skipped_json <> '[]'
+                  ORDER BY id DESC LIMIT {SKIPPED_LISTS_KEPT})"
+            ),
+            [],
+        )?;
         for table in ["backup_runs", "transfers"] {
             self.conn.execute(
                 &format!(
