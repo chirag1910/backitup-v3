@@ -661,6 +661,11 @@ impl BackitupApp {
                 format!("Backups will no longer be copied to {name}. Copies already there stay."),
                 "Disconnect",
             ),
+            ConfirmAction::DeletePlan { name, .. } => (
+                "Delete plan?",
+                format!("{name} and its schedule are removed. Its backup files and history stay."),
+                "Delete plan",
+            ),
             ConfirmAction::Quit => (
                 "Quit while working?",
                 "The current job will be cancelled.".to_string(),
@@ -797,7 +802,7 @@ impl BackitupApp {
         self.snapshot
             .backups
             .iter()
-            .find(|run| run.status == RunStatus::Success)
+            .find(|run| run.status == RunStatus::Success && run.plan_id == self.snapshot.plan)
     }
 
     fn connected(&self, id: &str) -> bool {
@@ -814,7 +819,11 @@ impl BackitupApp {
         ui.add_space(8.0);
 
         let sources = self.snapshot.sources.len();
-        let latest = self.snapshot.backups.first();
+        let latest = self
+            .snapshot
+            .backups
+            .iter()
+            .find(|run| run.plan_id == self.snapshot.plan);
         let (icon, color, title, detail) = match (latest, self.last_success()) {
             _ if sources == 0 => (
                 Icon::Folder,
@@ -906,7 +915,8 @@ impl BackitupApp {
 
         let config = &self.snapshot.config;
         let schedule = if config.schedule.enabled {
-            format!("Every day at {}", clock(config.schedule.time_minutes))
+            let times: Vec<String> = config.schedule.times().into_iter().map(clock).collect();
+            format!("Every day at {}", times.join(", "))
         } else {
             "Off".to_string()
         };
@@ -929,7 +939,11 @@ impl BackitupApp {
         } else {
             plural(sources, "item")
         };
-        section(ui, p, "Overview", |ui, card| {
+        let title = plans::label(&self.snapshot.plans, self.snapshot.plan).map_or_else(
+            || "Overview".to_string(),
+            |name| format!("Overview of {name}"),
+        );
+        section(ui, p, &title, |ui, card| {
             for (page, name, value) in [
                 (Page::Files, "Files", files),
                 (Page::Backup, "Daily backup", schedule),
@@ -952,11 +966,15 @@ impl BackitupApp {
             }
         });
 
+        self.plans_section(ui, p);
+
         let mut show = None;
+        let names = self.snapshot.plans.clone();
         if !self.snapshot.backups.is_empty() {
             section(ui, p, "Recent", |ui, card| {
                 for run in self.snapshot.backups.iter().take(3) {
-                    run_item(ui, p, card, run, &mut self.skipped_open, &mut show);
+                    let plan = plans::label(&names, run.plan_id);
+                    run_item(ui, p, card, run, plan, &mut self.skipped_open, &mut show);
                 }
             });
         }
@@ -1082,6 +1100,7 @@ impl BackitupApp {
             }
         });
         ui.add_space(8.0);
+        self.plan_switcher(ui, p);
         let labels = [
             format!("Included ({})", self.snapshot.sources.len()),
             format!("Excluded ({})", self.snapshot.exclusions.len()),
@@ -1286,6 +1305,7 @@ impl BackitupApp {
     fn page_backup(&mut self, ui: &mut Ui, p: &Palette) {
         page_header(ui, p, "Backup", |_| {});
         ui.add_space(8.0);
+        self.plan_switcher(ui, p);
         let idle = !self.is_busy();
         if let Some(problem) = &self.save_error {
             section(ui, p, "", |ui, card| {
@@ -1597,6 +1617,7 @@ impl BackitupApp {
     fn page_destinations(&mut self, ui: &mut Ui, p: &Palette) {
         page_header(ui, p, "Destinations", |_| {});
         ui.add_space(8.0);
+        self.plan_switcher(ui, p);
         let idle = !self.is_busy();
         let views = self.snapshot.connectors.clone();
         let local = views.iter().find(|view| view.descriptor.id == LOCAL);
@@ -2351,10 +2372,12 @@ impl BackitupApp {
                 });
                 return;
             }
+            let names = self.snapshot.plans.clone();
             match self.activity_tab {
                 ActivityTab::Backups => {
                     for run in &self.history.backups {
-                        run_item(ui, p, card, run, &mut self.skipped_open, &mut show);
+                        let plan = plans::label(&names, run.plan_id);
+                        run_item(ui, p, card, run, plan, &mut self.skipped_open, &mut show);
                     }
                 }
                 ActivityTab::Uploads => {
@@ -2829,6 +2852,7 @@ fn run_item(
     p: &Palette,
     card: &mut Card,
     run: &backitup_store::BackupRun,
+    plan: Option<String>,
     open: &mut Option<i64>,
     show: &mut Option<PathBuf>,
 ) {
@@ -2857,6 +2881,10 @@ fn run_item(
             .as_deref()
             .map(friendly)
             .unwrap_or_else(|| word.to_string()),
+    };
+    let detail = match plan {
+        Some(plan) => format!("{plan}  ·  {detail}"),
+        None => detail,
     };
     let detail_color = if run.status == RunStatus::Failed {
         p.danger

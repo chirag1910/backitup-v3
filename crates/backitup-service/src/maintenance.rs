@@ -220,17 +220,27 @@ impl AppService {
         append_error(self.data_dir(), context, message);
     }
 
-    /// Return every setting to its default. Sources, exclusions, connectors,
-    /// history and the stored archive password are kept. A registered daily
-    /// task is removed first, so the settings never disagree with Windows.
+    /// Return every setting of every plan to its default. Plans, their names,
+    /// sources, exclusions, connectors, history and the stored archive password
+    /// are kept. Registered daily tasks are removed first, so the settings
+    /// never disagree with Windows.
     pub fn reset_settings(&self) -> Result<()> {
-        let current = self.load_config()?;
-        if current.schedule.enabled {
-            let exe = std::env::current_exe()
-                .map_err(|err| ServiceError::Config(format!("cannot locate the program: {err}")))?;
-            self.configure_schedule(false, &current.schedule.times(), &exe)?;
+        for plan in self.plans()? {
+            let theirs = self.for_plan(plan.id)?;
+            let current = theirs.load_config()?;
+            if current.schedule.enabled {
+                let exe = std::env::current_exe().map_err(|err| {
+                    ServiceError::Config(format!("cannot locate the program: {err}"))
+                })?;
+                theirs.configure_schedule(false, &current.schedule.times(), &exe)?;
+            }
+            let mut config = AppConfig::default();
+            // Two plans can't share a backup name, so each keeps its own.
+            config.backup.archive_name = current.backup.archive_name;
+            config.upload.remote_name = current.upload.remote_name;
+            theirs.save_config(&config)?;
         }
-        self.save_config(&AppConfig::default())
+        Ok(())
     }
 }
 

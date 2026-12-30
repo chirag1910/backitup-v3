@@ -946,3 +946,34 @@ fn settings_say_why_a_window_style_is_not_available() {
     assert!(h.sees("DirectX couldn't start"));
     h.assert_layout("Settings when DirectX did not start");
 }
+
+#[test]
+fn plans_can_be_added_copied_renamed_and_deleted() {
+    let mut h = Harness::new();
+    h.open("Home");
+    assert!(h.sees("Plans") && !h.sees("Delete"));
+    h.click("Duplicate");
+    assert_eq!(h.app.snapshot.plans.len(), 2);
+    assert_eq!(h.config().backup.archive_name, "My backup copy");
+    h.assert_layout("Home with two plans");
+
+    h.click("Rename");
+    h.type_into("My backup", "Photos");
+    assert_eq!(h.app.snapshot.plans[0].name, "Photos");
+
+    // Each plan keeps its own options.
+    h.open("Backup");
+    h.type_into("My backup copy", "Second");
+    h.open("Files");
+    h.click("Photos");
+    h.open("Backup");
+    assert_ne!(h.config().backup.archive_name, "Second");
+    h.click("My backup copy");
+    assert_eq!(h.config().backup.archive_name, "Second");
+    h.assert_layout("Backup with two plans");
+
+    h.open("Home");
+    h.click("Delete");
+    h.click("Delete plan");
+    assert_eq!(h.app.snapshot.plans.len(), 1);
+}

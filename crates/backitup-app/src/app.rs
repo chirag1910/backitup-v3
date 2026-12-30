@@ -100,6 +100,7 @@ enum ConfirmAction {
     ClearExclusions,
     Disconnect { id: String, name: String },
     ResetSettings,
+    DeletePlan { id: i64, name: String },
     Quit,
 }
 
@@ -246,6 +247,8 @@ pub struct BackitupApp {
     directx: bool,
     /// The window cannot show the desktop through.
     pub(crate) solid: bool,
+    /// The plan being renamed, and the name typed so far.
+    renaming_plan: Option<(i64, String)>,
     /// Scheduled backups waiting for the running one to end.
     due_plans: VecDeque<i64>,
     /// The graphics choice as it was when the window opened.
@@ -395,6 +398,7 @@ impl BackitupApp {
             solid: false,
             started_graphics: Default::default(),
             due_plans: VecDeque::new(),
+            renaming_plan: None,
             style_refused: false,
             sidebar_collapsed: false,
             backup_draft,
@@ -2099,6 +2103,7 @@ impl BackitupApp {
                 self.cancel_active();
                 self.quit_when_stopped = Some(Instant::now());
             }
+            ConfirmAction::DeletePlan { id, .. } => self.delete_plan(id),
             ConfirmAction::ClearHistory => match self.service.clear_history() {
                 Ok(()) => {
                     if let Err(err) = self.reload() {
@@ -2528,6 +2533,8 @@ fn open_folder(path: &Path) -> std::io::Result<()> {
 
 #[path = "exclusions.rs"]
 mod exclusions;
+#[path = "plans.rs"]
+mod plans;
 #[path = "probe.rs"]
 mod probe;
 #[path = "sizes.rs"]
