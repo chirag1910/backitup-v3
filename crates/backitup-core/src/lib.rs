@@ -289,6 +289,9 @@ pub struct UploadConfig {
     #[serde(alias = "connector_id", deserialize_with = "one_or_many")]
     pub connector_ids: Vec<String>,
     pub remote_name: String,
+    /// Destinations that keep their own number of copies. The others follow
+    /// the number of backups kept.
+    pub keep: std::collections::BTreeMap<String, u32>,
     pub on_success: HookConfig,
     pub on_failure: HookConfig,
 }
@@ -299,6 +302,7 @@ impl Default for UploadConfig {
             auto_upload: false,
             connector_ids: Vec::new(),
             remote_name: DEFAULT_ARCHIVE_NAME.to_string(),
+            keep: Default::default(),
             on_success: HookConfig::default(),
             on_failure: HookConfig::default(),
         }
@@ -308,6 +312,11 @@ impl Default for UploadConfig {
 impl UploadConfig {
     pub fn copies_to(&self, id: &str) -> bool {
         self.auto_upload && self.connector_ids.iter().any(|one| one == id)
+    }
+
+    /// How many copies `id` keeps, when `backups` backups are kept.
+    pub fn keep_for(&self, id: &str, backups: u32) -> u32 {
+        self.keep.get(id).copied().unwrap_or(backups)
     }
 
     /// Turn copying to one destination on or off, leaving the others alone.
@@ -366,6 +375,12 @@ impl AppConfig {
             return Err(CoreError::InvalidConfig(
                 "scheduled time must be within a day".into(),
             ));
+        }
+        let kept = 1..=MAX_KEEP_SNAPSHOTS;
+        if self.upload.keep.values().any(|keep| !kept.contains(keep)) {
+            return Err(CoreError::InvalidConfig(format!(
+                "copies to keep must be between 1 and {MAX_KEEP_SNAPSHOTS}"
+            )));
         }
         if self.backup.keep_snapshots == 0 || self.backup.keep_snapshots > MAX_KEEP_SNAPSHOTS {
             return Err(CoreError::InvalidConfig(format!(
@@ -629,6 +644,12 @@ mod tests {
         assert!(config.validate().is_err());
         config.backup.keep_snapshots = 5;
         assert!(config.validate().is_ok());
+        assert_eq!(config.upload.keep_for("google-drive", 5), 5);
+        config.upload.keep.insert("google-drive".into(), 2);
+        assert_eq!(config.upload.keep_for("google-drive", 5), 2);
+        config.upload.keep.insert("google-drive".into(), 0);
+        assert!(config.validate().is_err());
+        config.upload.keep.clear();
         assert_eq!(
             WindowMaterial::ALL.map(WindowMaterial::label),
             ["Acrylic", "Mica", "Glass"]

@@ -981,6 +981,9 @@ impl AppService {
                 ));
             }
         }
+        let keep = config
+            .upload
+            .keep_for(&connector_id, config.backup.keep_snapshots);
         let remote_name = remote_file_name_for_source(config, &source)?;
         let transfer_id = store.begin_transfer(
             backup_run_id,
@@ -1005,14 +1008,10 @@ impl AppService {
         let started = Instant::now();
         let result = connector.upload(&request, &cancel, progress);
         let mut hook_errors = Vec::new();
-        if result.is_ok() && config.backup.keep_snapshots > 1 {
+        // Also when one is kept, to clear what a higher number left behind.
+        if result.is_ok() {
             let base = backitup_core::strip_archive_extensions(config.upload.remote_name.trim());
-            if let Err(err) = connector.prune(
-                &record.settings,
-                &base,
-                &request.remote_name,
-                config.backup.keep_snapshots,
-            ) {
+            if let Err(err) = connector.prune(&record.settings, &base, &request.remote_name, keep) {
                 let message = format!("Could not remove old copies: {err}");
                 let _ = events.send(JobEvent::Info(message.clone()));
                 self.log_error("upload", &message);
