@@ -2313,11 +2313,18 @@ impl eframe::App for BackitupApp {
         CentralPanel::default()
             .frame(Frame::new().fill(palette.bg).inner_margin(Margin::ZERO))
             .show(ctx, |ui| self.window(ui, &palette, ctx));
-        self.show_job(ctx, &palette);
+        // Small windows of their own come out washed out when they are
+        // see-through under DirectX, so there they are painted solid.
+        let popup = if self.directx {
+            Palette::for_theme(desired_theme, None, self.accent)
+        } else {
+            palette.clone()
+        };
+        self.show_job(ctx, &popup);
         self.autosave(ctx);
         self.show_guide(ctx, &palette);
         self.show_toasts(ctx, &palette);
-        self.show_confirm(ctx, &palette);
+        self.show_confirm(ctx, &popup);
         // Keep tray/menu/request polling alive while the main window is hidden
         // in the notification area and no user input is arriving.
         ctx.request_repaint_after(Duration::from_millis(300));
