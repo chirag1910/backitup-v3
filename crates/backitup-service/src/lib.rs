@@ -975,7 +975,10 @@ impl AppService {
         let store = self.store()?;
         let mut source = None;
         let mut backup_run_id = None;
-        for run in store.list_backups(200, HistoryFilter::Success)? {
+        // The history is shared, and only this plan's files are its to copy.
+        let plan = store.plan();
+        let runs = store.list_backups(2000, HistoryFilter::Success)?;
+        for run in runs.into_iter().filter(|run| run.plan_id == plan) {
             if let Some(path) = run.archive_path.as_deref() {
                 let path = PathBuf::from(path);
                 if path.is_file() {

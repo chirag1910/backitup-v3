@@ -874,3 +874,51 @@ fn cleared_history_is_still_counted_when_old_backups_are_removed() {
     assert_eq!(fs::read_dir(&output).unwrap().count(), 1);
     assert_eq!(svc.list_backups(10, HistoryFilter::All).unwrap().len(), 1);
 }
+
+#[test]
+fn copying_the_latest_backup_takes_this_plans_own() {
+    let temp = tempfile::tempdir().unwrap();
+    let service = service(temp.path());
+    let back_up = |service: &AppService, name: &str| {
+        let source = temp.path().join(format!("{name}.txt"));
+        std::fs::write(&source, name.repeat(50)).unwrap();
+        service.add_source(&source.to_string_lossy()).unwrap();
+        let mut config = service.load_config().unwrap();
+        config.backup.save_location = temp.path().join("out");
+        config.backup.archive_name = name.into();
+        config.upload.remote_name = name.into();
+        service.save_config(&config).unwrap();
+        let (events, _rx) = std::sync::mpsc::channel();
+        service.run_backup(&events, None).unwrap();
+    };
+    back_up(&service, "Mine");
+    let other = service.create_plan("Theirs", None).unwrap();
+    back_up(&service.for_plan(other).unwrap(), "Theirs");
+
+    let copies = temp.path().join("copies");
+    std::fs::create_dir_all(&copies).unwrap();
+    connect_local(&service, &copies);
+    let (events, _rx) = std::sync::mpsc::channel();
+    service
+        .run_upload_latest(Some("local-folder"), &events, Default::default())
+        .unwrap();
+    // The copy is named for this plan either way, so compare what is in it.
+    let only = |dir: &Path, start: &str| -> Vec<u8> {
+        let found: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(start)
+            })
+            .collect();
+        assert_eq!(found.len(), 1, "{found:?}");
+        std::fs::read(&found[0]).unwrap()
+    };
+    assert_eq!(
+        only(&copies, "Mine "),
+        only(&temp.path().join("out"), "Mine ")
+    );
+}
