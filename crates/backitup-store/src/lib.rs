@@ -2,7 +2,10 @@
 //!
 //! Every table is created and upgraded through numbered schema versions.
 
-use backitup_core::{AppConfig, CoreError, TimestampMs, DATABASE_FILE, SCHEMA_VERSION};
+use backitup_core::{
+    strip_archive_extensions, validate_archive_name, AppConfig, BackupConfig, CoreError,
+    ScheduleConfig, TimestampMs, UploadConfig, DATABASE_FILE, SCHEMA_VERSION,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -73,6 +76,8 @@ pub struct SkippedPath {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BackupRun {
     pub id: i64,
+    /// The plan it was made by, which may since have been deleted.
+    pub plan_id: i64,
     pub started_at: i64,
     pub finished_at: Option<i64>,
     pub status: RunStatus,
@@ -89,6 +94,22 @@ pub struct BackupRun {
     pub skipped: Vec<SkippedPath>,
     pub preload_hit_files: u64,
     pub preload_hit_bytes: u64,
+}
+
+/// One thing to back up, with its own files, options and schedule.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Plan {
+    pub id: i64,
+    pub name: String,
+}
+
+/// The parts of the settings each plan has its own copy of.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct PlanParts {
+    backup: BackupConfig,
+    upload: UploadConfig,
+    schedule: ScheduleConfig,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -164,6 +185,8 @@ const SKIPPED_LISTS_KEPT: usize = 30;
 pub struct Store {
     conn: Connection,
     path: PathBuf,
+    /// Whose files, options and runs the calls below are about.
+    plan: i64,
 }
 
 impl Store {
@@ -173,9 +196,14 @@ impl Store {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(&path)?;
-        let mut store = Self { conn, path };
+        let mut store = Self {
+            conn,
+            path,
+            plan: 1,
+        };
         store.configure()?;
         store.migrate()?;
+        store.plan = store.plans()?.first().map_or(1, |plan| plan.id);
         Ok(store)
     }
 
@@ -184,9 +212,11 @@ impl Store {
         let mut store = Self {
             conn,
             path: PathBuf::from(":memory:"),
+            plan: 1,
         };
         store.configure()?;
         store.migrate()?;
+        store.plan = store.plans()?.first().map_or(1, |plan| plan.id);
         Ok(store)
     }
 
@@ -312,6 +342,42 @@ impl Store {
             )?;
             tx.commit()?;
         }
+        if found < 4 {
+            // Plans: what was set up before becomes the first one.
+            let tx = self.conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE plans(
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     name TEXT NOT NULL,
+                     config TEXT NOT NULL
+                 );
+                 INSERT INTO plans(id, name, config) VALUES(1, 'My backup',
+                     COALESCE((SELECT value FROM settings WHERE key = 'app'), '{}'));
+                 ALTER TABLE backup_runs ADD COLUMN plan_id INTEGER NOT NULL DEFAULT 1;
+                 CREATE TABLE sources_4(
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     plan_id INTEGER NOT NULL,
+                     path TEXT NOT NULL,
+                     created_at INTEGER NOT NULL,
+                     UNIQUE(plan_id, path)
+                 );
+                 INSERT INTO sources_4 SELECT id, 1, path, created_at FROM sources;
+                 DROP TABLE sources;
+                 ALTER TABLE sources_4 RENAME TO sources;
+                 CREATE TABLE exclusions_4(
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     plan_id INTEGER NOT NULL,
+                     pattern TEXT NOT NULL,
+                     created_at INTEGER NOT NULL,
+                     UNIQUE(plan_id, pattern)
+                 );
+                 INSERT INTO exclusions_4 SELECT id, 1, pattern, created_at FROM exclusions;
+                 DROP TABLE exclusions;
+                 ALTER TABLE exclusions_4 RENAME TO exclusions;
+                 PRAGMA user_version = 4;",
+            )?;
+            tx.commit()?;
+        }
         Ok(())
     }
 
@@ -335,7 +401,34 @@ impl Store {
         Ok(())
     }
 
-    pub fn load_config(&self) -> Result<AppConfig> {
+    /// Work on another plan from here on.
+    pub fn set_plan(&mut self, id: i64) -> Result<()> {
+        let found: Option<i64> = self
+            .conn
+            .query_row("SELECT id FROM plans WHERE id = ?1", [id], |row| row.get(0))
+            .optional()?;
+        self.plan = found.ok_or(StoreError::NotFound)?;
+        Ok(())
+    }
+
+    pub fn plan(&self) -> i64 {
+        self.plan
+    }
+
+    pub fn plans(&self) -> Result<Vec<Plan>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, name FROM plans ORDER BY id ASC")?;
+        let rows = stmt.query_map([], |row| {
+            Ok(Plan {
+                id: row.get(0)?,
+                name: row.get(1)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    fn settings_of_app(&self) -> Result<AppConfig> {
         let raw: Option<String> = self
             .conn
             .query_row("SELECT value FROM settings WHERE key = 'app'", [], |row| {
@@ -348,57 +441,188 @@ impl Store {
         }
     }
 
+    fn parts_of(&self, plan: i64) -> Result<PlanParts> {
+        let raw: String =
+            self.conn
+                .query_row("SELECT config FROM plans WHERE id = ?1", [plan], |row| {
+                    row.get(0)
+                })?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
+    /// The app's settings with those of the current plan.
+    pub fn load_config(&self) -> Result<AppConfig> {
+        let mut config = self.settings_of_app()?;
+        let parts = self.parts_of(self.plan)?;
+        config.backup = parts.backup;
+        config.upload = parts.upload;
+        config.schedule = parts.schedule;
+        Ok(config)
+    }
+
     pub fn save_config(&self, config: &AppConfig) -> Result<()> {
         config.validate()?;
-        let raw = serde_json::to_string(config)?;
+        // Old backups are found by name, so two plans must not share one.
+        for other in self.plans()? {
+            if other.id == self.plan {
+                continue;
+            }
+            let theirs = self.parts_of(other.id)?;
+            let same = |a: &str, b: &str| {
+                strip_archive_extensions(a.trim()).to_lowercase()
+                    == strip_archive_extensions(b.trim()).to_lowercase()
+            };
+            if same(&config.backup.archive_name, &theirs.backup.archive_name)
+                || same(&config.upload.remote_name, &theirs.upload.remote_name)
+            {
+                return Err(StoreError::Core(CoreError::InvalidConfig(format!(
+                    "the plan \"{}\" already uses this backup name",
+                    other.name
+                ))));
+            }
+        }
+        let parts = PlanParts {
+            backup: config.backup.clone(),
+            upload: config.upload.clone(),
+            schedule: config.schedule.clone(),
+        };
+        self.conn.execute(
+            "UPDATE plans SET config = ?2 WHERE id = ?1",
+            params![self.plan, serde_json::to_string(&parts)?],
+        )?;
         self.conn.execute(
             "INSERT INTO settings(key, value) VALUES('app', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![raw],
+            params![serde_json::to_string(config)?],
         )?;
+        Ok(())
+    }
+
+    /// Add a plan. With `copy_of`, it starts with that plan's files, options
+    /// and destinations. Either way it gets its own backup name and no
+    /// schedule.
+    pub fn create_plan(&self, name: &str, copy_of: Option<i64>) -> Result<i64> {
+        let name = plan_name(name)?;
+        let mut parts = match copy_of {
+            Some(id) => self.parts_of(id)?,
+            None => PlanParts::default(),
+        };
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO plans(name, config) VALUES(?1, '{}')",
+            params![name],
+        )?;
+        let id = tx.last_insert_rowid();
+        let mut taken = Vec::new();
+        for other in self.plans()? {
+            if other.id != id {
+                let theirs = self.parts_of(other.id)?;
+                taken.push(theirs.backup.archive_name.to_lowercase());
+                taken.push(theirs.upload.remote_name.to_lowercase());
+            }
+        }
+        let wanted = if validate_archive_name(&name).is_ok() {
+            strip_archive_extensions(&name)
+        } else {
+            format!("Backup {id}")
+        };
+        let mut file = wanted.clone();
+        let mut number = 2;
+        while taken.contains(&file.to_lowercase()) {
+            file = format!("{wanted} {number}");
+            number += 1;
+        }
+        parts.backup.archive_name = file.clone();
+        parts.upload.remote_name = file;
+        parts.schedule.enabled = false;
+        tx.execute(
+            "UPDATE plans SET config = ?2 WHERE id = ?1",
+            params![id, serde_json::to_string(&parts)?],
+        )?;
+        if let Some(from) = copy_of {
+            for (table, column) in [("sources", "path"), ("exclusions", "pattern")] {
+                tx.execute(
+                    &format!(
+                        "INSERT INTO {table}(plan_id, {column}, created_at)
+                         SELECT ?1, {column}, created_at FROM {table}
+                         WHERE plan_id = ?2 ORDER BY id"
+                    ),
+                    params![id, from],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub fn rename_plan(&self, id: i64, name: &str) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE plans SET name = ?2 WHERE id = ?1",
+            params![id, plan_name(name)?],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
+    /// Remove a plan and its lists. Its backup files and history stay. The
+    /// last plan can't be removed.
+    pub fn delete_plan(&self, id: i64) -> Result<()> {
+        if self.plans()?.len() <= 1 {
+            return Err(StoreError::Core(CoreError::InvalidConfig(
+                "the only plan can't be deleted".into(),
+            )));
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM sources WHERE plan_id = ?1", [id])?;
+        tx.execute("DELETE FROM exclusions WHERE plan_id = ?1", [id])?;
+        tx.execute("DELETE FROM plans WHERE id = ?1", [id])?;
+        tx.commit()?;
         Ok(())
     }
 
     pub fn list_sources(&self) -> Result<Vec<String>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT path FROM sources ORDER BY id ASC")?;
-        let rows = stmt.query_map([], |row| row.get(0))?;
+            .prepare("SELECT path FROM sources WHERE plan_id = ?1 ORDER BY id ASC")?;
+        let rows = stmt.query_map([self.plan], |row| row.get(0))?;
         Ok(rows.collect::<std::result::Result<Vec<String>, _>>()?)
     }
 
     pub fn add_source(&self, path: &str) -> Result<bool> {
         let changed = self.conn.execute(
-            "INSERT OR IGNORE INTO sources(path, created_at) VALUES(?1, ?2)",
-            params![path, TimestampMs::now().0],
+            "INSERT OR IGNORE INTO sources(plan_id, path, created_at) VALUES(?1, ?2, ?3)",
+            params![self.plan, path, TimestampMs::now().0],
         )?;
         Ok(changed > 0)
     }
 
     pub fn remove_source(&self, path: &str) -> Result<bool> {
-        Ok(self
-            .conn
-            .execute("DELETE FROM sources WHERE path = ?1", params![path])?
-            > 0)
+        Ok(self.conn.execute(
+            "DELETE FROM sources WHERE plan_id = ?1 AND path = ?2",
+            params![self.plan, path],
+        )? > 0)
     }
 
     pub fn clear_sources(&self) -> Result<()> {
-        self.conn.execute("DELETE FROM sources", [])?;
+        self.conn
+            .execute("DELETE FROM sources WHERE plan_id = ?1", [self.plan])?;
         Ok(())
     }
 
     pub fn list_exclusions(&self) -> Result<Vec<String>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT pattern FROM exclusions ORDER BY id ASC")?;
-        let rows = stmt.query_map([], |row| row.get(0))?;
-        Ok(rows.collect::<std::result::Result<Vec<String>, _>>()?)
+            .prepare("SELECT pattern FROM exclusions WHERE plan_id = ?1 ORDER BY id ASC")?;
+        let rows = stmt.query_map([self.plan], |row| row.get(0))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
     pub fn add_exclusion(&self, pattern: &str) -> Result<bool> {
         let changed = self.conn.execute(
-            "INSERT OR IGNORE INTO exclusions(pattern, created_at) VALUES(?1, ?2)",
-            params![pattern, TimestampMs::now().0],
+            "INSERT OR IGNORE INTO exclusions(plan_id, pattern, created_at) VALUES(?1, ?2, ?3)",
+            params![self.plan, pattern, TimestampMs::now().0],
         )?;
         Ok(changed > 0)
     }
@@ -407,8 +631,8 @@ impl Store {
     /// change to one that is already listed just drops the old one.
     pub fn replace_exclusion(&self, old: &str, new: &str) -> Result<bool> {
         let changed = self.conn.execute(
-            "UPDATE OR IGNORE exclusions SET pattern = ?2 WHERE pattern = ?1",
-            params![old, new],
+            "UPDATE OR IGNORE exclusions SET pattern = ?3 WHERE plan_id = ?1 AND pattern = ?2",
+            params![self.plan, old, new],
         )?;
         if changed > 0 {
             return Ok(true);
@@ -422,13 +646,14 @@ impl Store {
 
     pub fn remove_exclusion(&self, pattern: &str) -> Result<bool> {
         Ok(self.conn.execute(
-            "DELETE FROM exclusions WHERE pattern = ?1",
-            params![pattern],
+            "DELETE FROM exclusions WHERE plan_id = ?1 AND pattern = ?2",
+            params![self.plan, pattern],
         )? > 0)
     }
 
     pub fn clear_exclusions(&self) -> Result<()> {
-        self.conn.execute("DELETE FROM exclusions", [])?;
+        self.conn
+            .execute("DELETE FROM exclusions WHERE plan_id = ?1", [self.plan])?;
         Ok(())
     }
 
@@ -516,9 +741,14 @@ impl Store {
 
     pub fn begin_backup(&self, started_at: i64, format: &str, archive_path: &Path) -> Result<i64> {
         self.conn.execute(
-            "INSERT INTO backup_runs(started_at, status, format, archive_path)
-             VALUES(?1, 'running', ?2, ?3)",
-            params![started_at, format, archive_path.to_string_lossy()],
+            "INSERT INTO backup_runs(plan_id, started_at, status, format, archive_path)
+             VALUES(?4, ?1, 'running', ?2, ?3)",
+            params![
+                started_at,
+                format,
+                archive_path.to_string_lossy(),
+                self.plan
+            ],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
@@ -588,10 +818,10 @@ impl Store {
     pub fn archive_paths(&self) -> Result<Vec<PathBuf>> {
         let mut stmt = self.conn.prepare(
             "SELECT archive_path FROM backup_runs
-             WHERE status = 'success' AND archive_path IS NOT NULL
+             WHERE status = 'success' AND archive_path IS NOT NULL AND plan_id = ?1
              ORDER BY started_at DESC, id DESC",
         )?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let rows = stmt.query_map([self.plan], |row| row.get::<_, String>(0))?;
         Ok(rows
             .collect::<std::result::Result<Vec<_>, _>>()?
             .into_iter()
@@ -621,7 +851,7 @@ impl Store {
             "SELECT id, started_at, finished_at, status, format, archive_path,
                     total_files, backed_up_files, skipped_files_count,
                     bytes_total, bytes_processed, archive_bytes, duration_ms,
-                    error, skipped_json, preload_hit_files, preload_hit_bytes
+                    error, skipped_json, preload_hit_files, preload_hit_bytes, plan_id
              FROM backup_runs {status_clause}
              ORDER BY started_at DESC, id DESC LIMIT ?1 OFFSET ?2"
         );
@@ -637,7 +867,7 @@ impl Store {
                 "SELECT id, started_at, finished_at, status, format, archive_path,
                         total_files, backed_up_files, skipped_files_count,
                         bytes_total, bytes_processed, archive_bytes, duration_ms,
-                        error, skipped_json, preload_hit_files, preload_hit_bytes
+                        error, skipped_json, preload_hit_files, preload_hit_bytes, plan_id
                  FROM backup_runs WHERE id = ?1",
                 params![id],
                 map_backup_run,
@@ -793,6 +1023,17 @@ fn transfer_condition(filter: HistoryFilter) -> &'static str {
     }
 }
 
+/// A plan's name as it is kept.
+fn plan_name(name: &str) -> Result<String> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 40 {
+        return Err(StoreError::Core(CoreError::InvalidConfig(
+            "give the plan a name of up to 40 letters".into(),
+        )));
+    }
+    Ok(name.to_string())
+}
+
 fn map_backup_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<BackupRun> {
     let status: String = row.get(3)?;
     let skipped_raw: String = row.get(14)?;
@@ -815,6 +1056,7 @@ fn map_backup_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<BackupRun> {
         skipped,
         preload_hit_files: row.get::<_, i64>(15)? as u64,
         preload_hit_bytes: row.get::<_, i64>(16)? as u64,
+        plan_id: row.get(17)?,
     })
 }
 
@@ -856,6 +1098,8 @@ mod tests {
                 .execute_batch(
                     "ALTER TABLE transfers DROP COLUMN account;
                      ALTER TABLE backup_runs DROP COLUMN hidden;
+                     ALTER TABLE backup_runs DROP COLUMN plan_id;
+                     DROP TABLE plans;
                      PRAGMA user_version = 1;",
                 )
                 .unwrap();
@@ -877,6 +1121,51 @@ mod tests {
         }
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn each_plan_has_its_own_files_options_and_history() {
+        let mut store = Store::open_in_memory().unwrap();
+        let first = store.plan();
+        let mut config = AppConfig::default();
+        config.backup.archive_name = "Laptop".into();
+        config.upload.remote_name = "Laptop".into();
+        config.schedule.enabled = true;
+        store.save_config(&config).unwrap();
+        store.add_source("C:/a").unwrap();
+        store.add_exclusion("*.tmp").unwrap();
+        store.begin_backup(1, "zip", Path::new("a.zip")).unwrap();
+
+        let copy = store.create_plan("Photos", Some(first)).unwrap();
+        store.set_plan(copy).unwrap();
+        assert_eq!(store.list_sources().unwrap(), ["C:/a"]);
+        assert_eq!(store.list_exclusions().unwrap(), ["*.tmp"]);
+        let theirs = store.load_config().unwrap();
+        assert_eq!(theirs.backup.archive_name, "Photos");
+        assert!(!theirs.schedule.enabled, "a copy doesn't run on its own");
+        store.clear_sources().unwrap();
+        store.add_source("C:/b").unwrap();
+
+        // A name another plan uses would mix up their old backups.
+        let mut clash = theirs.clone();
+        clash.backup.archive_name = "laptop.zip".into();
+        assert!(store.save_config(&clash).is_err());
+        let same_name = store.create_plan("Photos", None).unwrap();
+        store.set_plan(same_name).unwrap();
+        assert_eq!(store.load_config().unwrap().backup.archive_name, "Photos 2");
+
+        store.set_plan(first).unwrap();
+        assert_eq!(store.list_sources().unwrap(), ["C:/a"]);
+        assert_eq!(store.load_config().unwrap().backup.archive_name, "Laptop");
+
+        store.delete_plan(copy).unwrap();
+        store.delete_plan(same_name).unwrap();
+        assert!(store.delete_plan(first).is_err(), "the last one stays");
+        assert!(store.set_plan(copy).is_err());
+        assert_eq!(
+            store.list_backups(10, HistoryFilter::All).unwrap()[0].plan_id,
+            first
+        );
     }
 
     #[test]

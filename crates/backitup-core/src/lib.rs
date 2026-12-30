@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 pub const APP_NAME: &str = "BackItUp";
 pub const DEFAULT_ARCHIVE_NAME: &str = "BackItUp Backup";
 pub const DATABASE_FILE: &str = "backitup.db";
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 /// Upper bound for retained snapshots per archive name. One means the
 /// historical single-file overwrite behaviour.
 pub const MAX_KEEP_SNAPSHOTS: u32 = 1000;
@@ -296,6 +296,8 @@ pub struct ScheduleConfig {
     pub enabled: bool,
     /// Local time of day in minutes since midnight (0..=1439).
     pub time_minutes: u16,
+    /// Other times of day the same backup also runs.
+    pub more_times: Vec<u16>,
 }
 
 impl Default for ScheduleConfig {
@@ -303,7 +305,19 @@ impl Default for ScheduleConfig {
         Self {
             enabled: false,
             time_minutes: 0,
+            more_times: Vec::new(),
         }
+    }
+}
+
+impl ScheduleConfig {
+    /// Every time of day the backup runs, earliest first.
+    pub fn times(&self) -> Vec<u16> {
+        let mut times = self.more_times.clone();
+        times.push(self.time_minutes);
+        times.sort_unstable();
+        times.dedup();
+        times
     }
 }
 
@@ -398,7 +412,7 @@ impl AppConfig {
                 "RAM preload cache must be between 0 and 256 GB".into(),
             ));
         }
-        if self.schedule.time_minutes >= 24 * 60 {
+        if self.schedule.times().iter().any(|time| *time >= 24 * 60) {
             return Err(CoreError::InvalidConfig(
                 "scheduled time must be within a day".into(),
             ));

@@ -246,6 +246,8 @@ pub struct BackitupApp {
     directx: bool,
     /// The window cannot show the desktop through.
     pub(crate) solid: bool,
+    /// Scheduled backups waiting for the running one to end.
+    due_plans: VecDeque<i64>,
     /// The graphics choice as it was when the window opened.
     started_graphics: GraphicsApi,
     /// Windows turned the window style down.
@@ -338,6 +340,8 @@ impl BackitupApp {
         let snapshot = service
             .snapshot(HistoryFilter::All, HISTORY_LIMIT)
             .unwrap_or_else(|_| AppSnapshot {
+                plans: Vec::new(),
+                plan: backitup_service::FIRST_PLAN,
                 config: Default::default(),
                 sources: Vec::new(),
                 exclusions: Vec::new(),
@@ -394,6 +398,7 @@ impl BackitupApp {
             directx: cc.wgpu_render_state.is_some(),
             solid: false,
             started_graphics: Default::default(),
+            due_plans: VecDeque::new(),
             style_refused: false,
             sidebar_collapsed: false,
             backup_draft,
@@ -896,10 +901,14 @@ impl BackitupApp {
     }
 
     fn spawn_backup(&mut self) {
+        self.spawn_backup_with(self.service.clone());
+    }
+
+    /// Back up the plan `service` is on, which need not be the one shown.
+    fn spawn_backup_with(&mut self, service: AppService) {
         if self.is_busy() || !self.flush_drafts() {
             return;
         }
-        let service = self.service.clone();
         let (event_tx, event_rx) = mpsc::channel::<JobEvent>();
         let (done_tx, done_rx) = mpsc::channel::<WorkerDone>();
         let control = Arc::new(JobControl::new());
@@ -1302,12 +1311,12 @@ impl BackitupApp {
         self.scheduled_failed = failed;
         self.want_shown = Some(false);
         self.told_about_tray = true;
-        self.start_scheduled_backup();
+        self.start_scheduled_backup(self.service.clone());
     }
 
     /// The scheduled backup runs out of sight; the tray icon opens it.
-    fn start_scheduled_backup(&mut self) {
-        self.spawn_backup();
+    fn start_scheduled_backup(&mut self, service: AppService) {
+        self.spawn_backup_with(service);
         self.job_hidden = true;
         self.scheduled_run = true;
     }
@@ -1349,6 +1358,7 @@ impl BackitupApp {
         if !self.stash.hidden() {
             self.background = false;
         } else if self.active_job.is_none()
+            && self.due_plans.is_empty()
             && (self.job_hidden || self.finished.is_none())
             && self.shell_queue.is_empty()
         {
@@ -1444,9 +1454,21 @@ impl BackitupApp {
             }
         }
         let data_dir = self.snapshot.data_dir.clone();
-        let due = data_dir.join("backup-request");
-        if !self.is_busy() && due.is_file() && fs::remove_file(&due).is_ok() {
-            self.start_scheduled_backup();
+        for plan in backitup_service::take_backup_requests(&data_dir) {
+            if !self.due_plans.contains(&plan) {
+                self.due_plans.push_back(plan);
+            }
+        }
+        if !self.is_busy() {
+            if let Some(plan) = self.due_plans.pop_front() {
+                match self.service.for_plan(plan) {
+                    Ok(service) => self.start_scheduled_backup(service),
+                    Err(err) => self.toast(
+                        ToastKind::Error,
+                        format!("A scheduled backup could not start: {err}"),
+                    ),
+                }
+            }
         }
         for request in backitup_shell::take_pending_requests(&data_dir) {
             merge_request(&mut self.shell_queue, request);

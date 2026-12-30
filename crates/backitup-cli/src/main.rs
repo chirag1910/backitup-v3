@@ -42,6 +42,9 @@ struct Cli {
     /// Internal entry point used by Windows Task Scheduler
     #[arg(long, hide = true)]
     auto_backup: bool,
+    /// Work on this plan instead of the first one (see `status`)
+    #[arg(long, global = true, value_name = "ID")]
+    plan: Option<i64>,
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -703,13 +706,17 @@ fn scheduled_in_app(cli: &Cli) -> Option<ExitCode> {
     let data_dir = std::path::absolute(&raw_dir).unwrap_or(raw_dir);
     match gui_instance::acquire(&data_dir).ok()? {
         gui_instance::Acquire::AlreadyRunning => {
-            std::fs::write(data_dir.join("backup-request"), b"backup").ok()?;
+            let plan = cli.plan.unwrap_or(backitup_service::FIRST_PLAN);
+            backitup_service::request_backup(&data_dir, plan).ok()?;
             Some(ExitCode::SUCCESS)
         }
         gui_instance::Acquire::Primary(guard) => {
             backitup_app::hide_private_console();
             repair_task(&data_dir);
-            let code = backitup_app::run_scheduled_backup(&data_dir);
+            let code = backitup_app::run_scheduled_backup(
+                &data_dir,
+                cli.plan.unwrap_or(backitup_service::FIRST_PLAN),
+            );
             drop(guard);
             code.map(ExitCode::from)
         }
@@ -750,9 +757,17 @@ fn cmd_check_update(service: &AppService, cli: &Cli) -> CliResult<u8> {
 }
 
 fn open_service(cli: &Cli) -> CliResult<AppService> {
-    Ok(match &cli.data_dir {
+    let service = match &cli.data_dir {
         Some(dir) => AppService::with_data_dir(dir)?,
         None => AppService::open_default()?,
+    };
+    // A scheduled task that names no plan means the first one ever made.
+    let plan = cli
+        .plan
+        .or_else(|| cli.auto_backup.then_some(backitup_service::FIRST_PLAN));
+    Ok(match plan {
+        Some(plan) => service.for_plan(plan)?,
+        None => service,
     })
 }
 

@@ -63,9 +63,11 @@ pub fn run_gui_for_data_dir(data_dir: Option<&Path>) -> u8 {
 /// Run the scheduled backup in the app, hidden in the tray. Returns the exit
 /// code, or `None` when the app could not start and the caller should run the
 /// backup without it.
-pub fn run_scheduled_backup(data_dir: &Path) -> Option<u8> {
+pub fn run_scheduled_backup(data_dir: &Path, plan: i64) -> Option<u8> {
     set_process_app_user_model_id(notifications::APP_USER_MODEL_ID);
-    let service = AppService::with_data_dir(data_dir).ok()?;
+    let service = AppService::with_data_dir(data_dir)
+        .and_then(|service| service.for_plan(plan))
+        .ok()?;
     let failed = Arc::new(AtomicBool::new(false));
     run_window(service, Some(Arc::clone(&failed))).ok()?;
     Some(u8::from(failed.load(Ordering::SeqCst)))

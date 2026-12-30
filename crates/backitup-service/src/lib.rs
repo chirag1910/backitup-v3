@@ -43,7 +43,36 @@ pub fn with_archive_suffix(
 }
 pub use backitup_engine::{preview_exclusion, tidy_exclusion, ExclusionPreview};
 pub use backitup_engine::{SizeFolder, SizeItem, SizeReport};
+pub use backitup_store::Plan;
 pub use error::{Result, ServiceError};
+
+/// The plan that was there before there could be several. A scheduled task
+/// that names no plan means this one.
+pub const FIRST_PLAN: i64 = 1;
+
+const BACKUP_REQUEST: &str = "backup-request";
+
+/// Ask the app that is already open to run a plan's scheduled backup.
+pub fn request_backup(data_dir: &Path, plan: i64) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(data_dir.join(BACKUP_REQUEST))?;
+    writeln!(file, "{plan}")
+}
+
+/// The plans asked for since the last look.
+pub fn take_backup_requests(data_dir: &Path) -> Vec<i64> {
+    let file = data_dir.join(BACKUP_REQUEST);
+    let Ok(text) = std::fs::read_to_string(&file) else {
+        return Vec::new();
+    };
+    if std::fs::remove_file(&file).is_err() {
+        return Vec::new();
+    }
+    text.lines().filter_map(|line| line.parse().ok()).collect()
+}
 /// Part of the history, for a list that is shown a page at a time.
 #[derive(Clone, Debug, Default)]
 pub struct HistoryPage {
@@ -131,6 +160,9 @@ pub struct ConnectorView {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct AppSnapshot {
+    pub plans: Vec<Plan>,
+    /// The plan that `config`, `sources` and `exclusions` belong to.
+    pub plan: i64,
     pub config: AppConfig,
     pub sources: Vec<String>,
     pub exclusions: Vec<String>,
@@ -198,6 +230,8 @@ pub struct AppService {
     db_path: PathBuf,
     registry: Arc<ConnectorRegistry>,
     vault: Arc<dyn SecretVault>,
+    /// The plan being worked on. `None` is the first one.
+    plan: Option<i64>,
 }
 
 impl AppService {
@@ -258,6 +292,7 @@ impl AppService {
             db_path,
             registry: Arc::new(registry),
             vault,
+            plan: None,
         })
     }
 
@@ -274,7 +309,43 @@ impl AppService {
     }
 
     fn store(&self) -> Result<Store> {
-        Ok(Store::open(&self.db_path)?)
+        let mut store = Store::open(&self.db_path)?;
+        if let Some(plan) = self.plan {
+            store.set_plan(plan)?;
+        }
+        Ok(store)
+    }
+
+    /// The same app, working on another plan.
+    pub fn for_plan(&self, plan: i64) -> Result<Self> {
+        self.store()?.set_plan(plan)?;
+        Ok(Self {
+            plan: Some(plan),
+            ..self.clone()
+        })
+    }
+
+    pub fn plans(&self) -> Result<Vec<Plan>> {
+        Ok(self.store()?.plans()?)
+    }
+
+    /// See [`Store::create_plan`].
+    pub fn create_plan(&self, name: &str, copy_of: Option<i64>) -> Result<i64> {
+        Ok(self.store()?.create_plan(name, copy_of)?)
+    }
+
+    pub fn rename_plan(&self, id: i64, name: &str) -> Result<()> {
+        Ok(self.store()?.rename_plan(id, name)?)
+    }
+
+    pub fn delete_plan(&self, id: i64) -> Result<()> {
+        // Not while a backup might still be using its lists.
+        let Some(_idle) = run_lock::idle(&self.data_dir) else {
+            return Err(ServiceError::Config(
+                "wait for the running backup to finish".into(),
+            ));
+        };
+        Ok(self.store()?.delete_plan(id)?)
     }
 
     pub fn snapshot(&self, filter: HistoryFilter, limit: usize) -> Result<AppSnapshot> {
@@ -311,6 +382,8 @@ impl AppService {
             });
         }
         Ok(AppSnapshot {
+            plans: store.plans()?,
+            plan: store.plan(),
             config,
             sources,
             exclusions,
