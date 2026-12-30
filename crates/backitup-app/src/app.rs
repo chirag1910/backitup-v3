@@ -1324,12 +1324,6 @@ impl BackitupApp {
         if !ok {
             self.scheduled_failed.store(true, Ordering::SeqCst);
         }
-        // With no window up, a failed copy would otherwise go unnoticed.
-        if let Ok(result) = result {
-            if let Some(error) = &result.upload_error {
-                self.send_notification("Backed up, but not copied", &friendly(error));
-            }
-        }
     }
 
     /// A run started for the schedule leaves once there is nothing to look at.
@@ -1862,7 +1856,14 @@ impl BackitupApp {
                         match result.status {
                             RunStatus::Success => {
                                 let detail = self.last_run_summary();
-                                self.send_notification("Backup finished", &detail);
+                                // A failed copy must not read as all done.
+                                match &result.upload_error {
+                                    Some(error) => self.send_notification(
+                                        "Backed up, but not copied",
+                                        &friendly(error),
+                                    ),
+                                    None => self.send_notification("Backup finished", &detail),
+                                }
                                 match &result.upload_error {
                                     Some(error) => Finished {
                                         state: RunStatus::Interrupted,
