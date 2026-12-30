@@ -1265,10 +1265,16 @@ impl AppService {
             ));
         }
         let store = self.store()?;
-        let message = apply_schedule(enabled, times, executable, store.plan())?;
         let mut config = store.load_config()?;
         config.schedule.enabled = enabled;
         config.schedule.set_times(times);
+        // Checked before Windows is told, so a task is never left half made.
+        config
+            .schedule
+            .check()
+            .map_err(|err| ServiceError::InvalidInput(err.to_string()))?;
+        let times = config.schedule.times();
+        let message = apply_schedule(enabled, &times, executable, store.plan())?;
         store.save_config(&config)?;
         Ok(message)
     }

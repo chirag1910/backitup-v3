@@ -4,7 +4,7 @@ use backitup_connectors::{CancelFlag, TransferProgress};
 use backitup_core::{
     format_bytes, format_duration, format_speed, ArchiveFormat, BackupConfig, CompressionLevel,
     DiskFullPolicy, GraphicsApi, HookConfig, ThemePreference, UploadConfig, WindowMaterial,
-    MAX_KEEP_SNAPSHOTS,
+    MAX_KEEP_SNAPSHOTS, MAX_TIMES,
 };
 use backitup_engine::{
     ArchiveInfo, BackupPhase, BackupProgress, ExtractOutcome, ExtractProgress, JobControl,
@@ -642,7 +642,7 @@ impl BackitupApp {
     fn apply_schedule_draft(&mut self) {
         let saved = &self.snapshot.config.schedule;
         let Some(times) = parse_times(&self.schedule_time_draft) else {
-            self.toast(ToastKind::Error, "Enter times like 09:00, 21:30.");
+            self.toast(ToastKind::Error, TIMES_HELP);
             self.sync_schedule_draft();
             return;
         };
@@ -1143,7 +1143,7 @@ impl BackitupApp {
             return;
         }
         let Some(times) = parse_times(&self.schedule_time_draft) else {
-            self.toast(ToastKind::Error, "Enter times like 09:00, 21:30.");
+            self.toast(ToastKind::Error, TIMES_HELP);
             return;
         };
         let enabled = self.schedule_enabled_draft;
@@ -2222,6 +2222,8 @@ fn load_logo(ctx: &Context) -> TextureHandle {
     ctx.load_texture("backitup-logo", pixels, TextureOptions::LINEAR)
 }
 
+const TIMES_HELP: &str = "Enter up to 48 times like 09:00, 21:30.";
+
 /// One or more times of day, separated by commas.
 fn parse_times(value: &str) -> Option<Vec<u16>> {
     let mut times = value
@@ -2231,7 +2233,7 @@ fn parse_times(value: &str) -> Option<Vec<u16>> {
         .collect::<Option<Vec<_>>>()?;
     times.sort_unstable();
     times.dedup();
-    (!times.is_empty()).then_some(times)
+    (1..=MAX_TIMES).contains(&times.len()).then_some(times)
 }
 
 fn parse_time_input(value: &str) -> Option<u16> {

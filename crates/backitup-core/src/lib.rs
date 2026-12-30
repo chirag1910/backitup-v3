@@ -11,6 +11,8 @@ pub const SCHEMA_VERSION: i64 = 4;
 /// Upper bound for retained snapshots per archive name. One means the
 /// historical single-file overwrite behaviour.
 pub const MAX_KEEP_SNAPSHOTS: u32 = 1000;
+/// The most times a day one plan can run: Windows allows a task this many.
+pub const MAX_TIMES: usize = 48;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {
@@ -317,6 +319,21 @@ impl Default for ScheduleConfig {
 }
 
 impl ScheduleConfig {
+    pub fn check(&self) -> Result<(), CoreError> {
+        let times = self.times();
+        if times.iter().any(|time| *time >= 24 * 60) {
+            return Err(CoreError::InvalidConfig(
+                "scheduled time must be within a day".into(),
+            ));
+        }
+        if times.len() > MAX_TIMES {
+            return Err(CoreError::InvalidConfig(format!(
+                "a plan can run at up to {MAX_TIMES} times a day"
+            )));
+        }
+        Ok(())
+    }
+
     pub fn set_times(&mut self, times: &[u16]) {
         let mut times = times.to_vec();
         times.sort_unstable();
@@ -438,11 +455,7 @@ impl AppConfig {
                 "RAM preload cache must be between 0 and 256 GB".into(),
             ));
         }
-        if self.schedule.times().iter().any(|time| *time >= 24 * 60) {
-            return Err(CoreError::InvalidConfig(
-                "scheduled time must be within a day".into(),
-            ));
-        }
+        self.schedule.check()?;
         let kept = 1..=MAX_KEEP_SNAPSHOTS;
         if self.upload.keep.values().any(|keep| !kept.contains(keep)) {
             return Err(CoreError::InvalidConfig(format!(
@@ -717,6 +730,11 @@ mod tests {
         config.upload.keep.insert("google-drive".into(), 0);
         assert!(config.validate().is_err());
         config.upload.keep.clear();
+        let times: Vec<u16> = (0..=MAX_TIMES as u16).collect();
+        config.schedule.set_times(&times);
+        assert!(config.validate().is_err(), "one time too many");
+        config.schedule.set_times(&times[1..]);
+        assert!(config.validate().is_ok());
         assert_eq!(
             WindowMaterial::ALL.map(WindowMaterial::label),
             ["Acrylic", "Mica", "Glass", "Solid"]

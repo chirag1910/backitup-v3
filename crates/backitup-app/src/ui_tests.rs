@@ -999,3 +999,23 @@ fn the_guide_walks_through_the_screens_and_can_be_hidden() {
     assert!(h.config().general.hide_guide_button);
     assert!(!h.sees("How to use") || h.sees("Hide the How to use button"));
 }
+
+#[test]
+fn times_are_checked_before_they_are_kept() {
+    assert_eq!(parse_times("18:30, 9:00,09:00,"), Some(vec![540, 1110]));
+    for bad in [
+        "",
+        ",",
+        "24:00",
+        "12:60",
+        "9.30",
+        "0930",
+        "09:00; 10:00",
+        "noon",
+    ] {
+        assert_eq!(parse_times(bad), None, "{bad}");
+    }
+    let many: Vec<String> = (0..49).map(|minute| format!("10:{minute:02}")).collect();
+    assert!(parse_times(&many[..48].join(",")).is_some());
+    assert_eq!(parse_times(&many.join(",")), None);
+}
