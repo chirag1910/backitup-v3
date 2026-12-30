@@ -2394,8 +2394,7 @@ fn cmd_schedule(service: &AppService, cli: &Cli, command: ScheduleCmd) -> CliRes
     match command {
         ScheduleCmd::Show => {
             let stored = service.load_config()?.schedule;
-            let query =
-                backitup_service::schedule_query(cli.plan.unwrap_or(backitup_service::FIRST_PLAN))?;
+            let query = backitup_service::schedule_query(service.current_plan()?)?;
             if cli.json {
                 println!(
                     "{}",

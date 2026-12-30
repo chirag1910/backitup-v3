@@ -348,6 +348,11 @@ impl AppService {
         })
     }
 
+    /// The plan this is working on.
+    pub fn current_plan(&self) -> Result<i64> {
+        Ok(self.store()?.plan())
+    }
+
     pub fn plans(&self) -> Result<Vec<Plan>> {
         Ok(self.store()?.plans()?)
     }
