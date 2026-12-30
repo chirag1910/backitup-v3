@@ -651,6 +651,12 @@ impl BackitupApp {
             return;
         }
         if self.schedule_enabled_draft || saved.enabled {
+            if self.is_busy() {
+                let wait = "Change the times after the running job finishes.";
+                self.toast(ToastKind::Error, wait);
+                self.sync_schedule_draft();
+                return;
+            }
             self.spawn_schedule();
             return;
         }
