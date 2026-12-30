@@ -1032,3 +1032,14 @@ fn a_plan_with_a_bad_value_on_screen_can_still_be_deleted() {
     assert_ne!(h.app.snapshot.plan, copy);
     assert_eq!(h.config().backup.archive_name, "BackItUp Backup");
 }
+
+#[test]
+fn a_bad_value_on_screen_does_not_stop_a_scheduled_backup() {
+    let mut h = Harness::new();
+    h.app.backup_draft.archive_name = "bad/name".into();
+    h.app.spawn_backup();
+    assert!(h.app.active_job.is_none(), "asked for by hand, it waits");
+    let service = h.app.service.clone();
+    h.app.start_scheduled_backup(service);
+    assert!(h.app.active_job.is_some());
+}

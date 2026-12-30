@@ -909,12 +909,15 @@ impl BackitupApp {
     }
 
     fn spawn_backup(&mut self) {
+        if self.is_busy() || !self.flush_drafts() {
+            return;
+        }
         self.spawn_backup_with(self.service.clone());
     }
 
     /// Back up the plan `service` is on, which need not be the one shown.
     fn spawn_backup_with(&mut self, service: AppService) {
-        if self.is_busy() || !self.flush_drafts() {
+        if self.is_busy() {
             return;
         }
         let (event_tx, event_rx) = mpsc::channel::<JobEvent>();
@@ -1322,6 +1325,9 @@ impl BackitupApp {
 
     /// The scheduled backup runs out of sight; the tray icon opens it.
     fn start_scheduled_backup(&mut self, service: AppService) {
+        // Save what can be saved. A bad value on screen must not stop the
+        // schedule, which runs with what was saved before.
+        self.flush_drafts();
         self.spawn_backup_with(service);
         self.job_hidden = true;
         self.scheduled_run = true;
