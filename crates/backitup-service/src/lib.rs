@@ -52,26 +52,46 @@ pub const FIRST_PLAN: i64 = 1;
 
 const BACKUP_REQUEST: &str = "backup-request";
 
-/// Ask the app that is already open to run a plan's scheduled backup.
+/// Ask the app that is already open to run a plan's scheduled backup. Each plan
+/// has a file of its own, so two asking at once can't lose one.
 pub fn request_backup(data_dir: &Path, plan: i64) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(data_dir.join(BACKUP_REQUEST))?;
-    writeln!(file, "{plan}")
+    std::fs::write(data_dir.join(format!("{BACKUP_REQUEST}-{plan}")), b"")
+}
+
+/// Whether a plan is still waiting to be picked up.
+pub fn backup_requested(data_dir: &Path) -> bool {
+    !requests(data_dir).is_empty()
 }
 
 /// The plans asked for since the last look.
 pub fn take_backup_requests(data_dir: &Path) -> Vec<i64> {
-    let file = data_dir.join(BACKUP_REQUEST);
-    let Ok(text) = std::fs::read_to_string(&file) else {
+    let mut plans: Vec<i64> = requests(data_dir)
+        .into_iter()
+        .filter(|(file, _)| std::fs::remove_file(file).is_ok())
+        .map(|(_, plan)| plan)
+        .collect();
+    plans.sort_unstable();
+    plans.dedup();
+    plans
+}
+
+fn requests(data_dir: &Path) -> Vec<(PathBuf, i64)> {
+    let Ok(entries) = std::fs::read_dir(data_dir) else {
         return Vec::new();
     };
-    if std::fs::remove_file(&file).is_err() {
-        return Vec::new();
-    }
-    text.lines().filter_map(|line| line.parse().ok()).collect()
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let rest = name.to_str()?.strip_prefix(BACKUP_REQUEST)?;
+            // The name with no number is how older versions asked.
+            let plan = match rest {
+                "" => FIRST_PLAN,
+                _ => rest.strip_prefix('-')?.parse().ok()?,
+            };
+            Some((entry.path(), plan))
+        })
+        .collect()
 }
 /// Part of the history, for a list that is shown a page at a time.
 #[derive(Clone, Debug, Default)]

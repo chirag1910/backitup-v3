@@ -1371,6 +1371,8 @@ impl BackitupApp {
             self.background = false;
         } else if self.active_job.is_none()
             && self.due_plans.is_empty()
+            // Another task may have just handed its plan over.
+            && !backitup_service::backup_requested(&self.snapshot.data_dir)
             && (self.job_hidden || self.finished.is_none())
             && self.shell_queue.is_empty()
         {

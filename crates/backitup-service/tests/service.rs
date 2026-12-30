@@ -922,3 +922,18 @@ fn copying_the_latest_backup_takes_this_plans_own() {
         only(&temp.path().join("out"), "Mine ")
     );
 }
+
+#[test]
+fn every_plan_that_asks_for_a_backup_is_heard() {
+    use backitup_service::{backup_requested, request_backup, take_backup_requests};
+    let temp = tempfile::tempdir().unwrap();
+    assert!(!backup_requested(temp.path()));
+    for plan in [3, 1, 3, 12] {
+        request_backup(temp.path(), plan).unwrap();
+    }
+    std::fs::write(temp.path().join("backup-request"), b"backup").unwrap();
+    std::fs::write(temp.path().join("backup-request.old"), b"").unwrap();
+    assert!(backup_requested(temp.path()));
+    assert_eq!(take_backup_requests(temp.path()), [1, 3, 12]);
+    assert!(!backup_requested(temp.path()));
+}
