@@ -43,7 +43,8 @@ Only what needs real Windows. Use a small test folder.
 - [ ] App opens with no console window; drag, resize, minimize, maximize and close work.
 - [ ] No second set of window buttons shows behind the title bar, also after maximizing.
 - [ ] Acrylic, Mica and Glass each look different and stay readable, in Dark and Light.
-- [ ] Graphics: pick DirectX, reopen, the window styles still show through. Pick OpenGL, reopen.
+- [ ] Graphics: pick DirectX, reopen, the window styles still show through and the progress window is solid. Pick OpenGL, reopen.
+- [ ] On a fresh data folder the guide opens; Skip closes it for good.
 - [ ] With nothing running there is no tray icon, and closing the window ends the app.
 - [ ] During a job the icon is there; closing the window keeps the job running, and the app ends when it is done.
 - [ ] Minimize, then restore from the taskbar.
@@ -57,6 +58,8 @@ Only what needs real Windows. Use a small test folder.
 
 ### Scheduling and updates
 - [ ] A scheduled backup two minutes ahead runs; turning it off removes the task.
+- [ ] With two times set, Task Scheduler shows two triggers. A second plan gets its own task, and deleting the plan removes it.
+- [ ] With two plans due at the same time, one runs after the other.
 - [ ] "Check now" shows a result for your release repository.
 
 ### Right-click menu

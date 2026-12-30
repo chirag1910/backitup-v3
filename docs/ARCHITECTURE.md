@@ -23,7 +23,7 @@ The window and the command line both call `backitup-service`, so they follow the
 
 ## A backup, step by step
 
-1. Load settings and sources; record a "running" row in history.
+1. Load the plan's settings and sources; record a "running" row in history.
 2. Walk the folders, applying exclusions and, if enabled, `.gitignore`.
 3. Optionally read small files into a limited memory cache.
 4. Write the archive to a hidden temporary file next to the target.

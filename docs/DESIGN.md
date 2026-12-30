@@ -37,6 +37,12 @@ These follow the Windows (Fluent) desktop guidance.
 - One primary button per view, for the thing most people came to do.
 - Ask before anything that cannot be undone, and name the action on the button.
 
+## Plans and the guide
+
+- Home lists the plans. Files, Backup and Destinations show one plan, chosen by the row under the title, which appears only with two or more.
+- Cloud accounts, the folder destination and Settings are shared by all plans.
+- The guide is a card over the real screens. It never blocks them.
+
 ## Long jobs and the tray
 
 - Backup, compress, extract, check and copy show progress in their own window of one fixed size. The main window stays usable.

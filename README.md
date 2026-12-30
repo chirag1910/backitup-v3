@@ -6,10 +6,11 @@ A backup app for Windows, written in Rust. It is one program, `backitup.exe`, th
 
 - Backs up files and folders to ZIP or TAR.ZST, with optional encryption.
 - Skips what you exclude, and can also skip what `.gitignore` ignores.
-- Keeps the last N backups.
+- Keeps the last N backups, each with the date and time in its name.
+- Has several backup plans, each with its own files, destinations and schedule.
 - Reads small files into memory first to run faster (optional).
 - Copies backups to a local folder, a network drive or Google Drive.
-- Runs every day through Windows Task Scheduler.
+- Runs every day, at one or more times, through Windows Task Scheduler.
 - Compresses and decompresses any files on demand, also from the Explorer right-click menu.
 - Shows a tray icon and Windows notifications.
 
@@ -28,6 +29,8 @@ The installer is not code-signed, so Windows SmartScreen may warn you the first 
 ## Use the app
 
 Open BackItUp from the Start menu. Add files on **Files**, choose where to save on **Backup**, then press **Back up now**. While a backup or another job runs, a tray icon shows it, and closing the window leaves the job running.
+
+For another set of files with its own schedule, add a plan on **Home**. **How to use** in the sidebar walks through the screens.
 
 ## Use the command line
 
@@ -49,7 +52,8 @@ backitup backup
 | Check an archive | `inspect <archive>`, `verify <archive>` |
 | History | `history`, `transfers --filter failed` |
 | Errors | `logs` |
-| Daily backup | `schedule apply --time 02:30`, `schedule apply --disable` |
+| Daily backup | `schedule apply --time 02:30,18:00`, `schedule apply --disable` |
+| Another plan | add `--plan <id>` to a command; the app makes plans |
 | Right-click menu | `shell install`, `shell uninstall` |
 | New version | `check-update` |
 | Start over | `settings reset --yes` |

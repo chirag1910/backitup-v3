@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Several backup plans, each with its own files, options, destinations and history. Your current setup becomes the first one.
+- A plan can run at several times a day.
+- A short guide on first run, replayed from "How to use" in the sidebar.
+- Once this version has run, older versions can't open the same settings.
 - History shows which files a backup skipped and why.
 - The Files page has a Size tab: what the next backup would take in, largest first, with a button to leave things out.
 - Each destination can keep its own number of versions. By default it follows the backup.
