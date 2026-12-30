@@ -160,6 +160,15 @@ pub fn apply_schedule(
     let Some(first) = times.first().copied() else {
         return Err(ServiceError::InvalidInput("choose a time".into()));
     };
+    // Asked by exit code first: what schtasks says about a missing task
+    // depends on the language of Windows.
+    if !enabled {
+        let query = schtasks().args(["/Query", "/TN", &task]).output();
+        if query.is_ok_and(|output| !output.status.success()) {
+            remove_earlier_task();
+            return Ok("Daily backup schedule was already disabled.".into());
+        }
+    }
     let mut command = schtasks();
     if enabled {
         command.args(create_args(executable, first, plan)?);
@@ -189,13 +198,6 @@ pub fn apply_schedule(
     }
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if !enabled
-        && (stderr.to_ascii_lowercase().contains("cannot find")
-            || stdout.to_ascii_lowercase().contains("cannot find"))
-    {
-        remove_earlier_task();
-        return Ok("Daily backup schedule was already disabled.".into());
-    }
     Err(ServiceError::Scheduler(if stderr.is_empty() {
         stdout
     } else {
