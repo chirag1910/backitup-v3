@@ -163,7 +163,7 @@ impl BackitupApp {
         let Some(pointer) = ctx.input(|input| input.pointer.hover_pos()) else {
             return;
         };
-        let rect = ctx.screen_rect();
+        let rect = ctx.content_rect();
         let edge = 5.0;
         let left = pointer.x <= rect.left() + edge;
         let right = pointer.x >= rect.right() - edge;
@@ -679,9 +679,9 @@ impl BackitupApp {
         }
         egui::Area::new(Id::new("backitup-confirm-scrim"))
             .order(Order::Foreground)
-            .fixed_pos(ctx.screen_rect().min)
+            .fixed_pos(ctx.content_rect().min)
             .show(ctx, |ui| {
-                let (rect, _) = ui.allocate_exact_size(ctx.screen_rect().size(), Sense::click());
+                let (rect, _) = ui.allocate_exact_size(ctx.content_rect().size(), Sense::click());
                 ui.painter().rect_filled(
                     rect,
                     CornerRadius::ZERO,
