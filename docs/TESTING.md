@@ -14,7 +14,7 @@ Temporary folders and an in-memory password store: your data, Credential Manager
 | --- | --- |
 | Engine | ZIP and TAR.ZST round trips, RAM preload, long Unicode paths, `.gitignore`, skip on error, cancel, unsafe archives |
 | Service | Backup, auto-upload, history, hooks, encryption, snapshots, interrupted runs, connectors, schedule input |
-| Connectors | Local folder, and Google Drive against a fake server |
+| Connectors | Local folder, and Google Drive and OneDrive against fake servers |
 | Command line | Every command, including errors |
 | Window (`ui_tests.rs`) | Drives the real window code with synthetic clicks, listed below |
 
@@ -25,11 +25,11 @@ Temporary folders and an in-memory password store: your data, Credential Manager
 | All pages | Layout at three window sizes, sidebar open and narrowed: nothing overlaps or runs off, no internal wording |
 | Sidebar | Opens every page; narrows to icons and returns |
 | Home | Back up now |
-| Files | Included and Excluded tabs, add and remove all, both confirmations |
+| Files | Included and Excluded tabs, add and remove all, both confirmations. Size tab: totals, looking inside a folder |
 | Backup | Choices save on their own, a bad value is refused, changes made elsewhere are kept, password |
 | Destinations | Folder copy: refuse the backup folder, connect, check, copy, disconnect, reconnect. Google Drive shows no technical fields |
 | Tools | Use latest backup, check, restore, compress list, extract |
-| History | Both tabs, All / Succeeded / Failed, Clear history |
+| History | Both tabs, All / Succeeded / Failed, the skipped-file list, Clear history |
 | Settings | Theme, window style, notifications, reset |
 | Progress window | Same size while running and when finished, for backup and extract |
 
@@ -43,6 +43,7 @@ Only what needs real Windows. Use a small test folder.
 - [ ] App opens with no console window; drag, resize, minimize, maximize and close work.
 - [ ] No second set of window buttons shows behind the title bar, also after maximizing.
 - [ ] Acrylic, Mica and Glass each look different and stay readable, in Dark and Light.
+- [ ] Power saving: reopen, the styles are greyed out and the separate graphics card stays idle.
 - [ ] With nothing running there is no tray icon, and closing the window ends the app.
 - [ ] During a job the icon is there; closing the window keeps the job running, and the app ends when it is done.
 - [ ] Minimize, then restore from the taskbar.
@@ -66,6 +67,9 @@ On Windows 11 the entries are under "Show more options".
 
 ### Google Drive
 - [ ] Connect, upload, check the file in Drive, see the copy in History, disconnect.
+
+### OneDrive (only once it is switched on)
+- [ ] Connect, upload a backup over 10 MB, check it in Apps/BackItUp, run again with 2 versions kept, disconnect.
 
 ### Installer
 - [ ] Install over the previous version and fresh, start from the Start menu, see a notification, uninstall.

@@ -9,11 +9,11 @@ Each thing is set in exactly one place.
 | Page | Holds |
 | --- | --- |
 | Home | Is my data safe, "Back up now", the last few runs |
-| Files | Tabs: Included, Excluded |
+| Files | Tabs: Included, Excluded, Size |
 | Backup | How a backup is made: Save to, Schedule, Archive, Protection, Advanced |
 | Destinations | Where copies go after a backup: the one "copy after each backup" choice, Folder copy, Google Drive |
 | Tools | Tabs: Restore, Compress, Extract |
-| History | Backups and uploads |
+| History | Backups and uploads; a run opens to list its skipped files |
 | Settings | The app itself: Appearance, General, Updates, Data |
 
 ## Layout
@@ -52,7 +52,7 @@ These follow the Windows (Fluent) desktop guidance.
 
 ## Colour and material
 
-Neutral greys, the Windows accent for the one thing to act on, and green, amber and red only for results. Acrylic, Mica and Glass change only the window and page washes.
+Neutral greys, the Windows accent for the one thing to act on, and green, amber and red only for results. Acrylic, Mica and Glass change only the window and page washes. They are greyed out, with the reason, where the window cannot be see-through (Power saving, DirectX fallback, older Windows).
 
 ## Motion
 

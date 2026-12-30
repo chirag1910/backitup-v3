@@ -1,5 +1,19 @@
 # Changes
 
+## Unreleased
+
+- History shows which files a backup skipped and why.
+- The Files page has a Size tab: what the next backup would take in, largest first, with a button to leave things out.
+- Each destination can keep its own number of versions. By default it follows the backup.
+- A failed copy now says so in its notification, instead of "Backup finished".
+- Every option has a short description.
+- Lowering the number of versions to one now clears the older copies at destinations.
+- Every backup and copy now has the date and time in its name.
+- Clearing History no longer stops old backups from being removed.
+- New "Power saving" setting draws with the built-in graphics chip.
+- The window now opens on PCs where OpenGL does not work.
+- Window styles your PC cannot show are greyed out, with the reason.
+
 ## 3.4.5
 
 - Only one backup runs at a time; another one started meanwhile waits for it.
