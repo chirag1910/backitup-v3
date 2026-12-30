@@ -241,8 +241,10 @@ pub struct BackitupApp {
     applied_effective_material: Option<Option<WindowMaterial>>,
     /// The backdrop Windows accepted, or None for an opaque window.
     effective_material: Option<WindowMaterial>,
-    /// Drawn with DirectX, which cannot show the desktop through.
+    /// Drawn with DirectX.
     directx: bool,
+    /// The window cannot show the desktop through.
+    pub(crate) solid: bool,
     /// DirectX found no built-in chip to draw with.
     no_builtin_chip: bool,
     /// Power saving as it was when the window opened.
@@ -391,6 +393,7 @@ impl BackitupApp {
             applied_effective_material: None,
             effective_material: None,
             directx: cc.wgpu_render_state.is_some(),
+            solid: false,
             no_builtin_chip: cc.wgpu_render_state.as_ref().is_some_and(|state| {
                 state.adapter.get_info().device_type != wgpu::DeviceType::IntegratedGpu
             }),
@@ -2235,7 +2238,7 @@ impl eframe::App for BackitupApp {
         if self.applied_material_request != Some(requested_material)
             || desired_theme != self.applied_theme
         {
-            self.effective_material = (!self.directx
+            self.effective_material = (!self.solid
                 && crate::platform::apply_window_material(
                     frame,
                     requested_material,
@@ -2243,7 +2246,7 @@ impl eframe::App for BackitupApp {
                 ))
             .then_some(requested_material);
             // Tests have no real window to ask.
-            self.style_refused = !cfg!(test) && !self.directx && self.effective_material.is_none();
+            self.style_refused = !cfg!(test) && !self.solid && self.effective_material.is_none();
             self.applied_material_request = Some(requested_material);
         }
         let palette = self.palette();

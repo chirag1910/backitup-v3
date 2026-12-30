@@ -43,7 +43,7 @@ Only what needs real Windows. Use a small test folder.
 - [ ] App opens with no console window; drag, resize, minimize, maximize and close work.
 - [ ] No second set of window buttons shows behind the title bar, also after maximizing.
 - [ ] Acrylic, Mica and Glass each look different and stay readable, in Dark and Light.
-- [ ] Power saving: reopen, the styles are greyed out and the separate graphics card stays idle.
+- [ ] Power saving: reopen, the window styles still show through, and the app draws on the built-in chip.
 - [ ] With nothing running there is no tray icon, and closing the window ends the app.
 - [ ] During a job the icon is there; closing the window keeps the job running, and the app ends when it is done.
 - [ ] Minimize, then restore from the taskbar.

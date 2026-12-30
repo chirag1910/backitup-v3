@@ -931,13 +931,13 @@ fn settings_say_why_a_window_style_is_not_available() {
     assert!(h.sees("Needs Windows 11"));
     h.assert_layout("Settings on an older Windows");
     h.app.style_refused = false;
-    h.app.directx = true;
+    h.app.solid = true;
     h.settle();
     assert!(h.sees("Not available with this PC's graphics."));
-    h.app.started_power_saving = true;
+    h.app.solid = false;
     h.toggle("Power saving");
     assert!(h.config().general.power_saving);
-    assert!(h.sees("Not available with Power saving."));
+    h.app.directx = true;
     h.app.no_builtin_chip = true;
     h.settle();
     assert!(h.sees("no built-in graphics chip"));

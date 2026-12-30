@@ -95,27 +95,38 @@ fn run_window(
         .load_config()
         .is_ok_and(|config| config.general.power_saving);
     let log = service.data_dir().to_path_buf();
-    // OpenGL can show the desktop through the window; DirectX draws on the
-    // built-in chip and needs no graphics driver. Each backs up the other.
-    let (first, second) = if power_saving {
-        (eframe::Renderer::Wgpu, eframe::Renderer::Glow)
+    // OpenGL needs a graphics driver. DirectX does not, and draws on the
+    // built-in chip. Both show the desktop through; the last resort cannot.
+    let order = if power_saving {
+        [Drawing::DirectX, Drawing::OpenGl, Drawing::SolidDirectX]
     } else {
-        (eframe::Renderer::Glow, eframe::Renderer::Wgpu)
+        [Drawing::OpenGl, Drawing::DirectX, Drawing::SolidDirectX]
     };
     let opened = Arc::new(AtomicBool::new(false));
-    let result = open_window(first, service.clone(), scheduled.clone(), &opened);
-    match result {
-        // Only when the window never came up.
-        Err(err) if !opened.load(Ordering::SeqCst) => {
-            maintenance::append_error(&log, "window", &err.to_string());
-            open_window(second, service, scheduled, &opened)
+    let mut attempt = 0;
+    loop {
+        let result = open_window(order[attempt], service.clone(), scheduled.clone(), &opened);
+        attempt += 1;
+        match result {
+            // Only when the window never came up.
+            Err(err) if !opened.load(Ordering::SeqCst) && attempt < order.len() => {
+                maintenance::append_error(&log, "window", &err.to_string());
+            }
+            result => return result,
         }
-        result => result,
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Drawing {
+    OpenGl,
+    DirectX,
+    /// DirectX without see-through, for where that cannot start.
+    SolidDirectX,
+}
+
 fn open_window(
-    renderer: eframe::Renderer,
+    drawing: Drawing,
     service: AppService,
     scheduled: Option<Arc<AtomicBool>>,
     opened: &Arc<AtomicBool>,
@@ -134,8 +145,11 @@ fn open_window(
     let options = eframe::NativeOptions {
         viewport,
         centered: true,
-        renderer,
-        wgpu_options: directx_options(),
+        renderer: match drawing {
+            Drawing::OpenGl => eframe::Renderer::Glow,
+            _ => eframe::Renderer::Wgpu,
+        },
+        wgpu_options: directx_options(drawing != Drawing::SolidDirectX),
         ..Default::default()
     };
     eframe::run_native(
@@ -144,6 +158,7 @@ fn open_window(
         Box::new(move |cc| {
             opened.store(true, Ordering::SeqCst);
             let mut app = BackitupApp::new(cc, service);
+            app.solid = drawing == Drawing::SolidDirectX;
             if let Some(failed) = scheduled {
                 app.start_in_background(failed);
             }
@@ -152,12 +167,25 @@ fn open_window(
     )
 }
 
-fn directx_options() -> eframe::egui_wgpu::WgpuConfiguration {
+fn directx_options(see_through: bool) -> eframe::egui_wgpu::WgpuConfiguration {
     use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
     WgpuConfiguration {
         wgpu_setup: WgpuSetup::CreateNew(WgpuSetupCreateNew {
             instance_descriptor: wgpu::InstanceDescriptor {
                 backends: wgpu::Backends::DX12,
+                // Drawing through a DirectComposition visual is what lets the
+                // desktop show through under DirectX.
+                backend_options: wgpu::BackendOptions {
+                    dx12: wgpu::Dx12BackendOptions {
+                        presentation_system: if see_through {
+                            wgpu::wgt::Dx12SwapchainKind::DxgiFromVisual
+                        } else {
+                            wgpu::wgt::Dx12SwapchainKind::DxgiFromHwnd
+                        },
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             power_preference: wgpu::PowerPreference::LowPower,

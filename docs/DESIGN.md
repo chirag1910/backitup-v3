@@ -52,7 +52,7 @@ These follow the Windows (Fluent) desktop guidance.
 
 ## Colour and material
 
-Neutral greys, the Windows accent for the one thing to act on, and green, amber and red only for results. Acrylic, Mica and Glass change only the window and page washes. They are greyed out, with the reason, where the window cannot be see-through (Power saving, DirectX fallback, older Windows).
+Neutral greys, the Windows accent for the one thing to act on, and green, amber and red only for results. Acrylic, Mica and Glass change only the window and page washes. They are greyed out, with the reason, where the window cannot be see-through (older Windows, or graphics that cannot start the see-through mode).
 
 ## Motion
 

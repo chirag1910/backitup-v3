@@ -2424,13 +2424,9 @@ impl BackitupApp {
     // ---- Settings ----
 
     /// Says why the window styles are greyed out, when they are.
-    fn window_style_hint(&self, power_saving: bool) -> &'static str {
-        if self.directx && !self.started_power_saving {
+    fn window_style_hint(&self) -> &'static str {
+        if self.solid {
             "Not available with this PC's graphics."
-        } else if self.directx && power_saving {
-            "Not available with Power saving."
-        } else if self.directx {
-            "Available again when BackItUp next opens."
         } else if self.style_refused {
             "Needs Windows 11, version 22H2 or newer."
         } else {
@@ -2446,7 +2442,7 @@ impl BackitupApp {
             ("This PC has no built-in graphics chip to use.", on)
         } else {
             (
-                "Uses the built-in graphics chip. No window styles. Applies next time.",
+                "Uses the built-in graphics chip. Applies when BackItUp next opens.",
                 true,
             )
         }
@@ -2464,8 +2460,8 @@ impl BackitupApp {
         let mut theme_changed = false;
         let mut material_changed = false;
         let mut power_saving = self.snapshot.config.general.power_saving;
-        let see_through = !self.directx && !self.style_refused;
-        let style_hint = self.window_style_hint(power_saving);
+        let see_through = !self.solid && !self.style_refused;
+        let style_hint = self.window_style_hint();
         let (power_hint, power_usable) = self.power_saving_hint(power_saving);
         section(ui, p, "Appearance", |ui, card| {
             card.row(ui, "Theme", "Light or dark colours.", 176.0, |ui| {
