@@ -241,6 +241,14 @@ pub struct BackitupApp {
     applied_effective_material: Option<Option<WindowMaterial>>,
     /// The backdrop Windows accepted, or None for an opaque window.
     effective_material: Option<WindowMaterial>,
+    /// Drawn with DirectX, which cannot show the desktop through.
+    directx: bool,
+    /// DirectX found no built-in chip to draw with.
+    no_builtin_chip: bool,
+    /// Power saving as it was when the window opened.
+    started_power_saving: bool,
+    /// Windows turned the window style down.
+    style_refused: bool,
     sidebar_collapsed: bool,
 
     backup_draft: BackupConfig,
@@ -382,6 +390,12 @@ impl BackitupApp {
             applied_material_request: None,
             applied_effective_material: None,
             effective_material: None,
+            directx: cc.wgpu_render_state.is_some(),
+            no_builtin_chip: cc.wgpu_render_state.as_ref().is_some_and(|state| {
+                state.adapter.get_info().device_type != wgpu::DeviceType::IntegratedGpu
+            }),
+            started_power_saving: false,
+            style_refused: false,
             sidebar_collapsed: false,
             backup_draft,
             save_location_draft,
@@ -445,6 +459,7 @@ impl BackitupApp {
         }
         app.load_history(0);
         app.load_connector_draft();
+        app.started_power_saving = app.snapshot.config.general.power_saving;
         app.sync_schedule_draft();
         // Tests must not put icons in the real notification area.
         if !cfg!(test) {
@@ -2220,12 +2235,15 @@ impl eframe::App for BackitupApp {
         if self.applied_material_request != Some(requested_material)
             || desired_theme != self.applied_theme
         {
-            self.effective_material = crate::platform::apply_window_material(
-                frame,
-                requested_material,
-                desired_theme == ThemePreference::Dark,
-            )
+            self.effective_material = (!self.directx
+                && crate::platform::apply_window_material(
+                    frame,
+                    requested_material,
+                    desired_theme == ThemePreference::Dark,
+                ))
             .then_some(requested_material);
+            // Tests have no real window to ask.
+            self.style_refused = !cfg!(test) && !self.directx && self.effective_material.is_none();
             self.applied_material_request = Some(requested_material);
         }
         let palette = self.palette();

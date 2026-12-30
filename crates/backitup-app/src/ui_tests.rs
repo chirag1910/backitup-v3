@@ -920,3 +920,26 @@ fn dated(dir: &std::path::Path, stem: &str, ext: &str) -> std::path::PathBuf {
         .pop()
         .unwrap_or_else(|| dir.join(format!("{stem} (missing).{ext}")))
 }
+
+#[test]
+fn settings_say_why_a_window_style_is_not_available() {
+    let mut h = Harness::new();
+    h.open("Settings");
+    assert!(h.sees("How much of your desktop shows through."));
+    h.app.style_refused = true;
+    h.settle();
+    assert!(h.sees("Needs Windows 11"));
+    h.assert_layout("Settings on an older Windows");
+    h.app.style_refused = false;
+    h.app.directx = true;
+    h.settle();
+    assert!(h.sees("Not available with this PC's graphics."));
+    h.app.started_power_saving = true;
+    h.toggle("Power saving");
+    assert!(h.config().general.power_saving);
+    assert!(h.sees("Not available with Power saving."));
+    h.app.no_builtin_chip = true;
+    h.settle();
+    assert!(h.sees("no built-in graphics chip"));
+    h.assert_layout("Settings with Power saving");
+}

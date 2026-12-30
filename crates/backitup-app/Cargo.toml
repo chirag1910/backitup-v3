@@ -16,6 +16,7 @@ backitup-connectors = { path = "../backitup-connectors" }
 backitup-service = { path = "../backitup-service" }
 backitup-shell = { path = "../backitup-shell" }
 eframe.workspace = true
+wgpu.workspace = true
 image.workspace = true
 rfd.workspace = true
 raw-window-handle.workspace = true

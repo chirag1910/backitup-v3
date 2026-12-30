@@ -91,6 +91,36 @@ fn run_window(
     service: AppService,
     scheduled: Option<Arc<AtomicBool>>,
 ) -> Result<(), eframe::Error> {
+    let power_saving = service
+        .load_config()
+        .is_ok_and(|config| config.general.power_saving);
+    let log = service.data_dir().to_path_buf();
+    // OpenGL can show the desktop through the window; DirectX draws on the
+    // built-in chip and needs no graphics driver. Each backs up the other.
+    let (first, second) = if power_saving {
+        (eframe::Renderer::Wgpu, eframe::Renderer::Glow)
+    } else {
+        (eframe::Renderer::Glow, eframe::Renderer::Wgpu)
+    };
+    let opened = Arc::new(AtomicBool::new(false));
+    let result = open_window(first, service.clone(), scheduled.clone(), &opened);
+    match result {
+        // Only when the window never came up.
+        Err(err) if !opened.load(Ordering::SeqCst) => {
+            maintenance::append_error(&log, "window", &err.to_string());
+            open_window(second, service, scheduled, &opened)
+        }
+        result => result,
+    }
+}
+
+fn open_window(
+    renderer: eframe::Renderer,
+    service: AppService,
+    scheduled: Option<Arc<AtomicBool>>,
+    opened: &Arc<AtomicBool>,
+) -> Result<(), eframe::Error> {
+    let opened = Arc::clone(opened);
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("BackItUp")
         .with_inner_size([1240.0, 800.0])
@@ -104,12 +134,15 @@ fn run_window(
     let options = eframe::NativeOptions {
         viewport,
         centered: true,
+        renderer,
+        wgpu_options: directx_options(),
         ..Default::default()
     };
     eframe::run_native(
         "BackItUp",
         options,
         Box::new(move |cc| {
+            opened.store(true, Ordering::SeqCst);
             let mut app = BackitupApp::new(cc, service);
             if let Some(failed) = scheduled {
                 app.start_in_background(failed);
@@ -117,6 +150,21 @@ fn run_window(
             Ok(Box::new(app))
         }),
     )
+}
+
+fn directx_options() -> eframe::egui_wgpu::WgpuConfiguration {
+    use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
+    WgpuConfiguration {
+        wgpu_setup: WgpuSetup::CreateNew(WgpuSetupCreateNew {
+            instance_descriptor: wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::DX12,
+                ..Default::default()
+            },
+            power_preference: wgpu::PowerPreference::LowPower,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
 }
 
 /// The old app's Retry/Reset recovery, without deleting anything.

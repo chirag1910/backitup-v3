@@ -243,6 +243,9 @@ pub struct GeneralConfig {
     /// Open the result folder and exit after a successful compress or extract
     /// started in the app (the old "Close Zip/Unzip window" option).
     pub close_after_archive_task: bool,
+    /// Draw with DirectX on the built-in graphics chip. Window styles that
+    /// show the desktop through are not available then.
+    pub power_saving: bool,
     /// Look for a newer release when the app starts.
     pub check_updates: bool,
     /// GitHub `owner/name` that publishes releases. Empty uses the repository
@@ -257,6 +260,7 @@ impl Default for GeneralConfig {
             window_material: WindowMaterial::Mica,
             allow_notifications: true,
             close_after_archive_task: false,
+            power_saving: false,
             check_updates: true,
             update_repo: String::new(),
         }

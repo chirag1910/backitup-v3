@@ -2423,6 +2423,35 @@ impl BackitupApp {
 
     // ---- Settings ----
 
+    /// Says why the window styles are greyed out, when they are.
+    fn window_style_hint(&self, power_saving: bool) -> &'static str {
+        if self.directx && !self.started_power_saving {
+            "Not available with this PC's graphics."
+        } else if self.directx && power_saving {
+            "Not available with Power saving."
+        } else if self.directx {
+            "Available again when BackItUp next opens."
+        } else if self.style_refused {
+            "Needs Windows 11, version 22H2 or newer."
+        } else {
+            "How much of your desktop shows through."
+        }
+    }
+
+    /// What to say under Power saving, and whether it can be switched.
+    fn power_saving_hint(&self, on: bool) -> (&'static str, bool) {
+        if self.started_power_saving && !self.directx {
+            ("Couldn't start on this PC.", on)
+        } else if self.directx && self.no_builtin_chip {
+            ("This PC has no built-in graphics chip to use.", on)
+        } else {
+            (
+                "Uses the built-in graphics chip. No window styles. Applies next time.",
+                true,
+            )
+        }
+    }
+
     fn page_settings(&mut self, ui: &mut Ui, p: &Palette, ctx: &Context) {
         page_header(ui, p, "Settings", |_| {});
         ui.add_space(8.0);
@@ -2434,20 +2463,23 @@ impl BackitupApp {
             .unwrap_or(0);
         let mut theme_changed = false;
         let mut material_changed = false;
+        let mut power_saving = self.snapshot.config.general.power_saving;
+        let see_through = !self.directx && !self.style_refused;
+        let style_hint = self.window_style_hint(power_saving);
+        let (power_hint, power_usable) = self.power_saving_hint(power_saving);
         section(ui, p, "Appearance", |ui, card| {
-            card.row(ui, "Theme", "", 176.0, |ui| {
+            card.row(ui, "Theme", "Light or dark colours.", 176.0, |ui| {
                 theme_changed = segmented(ui, p, &["Dark", "Light"], &mut theme_choice, true);
             });
-            card.row(
-                ui,
-                "Window style",
-                "How much of your desktop shows through.",
-                264.0,
-                |ui| {
-                    let labels = WindowMaterial::ALL.map(WindowMaterial::label);
-                    material_changed = segmented(ui, p, &labels, &mut material, true);
-                },
-            );
+            card.row(ui, "Window style", style_hint, 264.0, |ui| {
+                let labels = WindowMaterial::ALL.map(WindowMaterial::label);
+                material_changed = segmented(ui, p, &labels, &mut material, see_through);
+            });
+            card.row(ui, "Power saving", power_hint, 40.0, |ui| {
+                if toggle_switch(ui, p, &mut power_saving, power_usable).changed() {
+                    self.save_general(|general| general.power_saving = power_saving);
+                }
+            });
         });
         if theme_changed {
             self.save_general_theme([ThemePreference::Dark, ThemePreference::Light][theme_choice]);
