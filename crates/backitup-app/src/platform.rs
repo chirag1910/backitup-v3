@@ -72,10 +72,16 @@ fn apply_dwm_material(hwnd: isize, material: WindowMaterial, dark: bool) -> bool
     let _ = set(hwnd, 33, 2);
 
     const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
+    const DWMSBT_NONE: u32 = 1;
     const DWMSBT_MAINWINDOW: u32 = 2;
     const DWMSBT_TRANSIENTWINDOW: u32 = 3;
 
     let backdrop = match material {
+        // No backdrop to show: the app paints the whole window itself.
+        WindowMaterial::Solid => {
+            let _ = set(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_NONE);
+            return false;
+        }
         WindowMaterial::Mica => DWMSBT_MAINWINDOW,
         WindowMaterial::Acrylic | WindowMaterial::Glass => DWMSBT_TRANSIENTWINDOW,
     };

@@ -128,24 +128,27 @@ pub enum ThemePreference {
 #[serde(rename_all = "kebab-case")]
 pub enum WindowMaterial {
     /// Windows 11 Mica: the desktop wallpaper, softly tinted. Settings saved
-    /// by earlier versions as `solid` or `mica-alt` load as this.
+    /// by earlier versions as `mica-alt` load as this.
     #[default]
-    #[serde(alias = "solid", alias = "mica-alt")]
+    #[serde(alias = "mica-alt")]
     Mica,
     /// Windows 11 Acrylic: a tinted blur of whatever is behind the window.
     Acrylic,
     /// The same blur with a much thinner tint, so more shows through.
     Glass,
+    /// An opaque window.
+    Solid,
 }
 
 impl WindowMaterial {
-    pub const ALL: [Self; 3] = [Self::Acrylic, Self::Mica, Self::Glass];
+    pub const ALL: [Self; 4] = [Self::Acrylic, Self::Mica, Self::Glass, Self::Solid];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Mica => "Mica",
             Self::Acrylic => "Acrylic",
             Self::Glass => "Glass",
+            Self::Solid => "Solid",
         }
     }
 }
@@ -656,7 +659,7 @@ mod tests {
         config.upload.keep.clear();
         assert_eq!(
             WindowMaterial::ALL.map(WindowMaterial::label),
-            ["Acrylic", "Mica", "Glass"]
+            ["Acrylic", "Mica", "Glass", "Solid"]
         );
         assert_eq!(
             DiskFullPolicy::ALL.map(DiskFullPolicy::label),

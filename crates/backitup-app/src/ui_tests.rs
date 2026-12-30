@@ -364,6 +364,7 @@ fn theme_window_style_and_notifications_are_saved() {
         ("Acrylic", WindowMaterial::Acrylic),
         ("Glass", WindowMaterial::Glass),
         ("Mica", WindowMaterial::Mica),
+        ("Solid", WindowMaterial::Solid),
     ] {
         h.click(label);
         assert_eq!(h.config().general.window_material, material);

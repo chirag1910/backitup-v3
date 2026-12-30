@@ -475,6 +475,7 @@ enum MaterialArg {
     #[value(alias = "mica-alt")]
     Mica,
     Glass,
+    Solid,
 }
 
 impl From<MaterialArg> for WindowMaterial {
@@ -483,6 +484,7 @@ impl From<MaterialArg> for WindowMaterial {
             MaterialArg::Acrylic => Self::Acrylic,
             MaterialArg::Mica => Self::Mica,
             MaterialArg::Glass => Self::Glass,
+            MaterialArg::Solid => Self::Solid,
         }
     }
 }

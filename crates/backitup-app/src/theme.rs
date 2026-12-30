@@ -83,7 +83,7 @@ impl Palette {
         // text look the same in all three. `None` means Windows offers no
         // backdrop, so the window stays opaque.
         let (bg, panel) = match (palette.is_dark, material) {
-            (_, None) => (palette.bg, palette.panel),
+            (_, None | Some(WindowMaterial::Solid)) => (palette.bg, palette.panel),
             (true, Some(WindowMaterial::Mica)) => (rgba(32, 32, 32, 102), rgba(20, 20, 20, 115)),
             (true, Some(WindowMaterial::Acrylic)) => (rgba(32, 32, 32, 140), rgba(20, 20, 20, 130)),
             (true, Some(WindowMaterial::Glass)) => (rgba(32, 32, 32, 36), rgba(20, 20, 20, 50)),

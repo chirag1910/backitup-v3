@@ -2246,7 +2246,10 @@ impl eframe::App for BackitupApp {
                 ))
             .then_some(requested_material);
             // Tests have no real window to ask.
-            self.style_refused = !cfg!(test) && !self.solid && self.effective_material.is_none();
+            self.style_refused = !cfg!(test)
+                && !self.solid
+                && requested_material != WindowMaterial::Solid
+                && self.effective_material.is_none();
             self.applied_material_request = Some(requested_material);
         }
         let palette = self.palette();
