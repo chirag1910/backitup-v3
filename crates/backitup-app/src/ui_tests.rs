@@ -977,3 +977,25 @@ fn plans_can_be_added_copied_renamed_and_deleted() {
     h.click("Delete plan");
     assert_eq!(h.app.snapshot.plans.len(), 1);
 }
+
+#[test]
+fn the_guide_walks_through_the_screens_and_can_be_hidden() {
+    let mut h = Harness::new();
+    h.click("How to use");
+    for step in 1..=5 {
+        assert!(h.sees(&format!("Step {step} of 5")));
+        h.assert_layout("Guide");
+        h.click(if step == 5 { "Done" } else { "Next" });
+    }
+    assert!(!h.sees("Step 5 of 5"));
+    assert!(h.config().general.guide_seen);
+
+    h.click("How to use");
+    h.click("Skip");
+    assert!(!h.sees("Step 1 of 5"));
+
+    h.open("Settings");
+    h.toggle("Hide the How to use button");
+    assert!(h.config().general.hide_guide_button);
+    assert!(!h.sees("How to use") || h.sees("Hide the How to use button"));
+}

@@ -247,6 +247,8 @@ pub struct BackitupApp {
     directx: bool,
     /// The window cannot show the desktop through.
     pub(crate) solid: bool,
+    /// The step of the guide on screen.
+    guide_step: Option<usize>,
     /// The plan being renamed, and the name typed so far.
     renaming_plan: Option<(i64, String)>,
     /// Scheduled backups waiting for the running one to end.
@@ -399,6 +401,7 @@ impl BackitupApp {
             started_graphics: Default::default(),
             due_plans: VecDeque::new(),
             renaming_plan: None,
+            guide_step: None,
             style_refused: false,
             sidebar_collapsed: false,
             backup_draft,
@@ -464,6 +467,11 @@ impl BackitupApp {
         app.load_history(0);
         app.load_connector_draft();
         app.started_graphics = app.snapshot.config.general.graphics;
+        // For a first run only; someone with files chosen knows the way.
+        if !cfg!(test) && !app.snapshot.config.general.guide_seen && app.snapshot.sources.is_empty()
+        {
+            app.start_guide();
+        }
         app.sync_schedule_draft();
         // Tests must not put icons in the real notification area.
         if !cfg!(test) {
@@ -1305,6 +1313,7 @@ impl BackitupApp {
     /// Start hidden in the tray for the scheduled backup.
     pub(crate) fn start_in_background(&mut self, failed: Arc<AtomicBool>) {
         self.background = true;
+        self.guide_step = None;
         self.scheduled_failed = failed;
         self.want_shown = Some(false);
         self.told_about_tray = true;
@@ -2306,6 +2315,7 @@ impl eframe::App for BackitupApp {
             .show(ctx, |ui| self.window(ui, &palette, ctx));
         self.show_job(ctx, &palette);
         self.autosave(ctx);
+        self.show_guide(ctx, &palette);
         self.show_toasts(ctx, &palette);
         self.show_confirm(ctx, &palette);
         // Keep tray/menu/request polling alive while the main window is hidden
@@ -2533,6 +2543,8 @@ fn open_folder(path: &Path) -> std::io::Result<()> {
 
 #[path = "exclusions.rs"]
 mod exclusions;
+#[path = "guide.rs"]
+mod guide;
 #[path = "plans.rs"]
 mod plans;
 #[path = "probe.rs"]

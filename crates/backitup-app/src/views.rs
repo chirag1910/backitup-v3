@@ -310,13 +310,60 @@ impl BackitupApp {
             Page::Settings,
             open,
         );
+        let mut above = area.bottom() - 8.0 - 2.0 * CONTROL - 8.0;
+        if !self.snapshot.config.general.hide_guide_button {
+            self.guide_button(ui, p, slot(above), open);
+            above -= CONTROL + 8.0;
+        }
         if self.update_available() {
-            let rect = slot(area.bottom() - 8.0 - 2.0 * CONTROL - 8.0);
+            let rect = slot(above);
             self.update_pill(ui, p, rect, open);
         }
     }
 
+    /// Replays the first-run guide.
+    fn guide_button(&mut self, ui: &mut Ui, p: &Palette, rect: Rect, open: f32) {
+        let response = ui
+            .interact(rect, Id::new("backitup-guide-button"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let hover = ui
+            .ctx()
+            .animate_bool_with_time(response.id, response.hovered(), 0.14);
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(6),
+            lerp_color(Color32::TRANSPARENT, p.surface_hover, hover),
+        );
+        paint_icon(
+            ui.painter(),
+            Icon::Info,
+            Rect::from_center_size(
+                egui::pos2(rect.left() + 20.0, rect.center().y),
+                Vec2::splat(16.0),
+            ),
+            p.text_muted,
+        );
+        if open > 0.0 {
+            let mut painter = ui.painter().with_clip_rect(rect);
+            painter.multiply_opacity(open);
+            painter.text(
+                egui::pos2(rect.left() + 40.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                "How to use",
+                theme::medium(13.0),
+                p.text_muted,
+            );
+        }
+        if response.clicked() {
+            self.start_guide();
+        }
+        if open < 0.5 {
+            response.on_hover_text("How to use");
+        }
+    }
+
     /// A filled button above Settings while an update waits.
+
     fn update_pill(&mut self, ui: &mut Ui, p: &Palette, rect: Rect, open: f32) {
         let response = ui
             .interact(rect, Id::new("backitup-update"), Sense::click())
@@ -381,6 +428,18 @@ impl BackitupApp {
                 ),
                 CornerRadius::same(2),
                 p.accent,
+            );
+        }
+        // The guide points at the screen it is talking about.
+        if self
+            .guide_step
+            .is_some_and(|step| guide::STEPS[step].0 == page)
+        {
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(6),
+                Stroke::new(1.0_f32, p.accent),
+                egui::StrokeKind::Inside,
             );
         }
         let color = if selected { p.accent } else { p.text_muted };
@@ -2518,7 +2577,19 @@ impl BackitupApp {
         let mut notify = self.snapshot.config.general.allow_notifications;
         let mut close = self.snapshot.config.general.close_after_archive_task;
         let mut startup_check = self.snapshot.config.general.check_updates;
+        let mut hide_guide = self.snapshot.config.general.hide_guide_button;
         section(ui, p, "General", |ui, card| {
+            card.row(
+                ui,
+                "Hide the How to use button",
+                "Takes the guide out of the sidebar.",
+                40.0,
+                |ui| {
+                    if toggle_switch(ui, p, &mut hide_guide, true).changed() {
+                        self.save_general(|general| general.hide_guide_button = hide_guide);
+                    }
+                },
+            );
             card.row(
                 ui,
                 "Show notifications",

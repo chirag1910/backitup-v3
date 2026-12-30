@@ -269,6 +269,10 @@ pub struct GeneralConfig {
     pub close_after_archive_task: bool,
     /// Which of the two to try first. The other is the fallback.
     pub graphics: GraphicsApi,
+    /// The first-run guide has been finished or skipped.
+    pub guide_seen: bool,
+    /// Take the button that replays the guide out of the sidebar.
+    pub hide_guide_button: bool,
     /// Look for a newer release when the app starts.
     pub check_updates: bool,
     /// GitHub `owner/name` that publishes releases. Empty uses the repository
@@ -284,6 +288,8 @@ impl Default for GeneralConfig {
             allow_notifications: true,
             close_after_archive_task: false,
             graphics: GraphicsApi::OpenGl,
+            guide_seen: false,
+            hide_guide_button: false,
             check_updates: true,
             update_repo: String::new(),
         }
