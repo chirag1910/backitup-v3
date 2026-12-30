@@ -210,7 +210,11 @@ impl BackitupApp {
         match choice {
             None => {}
             Some(Choice::Open(0)) => {
-                let name = format!("Plan {}", plans.len() + 1);
+                // The first number not already in use, so no two look alike.
+                let name = (plans.len() + 1..)
+                    .map(|number| format!("Plan {number}"))
+                    .find(|name| plans.iter().all(|plan| plan.name != *name))
+                    .unwrap_or_default();
                 self.add_plan(&name, None);
             }
             Some(Choice::Open(id)) => self.select_plan(id),
