@@ -101,14 +101,17 @@ fn full_backup_auto_upload_history_and_restore_workflow() {
     assert_eq!(outcome.total_files, 2);
     assert_eq!(outcome.backed_up_files, 2);
     assert_eq!(outcome.preload.hit_files, 2);
-    assert!(outcome.archive_path.ends_with("Service Test.tar.zst"));
+    assert_eq!(
+        outcome.archive_path,
+        dated(&output, "Service Test", "tar.zst")
+    );
     let transfer = &result.transfers[0];
     assert_eq!(transfer.status, RunStatus::Success);
     assert_eq!(transfer.connector_id, "local-folder");
-    assert!(cloud.join("Cloud Copy.tar.zst").is_file());
+    assert!(dated(&cloud, "Cloud Copy", "tar.zst").is_file());
     assert_eq!(
-        fs::read(cloud.join("Cloud Copy.tar.zst")).unwrap(),
-        fs::read(output.join("Service Test.tar.zst")).unwrap()
+        fs::read(dated(&cloud, "Cloud Copy", "tar.zst")).unwrap(),
+        fs::read(dated(&output, "Service Test", "tar.zst")).unwrap()
     );
     let collected = events(&rx);
     assert!(collected
@@ -166,14 +169,14 @@ fn full_backup_auto_upload_history_and_restore_workflow() {
     assert!(snapshot.db_path.is_file());
 
     let info = svc
-        .inspect_archive(output.join("Service Test.tar.zst"))
+        .inspect_archive(dated(&output, "Service Test", "tar.zst"))
         .unwrap();
     assert_eq!(info.files, 2);
     assert!(info.total_uncompressed_bytes > 4000);
     let (tx, rx) = mpsc::channel();
     let report = svc
         .verify_archive(
-            output.join("Service Test.tar.zst"),
+            dated(&output, "Service Test", "tar.zst"),
             &tx,
             Arc::new(JobControl::new()),
         )
@@ -188,7 +191,7 @@ fn full_backup_auto_upload_history_and_restore_workflow() {
     let (tx, rx) = mpsc::channel();
     let extracted = svc
         .extract_archive(
-            output.join("Service Test.tar.zst"),
+            dated(&output, "Service Test", "tar.zst"),
             &restore,
             false,
             &tx,
@@ -632,7 +635,11 @@ fn encrypted_archive_round_trip_requires_the_right_password() {
     assert_eq!(result.status, RunStatus::Success);
     assert!(result.warnings.is_empty());
     let outcome = result.outcome.as_ref().unwrap();
-    assert!(outcome.archive_path.ends_with("Encrypted Test.zip.age"));
+    let name = outcome.archive_path.file_name().unwrap().to_string_lossy();
+    assert!(
+        name.starts_with("Encrypted Test 20") && name.ends_with(".zip.age"),
+        "{name}"
+    );
     let archive = outcome.archive_path.clone();
     assert!(archive.is_file());
     let ciphertext = fs::read(&archive).unwrap();
@@ -649,7 +656,11 @@ fn encrypted_archive_round_trip_requires_the_right_password() {
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
         .collect();
-    assert_eq!(entries, vec!["Encrypted Test.zip.age".to_string()]);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        output.join(&entries[0]),
+        dated(&output, "Encrypted Test", "zip.age")
+    );
     assert!(!dir.path().join("plain.zip").exists());
 
     let encrypted_size = ciphertext.len() as u64;
@@ -757,9 +768,20 @@ fn timestamped_snapshots_are_pruned_to_the_configured_count() {
         !config.archive_path().exists(),
         "multi-snapshot mode must not use the fixed overwrite path"
     );
+
+    // Lowered to one: the next backup removes the dated files.
+    config.backup.keep_snapshots = 1;
+    svc.save_config(&config).unwrap();
+    let (tx, _rx) = mpsc::channel();
+    svc.run_backup(&tx, None).unwrap();
+    let left: Vec<_> = fs::read_dir(&output)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(left, vec![dated(&output, "Snapshot Test", "zip")]);
     assert_eq!(
         svc.list_backups(10, HistoryFilter::Success).unwrap().len(),
-        4
+        5
     );
 
     config.backup.keep_snapshots = 2;
@@ -773,7 +795,6 @@ fn timestamped_snapshots_are_pruned_to_the_configured_count() {
         .collect();
     assert_eq!(remaining.len(), 2);
     assert!(fifth.archive_path.unwrap().is_file());
-    assert!(!paths[1].exists(), "reducing keep must prune oldest first");
     for path in &remaining {
         svc.inspect_archive(path).unwrap();
     }
@@ -807,4 +828,49 @@ fn one_failing_destination_does_not_stop_the_others() {
         .transfers
         .iter()
         .any(|copy| copy.connector_id == "local-folder" && copy.status == RunStatus::Success));
+}
+
+/// The newest "`stem` date-time.`ext`" file in `dir`.
+fn dated(dir: &std::path::Path, stem: &str, ext: &str) -> std::path::PathBuf {
+    let mut found: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_string_lossy();
+            name.starts_with(&format!("{stem} 20")) && name.ends_with(&format!(".{ext}"))
+        })
+        .collect();
+    found.sort();
+    found
+        .pop()
+        .unwrap_or_else(|| dir.join(format!("{stem} (missing).{ext}")))
+}
+
+#[test]
+fn cleared_history_is_still_counted_when_old_backups_are_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (svc, source, output, _cloud) = fixture(dir.path());
+    configure_plan(&svc, &output);
+    let mut config = svc.load_config().unwrap();
+    config.backup.archive_name = "Kept".into();
+    config.backup.format = ArchiveFormat::Zip;
+    config.backup.keep_snapshots = 3;
+    config.upload.auto_upload = false;
+    svc.save_config(&config).unwrap();
+    svc.add_source(&source.to_string_lossy()).unwrap();
+    let run = || {
+        let (tx, _rx) = mpsc::channel();
+        let result = svc.run_backup(&tx, None).unwrap();
+        assert_eq!(result.status, RunStatus::Success);
+    };
+    run();
+    run();
+    svc.clear_history().unwrap();
+    assert!(svc.list_backups(10, HistoryFilter::All).unwrap().is_empty());
+
+    config.backup.keep_snapshots = 1;
+    svc.save_config(&config).unwrap();
+    run();
+    assert_eq!(fs::read_dir(&output).unwrap().count(), 1);
+    assert_eq!(svc.list_backups(10, HistoryFilter::All).unwrap().len(), 1);
 }

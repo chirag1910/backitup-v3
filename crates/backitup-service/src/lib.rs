@@ -623,8 +623,11 @@ impl AppService {
         } else {
             None
         };
-        let archive_path = target_archive_path(config);
-        let snapshot_candidates = if config.backup.on_disk_full == DiskFullPolicy::DeleteOldest {
+        let archive_path = next_snapshot_path(config, &Local::now());
+        // With one kept, the oldest is also the only one: never delete it early.
+        let snapshot_candidates = if config.backup.on_disk_full == DiskFullPolicy::DeleteOldest
+            && config.backup.keep_snapshots > 1
+        {
             snapshot_history_oldest_first(&store, config, Some(&archive_path))?
         } else {
             Vec::new()
@@ -1227,14 +1230,6 @@ fn reject_save_folder(config: &AppConfig, folder: &Path) -> Result<()> {
     Ok(())
 }
 
-fn target_archive_path(config: &AppConfig) -> PathBuf {
-    if config.backup.keep_snapshots <= 1 {
-        config.archive_path()
-    } else {
-        next_snapshot_path(config, &Local::now())
-    }
-}
-
 fn next_snapshot_path(config: &AppConfig, now: &DateTime<Local>) -> PathBuf {
     let stem = config.archive_stem();
     let extension = config.archive_extension();
@@ -1273,7 +1268,13 @@ fn is_managed_snapshot(config: &AppConfig, path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
     };
+    // The undated name is what older versions wrote when one backup was kept.
     backitup_core::version_stamp(name, &config.archive_stem()).is_some()
+        || config
+            .archive_path()
+            .file_name()
+            .and_then(|fixed| fixed.to_str())
+            .is_some_and(|fixed| fixed.eq_ignore_ascii_case(name))
 }
 
 /// Existing managed snapshots for the current archive base, oldest first.
@@ -1286,11 +1287,7 @@ fn snapshot_history_oldest_first(
     let excluded = exclude.map(path_key);
     let mut seen = HashSet::new();
     let mut snapshots = Vec::new();
-    for run in store.list_backups(10_000, HistoryFilter::Success)? {
-        let Some(raw) = run.archive_path.as_deref() else {
-            continue;
-        };
-        let path = PathBuf::from(raw);
+    for path in store.archive_paths()? {
         if !path.is_file() || !is_managed_snapshot(config, &path) {
             continue;
         }
@@ -1335,7 +1332,8 @@ fn prune_snapshots(
     Ok(())
 }
 
-fn latest_local_archive(config: &AppConfig) -> Option<PathBuf> {
+/// The newest backup file in the save folder.
+pub fn latest_local_archive(config: &AppConfig) -> Option<PathBuf> {
     let mut candidates = Vec::new();
     let fixed = config.archive_path();
     if fixed.is_file() {
@@ -1619,10 +1617,16 @@ fn remote_file_name_for_source(config: &AppConfig, source: &Path) -> Result<Stri
         config.backup.format.extension()
     };
     // Kept versions need their own names, or each copy overwrites the last.
-    let version = (config.backup.keep_snapshots > 1)
-        .then(|| source.file_name()?.to_str())
-        .flatten()
-        .and_then(|name| backitup_core::version_stamp(name, &config.archive_stem()));
+    // Every copy is dated. A file without a date gets the time it was written.
+    let version = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| backitup_core::version_stamp(name, &config.archive_stem()))
+        .or_else(|| {
+            let written = fs::metadata(source).ok()?.modified().ok()?;
+            let local: DateTime<Local> = written.into();
+            Some(local.format("%Y%m%d-%H%M%S").to_string())
+        });
     let base = match version {
         Some(stamp) => format!("{base} {stamp}"),
         None => base,
@@ -1671,7 +1675,7 @@ mod retention_tests {
     use std::sync::mpsc;
 
     #[test]
-    fn kept_versions_are_copied_under_their_own_names() {
+    fn copies_are_named_after_their_backup() {
         let mut config = AppConfig::default();
         config.upload.remote_name = "Cloud".into();
         let source = config
@@ -1679,7 +1683,6 @@ mod retention_tests {
             .save_location
             .join(format!("{} 20261228-142910.zip", config.archive_stem()));
         let name = |config: &AppConfig| remote_file_name_for_source(config, &source).unwrap();
-        assert_eq!(name(&config), "Cloud.zip");
         config.backup.keep_snapshots = 3;
         assert_eq!(name(&config), "Cloud 20261228-142910.zip");
     }
@@ -1775,8 +1778,13 @@ mod retention_tests {
                 "{name}"
             );
         }
+        // What older versions wrote when one backup was kept.
+        assert!(is_managed_snapshot(
+            &config,
+            &dir.path().join("Nightly backup.zip")
+        ));
         for name in [
-            "Nightly backup.zip",
+            "Nightly backup notes.zip",
             "Nightly backup notes 20261227-170102.zip",
             "Other 20261227-170102.zip",
             "Nightly backup bad-timestamp.zip",

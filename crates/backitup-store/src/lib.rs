@@ -303,6 +303,15 @@ impl Store {
             )?;
             tx.commit()?;
         }
+        if found < 3 {
+            // Cleared from History, but still a backup the app may remove later.
+            let tx = self.conn.transaction()?;
+            tx.execute_batch(
+                "ALTER TABLE backup_runs ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0;
+                 PRAGMA user_version = 3;",
+            )?;
+            tx.commit()?;
+        }
         Ok(())
     }
 
@@ -575,6 +584,21 @@ impl Store {
         Ok(())
     }
 
+    /// Backup files the app has made, newest first, cleared history included.
+    pub fn archive_paths(&self) -> Result<Vec<PathBuf>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT archive_path FROM backup_runs
+             WHERE status = 'success' AND archive_path IS NOT NULL
+             ORDER BY started_at DESC, id DESC",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        Ok(rows
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .into_iter()
+            .map(PathBuf::from)
+            .collect())
+    }
+
     pub fn list_backups(&self, limit: usize, filter: HistoryFilter) -> Result<Vec<BackupRun>> {
         self.list_backups_from(0, limit, filter)
     }
@@ -624,7 +648,31 @@ impl Store {
     pub fn clear_backup_history(&self) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM transfers", [])?;
-        tx.execute("DELETE FROM backup_runs", [])?;
+        // Runs whose backup file is still there are only hidden, so that the
+        // number of backups kept still counts them.
+        let present: Vec<i64> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, archive_path FROM backup_runs
+                 WHERE status = 'success' AND archive_path IS NOT NULL",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+                .into_iter()
+                .filter(|(_, path)| Path::new(path).is_file())
+                .map(|(id, _)| id)
+                .collect()
+        };
+        tx.execute("UPDATE backup_runs SET hidden = 1", [])?;
+        for id in &present {
+            tx.execute(
+                "UPDATE backup_runs SET hidden = 2, skipped_json = '[]' WHERE id = ?1",
+                params![id],
+            )?;
+        }
+        tx.execute("DELETE FROM backup_runs WHERE hidden = 1", [])?;
+        tx.execute("UPDATE backup_runs SET hidden = 1 WHERE hidden = 2", [])?;
         tx.commit()?;
         Ok(())
     }
@@ -729,9 +777,11 @@ impl Store {
 
 fn run_clause(filter: HistoryFilter) -> &'static str {
     match filter {
-        HistoryFilter::All => "",
-        HistoryFilter::Success => "WHERE status = 'success'",
-        HistoryFilter::Failed => "WHERE status IN ('failed', 'cancelled', 'interrupted')",
+        HistoryFilter::All => "WHERE hidden = 0",
+        HistoryFilter::Success => "WHERE hidden = 0 AND status = 'success'",
+        HistoryFilter::Failed => {
+            "WHERE hidden = 0 AND status IN ('failed', 'cancelled', 'interrupted')"
+        }
     }
 }
 
@@ -804,7 +854,9 @@ mod tests {
             store
                 .conn
                 .execute_batch(
-                    "ALTER TABLE transfers DROP COLUMN account; PRAGMA user_version = 1;",
+                    "ALTER TABLE transfers DROP COLUMN account;
+                     ALTER TABLE backup_runs DROP COLUMN hidden;
+                     PRAGMA user_version = 1;",
                 )
                 .unwrap();
         }

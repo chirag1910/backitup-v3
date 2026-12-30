@@ -170,9 +170,9 @@ fn cli_is_a_complete_backup_control_surface() {
     assert_eq!(backup["outcome"]["preload"]["hit_files"], 2);
     assert_eq!(backup["transfers"][0]["status"], "success");
     assert!(backup["upload_error"].is_null());
-    let archive = output.join("CLI Backup.tar.zst");
+    let archive = dated(&output, "CLI Backup", "tar.zst");
     assert!(archive.is_file());
-    assert!(cloud.join("CLI Cloud.tar.zst").is_file());
+    assert!(dated(&cloud, "CLI Cloud", "tar.zst").is_file());
     assert_eq!(backup["outcome"]["format"], "TarZst");
 
     // One-off overrides are not persisted and do not auto-upload.
@@ -196,7 +196,7 @@ fn cli_is_a_complete_backup_control_surface() {
     assert_eq!(override_backup["status"], "success");
     assert_eq!(override_backup["outcome"]["format"], "Zip");
     assert!(override_backup["transfers"][0].is_null());
-    let override_archive = override_output.join("Override.zip");
+    let override_archive = dated(&override_output, "Override", "zip");
     assert!(override_archive.is_file());
     let unchanged = run_json(&data_args(root, &["settings", "show"]));
     assert_eq!(unchanged["backup"]["format"], "tar-zst");
@@ -295,8 +295,12 @@ fn cli_is_a_complete_backup_control_surface() {
     // Manual upload of the latest archive (the override .zip) uses an honest .zip extension.
     let manual = run_json(&data_args(root, &["upload", "--connector", "local-folder"]));
     assert_eq!(manual["status"], "success");
-    assert_eq!(manual["transfer"]["remote_name"], "CLI Cloud.zip");
-    assert!(cloud.join("CLI Cloud.zip").is_file());
+    let name = manual["transfer"]["remote_name"].as_str().unwrap();
+    assert!(
+        name.starts_with("CLI Cloud 20") && name.ends_with(".zip"),
+        "{name}"
+    );
+    assert!(cloud.join(name).is_file());
     // Disabled connectors reject uploads.
     let disabled = run_json(&data_args(root, &["connectors", "disable", "local-folder"]));
     assert_eq!(disabled["enabled"], false);
@@ -422,11 +426,11 @@ fn cli_reports_errors_and_human_output() {
     expect_failure(&data_args(root, &["excludes", "clear"]));
     expect_failure(&data_args(root, &["connectors", "show", "nope"]));
     expect_failure(&data_args(root, &["connectors", "connect", "nope"]));
-    expect_failure(&data_args(root, &["connectors", "connect", "onedrive"]));
+    expect_failure(&data_args(root, &["connectors", "connect", "dropbox"]));
     expect_failure(&data_args(root, &["connectors", "connect", "local-folder"]));
     expect_failure(&data_args(root, &["connectors", "test", "local-folder"]));
     expect_failure(&data_args(root, &["connectors", "enable", "local-folder"]));
-    expect_failure(&data_args(root, &["connectors", "disconnect", "onedrive"]));
+    expect_failure(&data_args(root, &["connectors", "disconnect", "dropbox"]));
     expect_failure(&data_args(root, &["history", "--clear"]));
     expect_failure(&data_args(
         root,
@@ -516,7 +520,7 @@ fn cli_reports_errors_and_human_output() {
     let stdout = String::from_utf8_lossy(&backup.stdout);
     assert!(stdout.contains("Backup completed successfully"));
     assert!(stdout.contains("Archive size"));
-    let archive = root.join("out").join("Human Backup.zip");
+    let archive = dated(&root.join("out"), "Human Backup", "zip");
     let verify = human(&["verify", &archive.to_string_lossy()]);
     assert!(verify.status.success());
     assert!(String::from_utf8_lossy(&verify.stdout).contains("Archive verified successfully"));
@@ -594,4 +598,20 @@ fn settings_import_can_be_json_without_pretty_output_and_bad_schedule_is_rejecte
     assert_eq!(imported["backup"]["archive_name"], "Imported");
     let shown = run_json(&data_args(root, &["settings", "show"]));
     assert_eq!(shown["backup"]["archive_name"], "Imported");
+}
+
+/// The newest "`stem` date-time.`ext`" file in `dir`.
+fn dated(dir: &std::path::Path, stem: &str, ext: &str) -> std::path::PathBuf {
+    let mut found: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_string_lossy();
+            name.starts_with(&format!("{stem} 20")) && name.ends_with(&format!(".{ext}"))
+        })
+        .collect();
+    found.sort();
+    found
+        .pop()
+        .unwrap_or_else(|| dir.join(format!("{stem} (missing).{ext}")))
 }

@@ -943,5 +943,6 @@ fn drive_prune_deletes_only_the_oldest_dated_copies() {
         .filter(|request| request.method == "DELETE")
         .map(|request| request.path().to_string())
         .collect();
-    assert_eq!(deleted, ["/drive/v3/files/old"]);
+    // The undated copy from an older version counts as the oldest.
+    assert_eq!(deleted, ["/drive/v3/files/old", "/drive/v3/files/plain"]);
 }

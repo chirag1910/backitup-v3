@@ -1216,7 +1216,7 @@ fn cmd_status(service: &AppService, cli: &Cli) -> CliResult<u8> {
     let backup = &snapshot.config.backup;
     println!(
         "  Archive:        {} ({}, {}, compression {})",
-        snapshot.config.archive_path().display(),
+        dated_name(&snapshot.config),
         backup.format.label(),
         backup.archive_name,
         backup.compression.label()
@@ -1833,7 +1833,7 @@ fn cmd_settings(service: &AppService, cli: &Cli, command: SettingsCmd) -> CliRes
                 println!("Settings saved.");
                 println!(
                     "  Archive: {} ({}, compression {})",
-                    config.archive_path().display(),
+                    dated_name(&config),
                     config.backup.format.label(),
                     config.backup.compression.label()
                 );
@@ -2431,4 +2431,18 @@ fn cmd_schedule(service: &AppService, cli: &Cli, command: ScheduleCmd) -> CliRes
         }
     }
     Ok(0)
+}
+
+/// Where backups go, with the date and time shown as placeholders.
+fn dated_name(config: &AppConfig) -> String {
+    config
+        .backup
+        .save_location
+        .join(format!(
+            "{} YYYYMMDD-HHMMSS.{}",
+            config.archive_stem(),
+            config.archive_extension()
+        ))
+        .display()
+        .to_string()
 }

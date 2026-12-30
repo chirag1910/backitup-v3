@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 pub const APP_NAME: &str = "BackItUp";
 pub const DEFAULT_ARCHIVE_NAME: &str = "BackItUp Backup";
 pub const DATABASE_FILE: &str = "backitup.db";
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 /// Upper bound for retained snapshots per archive name. One means the
 /// historical single-file overwrite behaviour.
 pub const MAX_KEEP_SNAPSHOTS: u32 = 1000;

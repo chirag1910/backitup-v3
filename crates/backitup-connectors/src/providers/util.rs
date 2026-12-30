@@ -19,6 +19,10 @@ pub(crate) fn expired_versions<T>(
         .into_iter()
         .filter(|(name, _)| !name.eq_ignore_ascii_case(current))
         .filter_map(|(name, file)| {
+            // Written by older versions with one copy kept: the oldest.
+            if is_undated(&name, base) {
+                return Some(((String::new(), 0), file));
+            }
             let stamp = backitup_core::version_stamp(&name, base)?;
             let (time, again) = stamp.split_at(15);
             let again = again.trim_start_matches('-').parse().unwrap_or(1);
@@ -32,6 +36,22 @@ pub(crate) fn expired_versions<T>(
         .skip(others)
         .map(|(_, file)| file)
         .collect()
+}
+
+/// `name` is the archive called `base`, with no date.
+fn is_undated(name: &str, base: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let base = base.to_ascii_lowercase();
+    [
+        ".zip",
+        ".zip.age",
+        ".tar.zst",
+        ".tar.zst.age",
+        ".tar.zstd",
+        ".tar.zstd.age",
+    ]
+    .iter()
+    .any(|suffix| lower.strip_suffix(suffix) == Some(base.as_str()))
 }
 
 #[cfg(test)]
@@ -54,7 +74,11 @@ mod tests {
         let files = names.map(|name| (name.to_string(), name));
         assert_eq!(
             expired_versions(files, "cloud", "Cloud 20261228-090000.zip", 3),
-            ["Cloud 20261226-090000.zip", "Cloud 20261224-090000.zip"]
+            [
+                "Cloud 20261226-090000.zip",
+                "Cloud 20261224-090000.zip",
+                "Cloud.zip"
+            ]
         );
     }
 }
