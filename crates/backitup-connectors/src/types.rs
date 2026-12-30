@@ -84,7 +84,7 @@ impl AuthEvent {
     pub fn message(&self) -> &'static str {
         match self {
             Self::OpeningBrowser => "Opening your browser…",
-            Self::WaitingForCallback => "Waiting for Google sign-in to finish…",
+            Self::WaitingForCallback => "Waiting for you to sign in…",
             Self::ExchangingCode => "Securing your BackItUp connection…",
             Self::Completed => "Connected.",
         }

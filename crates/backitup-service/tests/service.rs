@@ -158,7 +158,7 @@ fn full_backup_auto_upload_history_and_restore_workflow() {
     let planned = snapshot
         .connectors
         .iter()
-        .find(|view| view.descriptor.id == "onedrive")
+        .find(|view| view.descriptor.id == "dropbox")
         .unwrap();
     assert!(!planned.descriptor.available);
     assert!(planned.status.detail.contains("Planned"));
@@ -307,7 +307,7 @@ fn auto_upload_without_selected_connector_is_reported_without_failing_backup() {
         .unwrap()
         .contains("Configure"));
     // Auto-upload pointing to a planned connector.
-    config.upload.connector_ids = vec!["onedrive".into()];
+    config.upload.connector_ids = vec!["dropbox".into()];
     svc.save_config(&config).unwrap();
     let result = svc.run_backup(&tx, None).unwrap();
     assert!(result
@@ -405,7 +405,7 @@ fn connector_management_validation_and_disconnect() {
         Err(ServiceError::NotFound(_))
     ));
     assert!(matches!(
-        svc.connect_connector("onedrive", &json!({}), &tx),
+        svc.connect_connector("dropbox", &json!({}), &tx),
         Err(ServiceError::NotFound(_))
     ));
     assert!(matches!(
@@ -425,7 +425,7 @@ fn connector_management_validation_and_disconnect() {
         Err(ServiceError::Config(_))
     ));
     assert!(matches!(
-        svc.disconnect_connector("onedrive"),
+        svc.disconnect_connector("dropbox"),
         Err(ServiceError::NotFound(_))
     ));
     let cloud = dir.path().join("cloud");

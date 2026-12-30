@@ -55,6 +55,14 @@ Before others use it, set the consent screen to "In production". In "Testing", o
 
 Without a key, the Destinations page offers "Add key file" instead.
 
+## OneDrive
+
+OneDrive is switched off (`ONEDRIVE_ENABLED` in `crates/backitup-connectors/src/lib.rs`). To turn it on, register an app with Microsoft, then set that flag to `true`. A desktop app has no secret, only an ID.
+1. In the Azure portal, open **App registrations** and add one named `BackItUp` (the name becomes the folder under `Apps`). Allow personal and work accounts.
+2. Under **Authentication**, add the "Mobile and desktop applications" platform with the redirect URI `http://localhost`.
+3. Under **API permissions**, add the delegated Microsoft Graph permissions `Files.ReadWrite.AppFolder`, `User.Read` and `offline_access`.
+4. Put the Application (client) ID in the `BACKITUP_ONEDRIVE_CLIENT_ID` environment variable for local builds, and in a repository secret of that name for releases.
+
 ## Working on the UI
 
 ```powershell

@@ -11,6 +11,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed={ID}");
     println!("cargo:rerun-if-env-changed={SECRET}");
+    println!("cargo:rerun-if-env-changed=BACKITUP_ONEDRIVE_CLIENT_ID");
     let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../secrets/google-client.json");
     if !file.is_file() {
         return;

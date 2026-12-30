@@ -54,12 +54,14 @@ jobs:
           BACKITUP_DISABLE_NOTIFICATIONS: "1"
           BACKITUP_GOOGLE_CLIENT_ID: ${{ secrets.BACKITUP_GOOGLE_CLIENT_ID }}
           BACKITUP_GOOGLE_CLIENT_SECRET: ${{ secrets.BACKITUP_GOOGLE_CLIENT_SECRET }}
+          BACKITUP_ONEDRIVE_CLIENT_ID: ${{ secrets.BACKITUP_ONEDRIVE_CLIENT_ID }}
       - run: cargo build --release --locked -p backitup-cli
         env:
           # Makes "Connect Google Drive" one click. Without them the app asks
           # for a key file.
           BACKITUP_GOOGLE_CLIENT_ID: ${{ secrets.BACKITUP_GOOGLE_CLIENT_ID }}
           BACKITUP_GOOGLE_CLIENT_SECRET: ${{ secrets.BACKITUP_GOOGLE_CLIENT_SECRET }}
+          BACKITUP_ONEDRIVE_CLIENT_ID: ${{ secrets.BACKITUP_ONEDRIVE_CLIENT_ID }}
 
       - name: Check the exe needs no Visual C++ runtime
         shell: pwsh

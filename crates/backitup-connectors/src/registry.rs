@@ -1,6 +1,9 @@
 use crate::types::{Connector, ConnectorDescriptor, ConnectorIcon};
 use crate::vault::SecretVault;
-use crate::{ConnectorError, GoogleDriveConnector, LocalFolderConnector, DROPBOX_ID, ONEDRIVE_ID};
+use crate::{
+    ConnectorError, GoogleDriveConnector, LocalFolderConnector, OneDriveConnector, DROPBOX_ID,
+    ONEDRIVE_ENABLED, ONEDRIVE_ID,
+};
 use std::sync::Arc;
 
 struct Entry {
@@ -41,22 +44,26 @@ impl ConnectorRegistry {
     pub fn with_builtins(vault: Arc<dyn SecretVault>) -> Result<Self, ConnectorError> {
         let mut registry = Self::new();
         registry.register(Arc::new(LocalFolderConnector::new()));
-        registry.register(Arc::new(GoogleDriveConnector::new(vault)?));
+        registry.register(Arc::new(GoogleDriveConnector::new(vault.clone())?));
+        if ONEDRIVE_ENABLED {
+            registry.register(Arc::new(OneDriveConnector::new(vault)?));
+        } else {
+            registry.entries.push(Entry {
+                descriptor: ConnectorDescriptor {
+                    id: ONEDRIVE_ID,
+                    name: "OneDrive",
+                    tagline: "Not available yet.",
+                    description: "Waits for a Microsoft app registration.",
+                    icon: ConnectorIcon::OneDrive,
+                    available: false,
+                    interactive_auth: true,
+                },
+                connector: None,
+            });
+        }
         // Roadmap entries make the provider architecture visible in one place.
         // Adding a real provider means implementing Connector, registering it
         // above, and replacing its planned descriptor here.
-        registry.entries.push(Entry {
-            descriptor: ConnectorDescriptor {
-                id: ONEDRIVE_ID,
-                name: "OneDrive",
-                tagline: "Microsoft Graph app-folder uploads.",
-                description: "Planned connector. Microsoft Graph can reuse the same OAuth + upload orchestration used by Google Drive.",
-                icon: ConnectorIcon::OneDrive,
-                available: false,
-                interactive_auth: true,
-            },
-            connector: None,
-        });
         registry.entries.push(Entry {
             descriptor: ConnectorDescriptor {
                 id: DROPBOX_ID,
@@ -174,7 +181,8 @@ mod tests {
         assert!(ids.contains(&DROPBOX_ID));
         assert!(registry.get(LOCAL_FOLDER_ID).is_some());
         assert!(registry.get(GOOGLE_DRIVE_ID).is_some());
-        assert!(registry.get(ONEDRIVE_ID).is_none());
+        assert!(registry.get(ONEDRIVE_ID).is_none(), "switched off");
+        assert!(registry.get(DROPBOX_ID).is_none());
         assert!(registry.get("missing").is_none());
         assert_eq!(
             registry.available_ids(),

@@ -104,7 +104,7 @@ backitup connectors connect google-drive --credentials-file "C:\Keys\client.json
 backitup settings set --upload-connector google-drive --auto-upload true
 ```
 
-OneDrive and Dropbox are listed in the app but are not built yet.
+OneDrive and Dropbox are not available yet.
 
 ## Where data is kept
 

@@ -11,7 +11,10 @@ mod types;
 mod vault;
 
 pub use error::ConnectorError;
-pub use providers::{google_has_bundled_client, GoogleDriveConnector, LocalFolderConnector};
+pub use providers::{
+    google_has_bundled_client, onedrive_has_bundled_client, GoogleDriveConnector,
+    LocalFolderConnector, OneDriveConnector,
+};
 pub use registry::ConnectorRegistry;
 pub use types::{
     AuthEvent, CancelFlag, Connector, ConnectorDescriptor, ConnectorIcon, ConnectorStatus,
@@ -22,4 +25,7 @@ pub use vault::{KeyringVault, MemoryVault, SecretVault};
 pub const GOOGLE_DRIVE_ID: &str = "google-drive";
 pub const LOCAL_FOLDER_ID: &str = "local-folder";
 pub const ONEDRIVE_ID: &str = "onedrive";
+/// OneDrive waits for a Microsoft app registration. While this is off it is
+/// listed as not built, and the connector refuses to do anything.
+pub const ONEDRIVE_ENABLED: bool = false;
 pub const DROPBOX_ID: &str = "dropbox";
