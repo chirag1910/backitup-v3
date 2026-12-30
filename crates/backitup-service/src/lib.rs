@@ -42,6 +42,7 @@ pub fn with_archive_suffix(
     text.into()
 }
 pub use backitup_engine::{preview_exclusion, tidy_exclusion, ExclusionPreview};
+pub use backitup_engine::{SizeFolder, SizeItem, SizeReport};
 pub use error::{Result, ServiceError};
 /// Part of the history, for a list that is shown a page at a time.
 #[derive(Clone, Debug, Default)]
@@ -555,6 +556,32 @@ impl AppService {
     ) -> Result<BackupJobResult> {
         let config = self.load_config()?;
         self.run_backup_with_config(&config, events, control)
+    }
+
+    /// How big the next backup would be, folder by folder. Nothing is written.
+    pub fn measure_sources(
+        &self,
+        respect_gitignore: bool,
+        control: &JobControl,
+        on_progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<SizeReport> {
+        let config = self.load_config()?;
+        let store = self.store()?;
+        let plan = BackupPlan {
+            sources: store
+                .list_sources()?
+                .into_iter()
+                .map(PathBuf::from)
+                .collect(),
+            exclusions: store.list_exclusions()?,
+            output_path: next_snapshot_path(&config, &Local::now()),
+            format: config.backup.format,
+            compression: config.backup.compression,
+            skip_files_on_error: true,
+            respect_gitignore,
+            preload: None,
+        };
+        Ok(backitup_engine::measure(&plan, control, on_progress)?)
     }
 
     /// Run a backup using an explicit configuration, for CLI one-off overrides.
