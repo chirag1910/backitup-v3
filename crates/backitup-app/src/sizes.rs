@@ -15,6 +15,13 @@ struct Running {
     result: mpsc::Receiver<std::result::Result<SizeReport, String>>,
 }
 
+/// Counting that nobody waits for any more is stopped.
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.control.cancel();
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Sizes {
     running: Option<Running>,
@@ -40,9 +47,7 @@ impl Sizes {
     }
 
     fn start(&mut self, ctx: &Context, service: AppService, basis: Basis) {
-        if let Some(old) = self.running.take() {
-            old.control.cancel();
-        }
+        self.running = None;
         let control = Arc::new(JobControl::new());
         let files = Arc::new(AtomicU64::new(0));
         let (tx, result) = mpsc::channel();
