@@ -123,6 +123,27 @@ pub enum ThemePreference {
     Light,
 }
 
+/// What draws the window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GraphicsApi {
+    #[default]
+    OpenGl,
+    /// Draws on the built-in graphics chip where there is one.
+    DirectX,
+}
+
+impl GraphicsApi {
+    pub const ALL: [Self; 2] = [Self::OpenGl, Self::DirectX];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OpenGl => "OpenGL",
+            Self::DirectX => "DirectX",
+        }
+    }
+}
+
 /// Window backdrop materials exposed by the desktop UI.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -246,9 +267,8 @@ pub struct GeneralConfig {
     /// Open the result folder and exit after a successful compress or extract
     /// started in the app (the old "Close Zip/Unzip window" option).
     pub close_after_archive_task: bool,
-    /// Draw with DirectX on the built-in graphics chip. Window styles that
-    /// show the desktop through are not available then.
-    pub power_saving: bool,
+    /// Which of the two to try first. The other is the fallback.
+    pub graphics: GraphicsApi,
     /// Look for a newer release when the app starts.
     pub check_updates: bool,
     /// GitHub `owner/name` that publishes releases. Empty uses the repository
@@ -263,7 +283,7 @@ impl Default for GeneralConfig {
             window_material: WindowMaterial::Mica,
             allow_notifications: true,
             close_after_archive_task: false,
-            power_saving: false,
+            graphics: GraphicsApi::OpenGl,
             check_updates: true,
             update_repo: String::new(),
         }

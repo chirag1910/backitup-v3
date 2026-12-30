@@ -10,7 +10,8 @@
 - Lowering the number of versions to one now clears the older copies at destinations.
 - Every backup and copy now has the date and time in its name.
 - Clearing History no longer stops old backups from being removed.
-- New "Power saving" setting draws with the built-in graphics chip.
+- Choose OpenGL or DirectX to draw the window.
+- New "Solid" window style.
 - The window now opens on PCs where OpenGL does not work.
 - Window styles your PC cannot show are greyed out, with the reason.
 

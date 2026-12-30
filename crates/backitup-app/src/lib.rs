@@ -13,6 +13,7 @@ mod theme;
 mod widgets;
 
 use app::BackitupApp;
+use backitup_core::GraphicsApi;
 use backitup_service::{maintenance, AppService};
 use eframe::egui;
 use std::path::Path;
@@ -91,13 +92,14 @@ fn run_window(
     service: AppService,
     scheduled: Option<Arc<AtomicBool>>,
 ) -> Result<(), eframe::Error> {
-    let power_saving = service
+    let graphics = service
         .load_config()
-        .is_ok_and(|config| config.general.power_saving);
+        .map(|config| config.general.graphics)
+        .unwrap_or_default();
     let log = service.data_dir().to_path_buf();
     // OpenGL needs a graphics driver. DirectX does not, and draws on the
-    // built-in chip. Both show the desktop through; the last resort cannot.
-    let order = if power_saving {
+    // built-in chip where there is one. Both show the desktop through; the last resort cannot.
+    let order = if graphics == GraphicsApi::DirectX {
         [Drawing::DirectX, Drawing::OpenGl, Drawing::SolidDirectX]
     } else {
         [Drawing::OpenGl, Drawing::DirectX, Drawing::SolidDirectX]

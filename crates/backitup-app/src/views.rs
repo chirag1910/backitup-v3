@@ -2434,17 +2434,17 @@ impl BackitupApp {
         }
     }
 
-    /// What to say under Power saving, and whether it can be switched.
-    fn power_saving_hint(&self, on: bool) -> (&'static str, bool) {
-        if self.started_power_saving && !self.directx {
-            ("Couldn't start on this PC.", on)
-        } else if self.directx && self.no_builtin_chip {
-            ("This PC has no built-in graphics chip to use.", on)
+    /// What to say under the graphics choice.
+    fn graphics_hint(&self) -> &'static str {
+        let running = if self.directx {
+            GraphicsApi::DirectX
         } else {
-            (
-                "Uses the built-in graphics chip. Applies when BackItUp next opens.",
-                true,
-            )
+            GraphicsApi::OpenGl
+        };
+        match (self.started_graphics, running) {
+            (GraphicsApi::DirectX, GraphicsApi::OpenGl) => "DirectX couldn't start on this PC.",
+            (GraphicsApi::OpenGl, GraphicsApi::DirectX) => "OpenGL couldn't start on this PC.",
+            _ => "What draws the window. Applies when BackItUp next opens.",
         }
     }
 
@@ -2459,22 +2459,26 @@ impl BackitupApp {
             .unwrap_or(0);
         let mut theme_changed = false;
         let mut material_changed = false;
-        let mut power_saving = self.snapshot.config.general.power_saving;
+        let mut graphics =
+            usize::from(self.snapshot.config.general.graphics == GraphicsApi::DirectX);
+        let mut graphics_changed = false;
         let see_through = !self.solid && !self.style_refused;
+        if !see_through {
+            material = WindowMaterial::ALL.len() - 1;
+        }
         let style_hint = self.window_style_hint();
-        let (power_hint, power_usable) = self.power_saving_hint(power_saving);
+        let graphics_hint = self.graphics_hint();
         section(ui, p, "Appearance", |ui, card| {
             card.row(ui, "Theme", "Light or dark colours.", 176.0, |ui| {
                 theme_changed = segmented(ui, p, &["Dark", "Light"], &mut theme_choice, true);
             });
-            card.row(ui, "Window style", style_hint, 264.0, |ui| {
+            card.row(ui, "Window style", style_hint, 320.0, |ui| {
                 let labels = WindowMaterial::ALL.map(WindowMaterial::label);
                 material_changed = segmented(ui, p, &labels, &mut material, see_through);
             });
-            card.row(ui, "Power saving", power_hint, 40.0, |ui| {
-                if toggle_switch(ui, p, &mut power_saving, power_usable).changed() {
-                    self.save_general(|general| general.power_saving = power_saving);
-                }
+            card.row(ui, "Graphics", graphics_hint, 264.0, |ui| {
+                let labels = GraphicsApi::ALL.map(GraphicsApi::label);
+                graphics_changed = segmented(ui, p, &labels, &mut graphics, true);
             });
         });
         if theme_changed {
@@ -2482,6 +2486,9 @@ impl BackitupApp {
         }
         if material_changed {
             self.save_general_material(WindowMaterial::ALL[material]);
+        }
+        if graphics_changed {
+            self.save_general(|general| general.graphics = GraphicsApi::ALL[graphics]);
         }
 
         let mut notify = self.snapshot.config.general.allow_notifications;

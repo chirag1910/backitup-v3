@@ -107,7 +107,7 @@ Many Windows programs need the "Visual C++ Redistributable". This one does not:
 - Builds made with Microsoft's compiler (GitHub, or a normal PC) include the C runtime inside the exe. That is set in `.cargo/config.toml`, and the release workflow checks it.
 - Builds made with the GNU toolchain in `.tools` only use DLLs that come with Windows.
 
-SQLite, zstd and the fonts are also built into the exe. The window draws with OpenGL, and falls back to DirectX (part of Windows) when that cannot start or when "Power saving" is on.
+SQLite, zstd and the fonts are also built into the exe. The window draws with OpenGL or DirectX (part of Windows), whichever is picked in Settings, and uses the other when that cannot start.
 
 ## Update check
 

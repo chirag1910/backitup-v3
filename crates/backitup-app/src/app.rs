@@ -3,7 +3,8 @@ use crate::theme::{self, Palette};
 use backitup_connectors::{CancelFlag, TransferProgress};
 use backitup_core::{
     format_bytes, format_duration, format_speed, ArchiveFormat, BackupConfig, CompressionLevel,
-    DiskFullPolicy, HookConfig, ThemePreference, UploadConfig, WindowMaterial, MAX_KEEP_SNAPSHOTS,
+    DiskFullPolicy, GraphicsApi, HookConfig, ThemePreference, UploadConfig, WindowMaterial,
+    MAX_KEEP_SNAPSHOTS,
 };
 use backitup_engine::{
     ArchiveInfo, BackupPhase, BackupProgress, ExtractOutcome, ExtractProgress, JobControl,
@@ -245,10 +246,8 @@ pub struct BackitupApp {
     directx: bool,
     /// The window cannot show the desktop through.
     pub(crate) solid: bool,
-    /// DirectX found no built-in chip to draw with.
-    no_builtin_chip: bool,
-    /// Power saving as it was when the window opened.
-    started_power_saving: bool,
+    /// The graphics choice as it was when the window opened.
+    started_graphics: GraphicsApi,
     /// Windows turned the window style down.
     style_refused: bool,
     sidebar_collapsed: bool,
@@ -394,10 +393,7 @@ impl BackitupApp {
             effective_material: None,
             directx: cc.wgpu_render_state.is_some(),
             solid: false,
-            no_builtin_chip: cc.wgpu_render_state.as_ref().is_some_and(|state| {
-                state.adapter.get_info().device_type != wgpu::DeviceType::IntegratedGpu
-            }),
-            started_power_saving: false,
+            started_graphics: Default::default(),
             style_refused: false,
             sidebar_collapsed: false,
             backup_draft,
@@ -462,7 +458,7 @@ impl BackitupApp {
         }
         app.load_history(0);
         app.load_connector_draft();
-        app.started_power_saving = app.snapshot.config.general.power_saving;
+        app.started_graphics = app.snapshot.config.general.graphics;
         app.sync_schedule_draft();
         // Tests must not put icons in the real notification area.
         if !cfg!(test) {

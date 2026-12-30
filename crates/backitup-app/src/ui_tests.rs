@@ -936,11 +936,13 @@ fn settings_say_why_a_window_style_is_not_available() {
     h.settle();
     assert!(h.sees("Not available with this PC's graphics."));
     h.app.solid = false;
-    h.toggle("Power saving");
-    assert!(h.config().general.power_saving);
-    h.app.directx = true;
-    h.app.no_builtin_chip = true;
+    h.click("DirectX");
+    assert_eq!(
+        h.config().general.graphics,
+        backitup_core::GraphicsApi::DirectX
+    );
+    h.app.started_graphics = backitup_core::GraphicsApi::DirectX;
     h.settle();
-    assert!(h.sees("no built-in graphics chip"));
-    h.assert_layout("Settings with Power saving");
+    assert!(h.sees("DirectX couldn't start"));
+    h.assert_layout("Settings when DirectX did not start");
 }
