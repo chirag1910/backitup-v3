@@ -473,7 +473,7 @@ fn backup_then_history_then_restore() {
     h.finish_job();
     h.done("Backup finished");
     assert!(h.sees("Your files are backed up"));
-    let archive = h.root.join("out").join("BackItUp Backup.zip");
+    let archive = dated(&h.root.join("out"), "BackItUp Backup", "zip");
     assert!(archive.is_file());
 
     h.open("History");
@@ -576,7 +576,7 @@ fn second_copy_folder_connects_copies_and_disconnects() {
     h.click("Back up now");
     h.finish_job();
     h.done("Backup finished");
-    let copy = second.join("BackItUp Backup.zip");
+    let copy = dated(&second, "BackItUp Backup", "zip");
     assert!(copy.is_file(), "the backup was not copied");
 
     fs::remove_file(&copy).unwrap();
@@ -674,7 +674,7 @@ fn the_progress_screen_keeps_one_size() {
     h.app.shell_queue.push_back(backitup_shell::ShellRequest {
         id: "1".into(),
         action: backitup_shell::ShellAction::Decompress,
-        paths: vec![h.root.join("out").join("BackItUp Backup.zip")],
+        paths: vec![dated(&h.root.join("out"), "BackItUp Backup", "zip")],
         created_at_ms: 0,
     });
     h.run(Vec::new());
@@ -792,4 +792,131 @@ fn an_exclusion_can_be_changed_where_it_is() {
     assert_eq!(h.app.snapshot.exclusions, ["*.tmp", "*.pyc", "build/"]);
     assert!(h.app.editing_exclusion.is_none());
     assert!(h.sees("Leave out anything matching"));
+}
+
+#[test]
+fn skipped_files_are_listed_under_their_backup() {
+    let mut h = Harness::new();
+    h.add_files_source();
+    let gone = h.root.join("gone.txt");
+    fs::write(&gone, b"x").unwrap();
+    h.app.service.add_source(&gone.to_string_lossy()).unwrap();
+    fs::remove_file(&gone).unwrap();
+    h.app.reload().unwrap();
+    let mut config = h.config();
+    config.backup.skip_files_on_error = true;
+    h.app.service.save_config(&config).unwrap();
+    h.app.reload().unwrap();
+    h.app.spawn_backup();
+    h.finish_job();
+    h.click("Done");
+    h.open("History");
+    assert!(!h.sees("gone.txt"));
+    h.click("1 skipped");
+    assert!(h.sees("gone.txt"), "the file is not named");
+    assert!(h.sees("Removed while backing up"), "no reason given");
+    assert!(h.sees("Copy list"));
+    h.assert_layout("History with skipped files");
+    h.click("1 skipped");
+    assert!(!h.sees("Copy list"), "the list did not close");
+}
+
+#[test]
+fn the_size_tab_lists_the_largest_first_and_leaves_things_out() {
+    let mut h = Harness::new();
+    let files = h.root.join("files");
+    fs::create_dir_all(files.join("heavy")).unwrap();
+    fs::write(files.join("heavy").join("video.bin"), vec![0u8; 5000]).unwrap();
+    h.add_files_source();
+    h.open("Files");
+    h.click("Size");
+    let wait = |h: &mut Harness| {
+        for _ in 0..500 {
+            h.settle();
+            if h.sees("Before compression") && !h.sees("Counting") {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the size never arrived");
+    };
+    wait(&mut h);
+    assert!(h.sees("in 3 files"), "wrong total");
+    h.assert_layout("Size");
+    // Open the selected folder, then leave the big one out.
+    let row = h.find("files")[0].center();
+    let card = h
+        .rects
+        .iter()
+        .filter(|rect| rect.contains(row) && rect.width() <= 800.0 && rect.height() > 60.0)
+        .map(|rect| rect.right())
+        .fold(0.0_f32, f32::max);
+    // The last control on the row: inside the card's margin.
+    h.click_at(Pos2::new(card - 16.0 - 16.0, row.y + 8.0));
+    assert!(h.sees("heavy"), "did not look inside");
+    h.assert_layout("Size, inside a folder");
+    assert!(h.sees("Back"));
+}
+
+#[test]
+fn a_destination_can_keep_its_own_number_of_copies() {
+    let mut h = Harness::new();
+    h.add_files_source();
+    let second = h.root.join("second");
+    fs::create_dir_all(&second).unwrap();
+    h.app.local_dir_draft = second.to_string_lossy().into();
+    h.app.connect_folder();
+    h.finish_job();
+    h.app.toasts.clear();
+    h.open("Destinations");
+    assert!(h.sees("Same as backup (1)"));
+    assert!(!h.sees("Number to keep"));
+    h.click("Custom");
+    assert!(h.sees("Number to keep"));
+    h.assert_layout("Destinations with a custom count");
+    h.app.upload_draft.keep.insert("local-folder".into(), 3);
+    h.app.upload_draft.set_copy("local-folder", true);
+    h.settle();
+    assert_eq!(h.config().upload.keep.get("local-folder"), Some(&3));
+
+    // One backup is kept, three copies of it at the destination.
+    for round in 0..4 {
+        fs::write(h.root.join("files").join("a.txt"), format!("{round}")).unwrap();
+        h.app.spawn_backup();
+        h.finish_job();
+        std::thread::sleep(Duration::from_millis(1100));
+    }
+    let count = |dir: &Path| {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.path().extension().is_some_and(|e| e == "zip"))
+            .count()
+    };
+    assert_eq!(count(&h.root.join("out")), 1);
+    assert_eq!(count(&second), 3);
+
+    h.click("Same as backup (1)");
+    assert!(h.config().upload.keep.is_empty());
+
+    // Lowered to one: the next copy removes the extras.
+    h.app.spawn_backup();
+    h.finish_job();
+    assert_eq!(count(&second), 1);
+}
+
+/// The newest "`stem` date-time.`ext`" file in `dir`.
+fn dated(dir: &std::path::Path, stem: &str, ext: &str) -> std::path::PathBuf {
+    let mut found: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_string_lossy();
+            name.starts_with(&format!("{stem} 20")) && name.ends_with(&format!(".{ext}"))
+        })
+        .collect();
+    found.sort();
+    found
+        .pop()
+        .unwrap_or_else(|| dir.join(format!("{stem} (missing).{ext}")))
 }

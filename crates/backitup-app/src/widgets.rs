@@ -376,11 +376,23 @@ impl Card<'_> {
         add(ui)
     }
 
-    /// A name with a control under it.
-    pub fn field<R>(&mut self, ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    /// A name and hint with a control under them.
+    pub fn field<R>(
+        &mut self,
+        ui: &mut Ui,
+        label: &str,
+        hint: &str,
+        add: impl FnOnce(&mut Ui) -> R,
+    ) -> R {
         let p = self.p;
         self.block(ui, |ui| {
             ui.label(RichText::new(label).font(theme::medium(13.0)).color(p.text));
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(hint)
+                    .font(theme::regular(12.0))
+                    .color(p.text_muted),
+            );
             ui.add_space(8.0);
             add(ui)
         })

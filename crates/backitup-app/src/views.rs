@@ -18,15 +18,19 @@ const PAD: f32 = 24.0;
 
 const LOCAL: &str = "local-folder";
 const DRIVE: &str = "google-drive";
+const ONEDRIVE: &str = "onedrive";
+
+const SIZE_TAB: usize = 2;
 
 pub(super) fn plural(count: usize, one: &str) -> String {
     format!("{count} {one}{}", if count == 1 { "" } else { "s" })
 }
 
-fn connector_name(id: &str) -> &'static str {
+pub(super) fn connector_name(id: &str) -> &'static str {
     match id {
         LOCAL => "the folder",
         DRIVE => "Google Drive",
+        ONEDRIVE => "OneDrive",
         _ => "the destination",
     }
 }
@@ -422,13 +426,11 @@ impl BackitupApp {
         let ActiveJobKind::Connect { connector_id } = &job.kind else {
             return;
         };
-        let (title, detail) = if connector_id == DRIVE {
-            (
-                "Waiting for Google",
-                "Finish signing in using your browser.",
-            )
-        } else {
-            ("Checking the folder", "This takes a moment.")
+        const BROWSER: &str = "Finish signing in using your browser.";
+        let (title, detail) = match connector_id.as_str() {
+            DRIVE => ("Waiting for Google", BROWSER),
+            ONEDRIVE => ("Waiting for Microsoft", BROWSER),
+            _ => ("Checking the folder", "This takes a moment."),
         };
         section(ui, p, "", |ui, card| {
             card.item(
@@ -909,13 +911,19 @@ impl BackitupApp {
             "Off".to_string()
         };
         let folder = config.upload.copies_to(LOCAL);
-        let copy = match (folder, config.upload.copies_to(DRIVE)) {
-            (true, true) => "A folder and Google Drive",
-            (true, false) => "A folder",
-            (false, true) => "Google Drive",
-            (false, false) => "Off",
+        let mut places = Vec::new();
+        if folder {
+            places.push("A folder");
         }
-        .to_string();
+        for id in [DRIVE, ONEDRIVE] {
+            if config.upload.copies_to(id) {
+                places.push(connector_name(id));
+            }
+        }
+        let copy = match places.as_slice() {
+            [] => "Off".to_string(),
+            places => places.join(" and "),
+        };
         let files = if sources == 0 {
             "Nothing yet".to_string()
         } else {
@@ -948,7 +956,7 @@ impl BackitupApp {
         if !self.snapshot.backups.is_empty() {
             section(ui, p, "Recent", |ui, card| {
                 for run in self.snapshot.backups.iter().take(3) {
-                    run_item(ui, p, card, run, &mut show);
+                    run_item(ui, p, card, run, &mut self.skipped_open, &mut show);
                 }
             });
         }
@@ -986,7 +994,7 @@ impl BackitupApp {
     }
 
     /// Leave out files and folders picked from disk.
-    fn add_excluded_paths(&mut self, paths: Vec<PathBuf>) {
+    pub(super) fn add_excluded_paths(&mut self, paths: Vec<PathBuf>) {
         let mut added = 0usize;
         let mut failed = None;
         for path in &paths {
@@ -1053,11 +1061,14 @@ impl BackitupApp {
     fn page_files(&mut self, ui: &mut Ui, p: &Palette) {
         let idle = !self.is_busy();
         let included = self.sources_tab == 0;
+        let sizing = self.sources_tab == SIZE_TAB;
         let any = if included {
             !self.snapshot.sources.is_empty()
         } else {
             !self.snapshot.exclusions.is_empty()
         };
+        // Nothing on the Size tab is a list to empty.
+        let any = any && !sizing;
         let mut folders = false;
         let mut files = false;
         let mut clear = false;
@@ -1075,13 +1086,20 @@ impl BackitupApp {
             format!("Included ({})", self.snapshot.sources.len()),
             format!("Excluded ({})", self.snapshot.exclusions.len()),
         ];
-        tabs(ui, p, &[&labels[0], &labels[1]], &mut self.sources_tab);
+        tabs(
+            ui,
+            p,
+            &[&labels[0], &labels[1], "Size"],
+            &mut self.sources_tab,
+        );
 
         let mut remove = None;
         let mut add = false;
         let mut change = None;
         let mut cancel = false;
-        if included {
+        if self.sources_tab == SIZE_TAB {
+            self.size_section(ui, p, idle);
+        } else if included {
             section(ui, p, "", |ui, card| {
                 if self.snapshot.sources.is_empty() {
                     card.block(ui, |ui| {
@@ -1135,39 +1153,44 @@ impl BackitupApp {
                 None => ("Leave out anything matching", "Add", Icon::Plus),
             };
             section(ui, p, "", |ui, card| {
-                card.field(ui, label, |ui| {
-                    let ready = idle && !self.new_exclusion_draft.trim().is_empty();
-                    let (field, clicked) = input_with_button(
-                        ui,
-                        p,
-                        &mut self.new_exclusion_draft,
-                        "A name, a pattern such as *.tmp, or a full path",
-                        action,
-                        icon,
-                        ready,
-                    );
-                    add = clicked
-                        || (field.lost_focus()
-                            && ui.input(|input| input.key_pressed(egui::Key::Enter)));
-                    if let Some((line, warning)) = &check {
-                        ui.add_space(8.0);
-                        let color = if *warning { p.warning } else { p.text_muted };
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(line)
-                                    .font(theme::regular(12.0))
-                                    .color(color),
-                            )
-                            .wrap(),
+                card.field(
+                    ui,
+                    label,
+                    "A file, folder or pattern. Matches are not backed up.",
+                    |ui| {
+                        let ready = idle && !self.new_exclusion_draft.trim().is_empty();
+                        let (field, clicked) = input_with_button(
+                            ui,
+                            p,
+                            &mut self.new_exclusion_draft,
+                            "A name, a pattern such as *.tmp, or a full path",
+                            action,
+                            icon,
+                            ready,
                         );
-                    }
-                    if editing.is_some() {
-                        ui.add_space(8.0);
-                        let quiet = ButtonKind::Quiet;
-                        cancel = button(ui, p, "Cancel", None, quiet, true).clicked()
-                            || ui.input(|input| input.key_pressed(egui::Key::Escape));
-                    }
-                });
+                        add = clicked
+                            || (field.lost_focus()
+                                && ui.input(|input| input.key_pressed(egui::Key::Enter)));
+                        if let Some((line, warning)) = &check {
+                            ui.add_space(8.0);
+                            let color = if *warning { p.warning } else { p.text_muted };
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(line)
+                                        .font(theme::regular(12.0))
+                                        .color(color),
+                                )
+                                .wrap(),
+                            );
+                        }
+                        if editing.is_some() {
+                            ui.add_space(8.0);
+                            let quiet = ButtonKind::Quiet;
+                            cancel = button(ui, p, "Cancel", None, quiet, true).clicked()
+                                || ui.input(|input| input.key_pressed(egui::Key::Escape));
+                        }
+                    },
+                );
                 card.row(
                     ui,
                     "Follow .gitignore",
@@ -1280,13 +1303,13 @@ impl BackitupApp {
 
         let mut choose = false;
         let mut open = false;
-        let file_name = format!(
-            "{}.{}",
+        let name_hint = format!(
+            "Date and time are added, like {} 20261231-101500.{}",
             backitup_core::strip_archive_extensions(self.backup_draft.archive_name.trim()),
             extension_for(self.backup_draft.format, self.backup_draft.encrypt)
         );
         section(ui, p, "Save to", |ui, card| {
-            card.field(ui, "Folder", |ui| {
+            card.field(ui, "Folder", "Where backup files are saved.", |ui| {
                 choose = input_with_button(
                     ui,
                     p,
@@ -1298,7 +1321,7 @@ impl BackitupApp {
                 )
                 .1;
             });
-            card.field(ui, "Name", |ui| {
+            card.field(ui, "Name", &name_hint, |ui| {
                 let width = ui.available_width();
                 text_input(
                     ui,
@@ -1310,7 +1333,8 @@ impl BackitupApp {
                 );
             });
             let width = button_width(ui, "Open folder", Some(Icon::External));
-            card.row(ui, "Backup file", &file_name, width, |ui| {
+            let detail = "Each backup is a new file.";
+            card.row(ui, "Backup files", detail, width, |ui| {
                 let second = ButtonKind::Secondary;
                 open = button(ui, p, "Open folder", Some(Icon::External), second, true).clicked();
             });
@@ -1374,7 +1398,7 @@ impl BackitupApp {
             card.row(
                 ui,
                 "Versions to keep",
-                "With more than one, each backup and its copies get their own dated files.",
+                "Older backups are removed after a new one. Destinations can keep a different number.",
                 88.0,
                 |ui| {
                     ui.spacing_mut().interact_size = Vec2::new(88.0, CONTROL);
@@ -1384,14 +1408,20 @@ impl BackitupApp {
                     );
                 },
             );
-            card.row(ui, "When the drive is full", "", 264.0, |ui| {
-                let mut policy =
-                    usize::from(self.backup_draft.on_disk_full == DiskFullPolicy::DeleteOldest);
-                if segmented(ui, p, &["Stop", "Delete oldest"], &mut policy, true) {
-                    self.backup_draft.on_disk_full =
-                        [DiskFullPolicy::Fail, DiskFullPolicy::DeleteOldest][policy];
-                }
-            });
+            card.row(
+                ui,
+                "When the drive is full",
+                "Delete oldest removes old backups to make room.",
+                264.0,
+                |ui| {
+                    let mut policy =
+                        usize::from(self.backup_draft.on_disk_full == DiskFullPolicy::DeleteOldest);
+                    if segmented(ui, p, &["Stop", "Delete oldest"], &mut policy, true) {
+                        self.backup_draft.on_disk_full =
+                            [DiskFullPolicy::Fail, DiskFullPolicy::DeleteOldest][policy];
+                    }
+                },
+            );
         });
 
         let has_password = self.snapshot.archive_password_set;
@@ -1413,32 +1443,44 @@ impl BackitupApp {
                 } else {
                     "Password"
                 };
-                card.field(ui, label, |ui| {
-                    let ready = idle && !self.archive_password_draft.is_empty();
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        let width = ui.available_width()
-                            - button_width(ui, "Save password", Some(Icon::Check))
-                            - 8.0;
-                        text_input(
-                            ui,
-                            p,
-                            &mut self.archive_password_draft,
-                            "Type a password",
-                            width,
-                            true,
-                        );
-                        let second = ButtonKind::Secondary;
-                        store = button(ui, p, "Save password", Some(Icon::Check), second, ready)
-                            .clicked();
-                    });
-                });
+                card.field(
+                    ui,
+                    label,
+                    "Needed to open the backup. It cannot be recovered.",
+                    |ui| {
+                        let ready = idle && !self.archive_password_draft.is_empty();
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let width = ui.available_width()
+                                - button_width(ui, "Save password", Some(Icon::Check))
+                                - 8.0;
+                            text_input(
+                                ui,
+                                p,
+                                &mut self.archive_password_draft,
+                                "Type a password",
+                                width,
+                                true,
+                            );
+                            let second = ButtonKind::Secondary;
+                            store =
+                                button(ui, p, "Save password", Some(Icon::Check), second, ready)
+                                    .clicked();
+                        });
+                    },
+                );
             }
             if has_password {
                 let width = button_width(ui, "Remove", None);
-                card.row(ui, "A password is saved", "", width, |ui| {
-                    forget = button(ui, p, "Remove", None, ButtonKind::Danger, idle).clicked();
-                });
+                card.row(
+                    ui,
+                    "A password is saved",
+                    "Used for your next backups.",
+                    width,
+                    |ui| {
+                        forget = button(ui, p, "Remove", None, ButtonKind::Danger, idle).clicked();
+                    },
+                );
             }
         });
 
@@ -1464,21 +1506,37 @@ impl BackitupApp {
                     },
                 );
                 if self.backup_draft.allow_file_preload {
-                    card.row(ui, "Memory to use (GB)", "", 88.0, |ui| {
-                        ui.spacing_mut().interact_size = Vec2::new(88.0, CONTROL);
-                        ui.add(
-                            egui::DragValue::new(&mut self.backup_draft.preload_cache_gb)
-                                .range(0.25..=16.0)
-                                .speed(0.25),
-                        );
-                    });
+                    card.row(
+                        ui,
+                        "Memory to use (GB)",
+                        "The most that preloading may use.",
+                        88.0,
+                        |ui| {
+                            ui.spacing_mut().interact_size = Vec2::new(88.0, CONTROL);
+                            ui.add(
+                                egui::DragValue::new(&mut self.backup_draft.preload_cache_gb)
+                                    .range(0.25..=16.0)
+                                    .speed(0.25),
+                            );
+                        },
+                    );
                 }
-                card.field(ui, "Run after a successful backup", |ui| {
-                    hook_fields(ui, p, &mut self.backup_draft.on_success);
-                });
-                card.field(ui, "Run after a failed backup", |ui| {
-                    hook_fields(ui, p, &mut self.backup_draft.on_failure);
-                });
+                card.field(
+                    ui,
+                    "Run after a successful backup",
+                    "Starts a program of yours when a backup works.",
+                    |ui| {
+                        hook_fields(ui, p, &mut self.backup_draft.on_success);
+                    },
+                );
+                card.field(
+                    ui,
+                    "Run after a failed backup",
+                    "Starts a program of yours when a backup fails.",
+                    |ui| {
+                        hook_fields(ui, p, &mut self.backup_draft.on_failure);
+                    },
+                );
             });
         }
 
@@ -1542,7 +1600,9 @@ impl BackitupApp {
         let views = self.snapshot.connectors.clone();
         let local = views.iter().find(|view| view.descriptor.id == LOCAL);
         let drive = views.iter().find(|view| view.descriptor.id == DRIVE);
+        let onedrive = views.iter().find(|view| view.descriptor.id == ONEDRIVE);
         let local_on = self.connected(LOCAL);
+        let backups = self.backup_draft.keep_snapshots;
 
         let mut connect_folder = false;
         let mut choose = false;
@@ -1552,6 +1612,7 @@ impl BackitupApp {
             card.field(
                 ui,
                 "Keep a second copy on another drive or network share",
+                "The folder that gets the copy.",
                 |ui| {
                     let (field, clicked) = input_with_button(
                         ui,
@@ -1605,7 +1666,7 @@ impl BackitupApp {
                     &mut copy_to,
                     &mut disconnect,
                 );
-                copy_switch(ui, p, card, &mut self.upload_draft, LOCAL, idle);
+                copy_switch(ui, p, card, &mut self.upload_draft, LOCAL, backups, idle);
             }
         });
 
@@ -1626,8 +1687,8 @@ impl BackitupApp {
                     &mut copy_to,
                     &mut disconnect,
                 );
-                copy_switch(ui, p, card, &mut self.upload_draft, DRIVE, idle);
-            } else if self.drive_ready() {
+                copy_switch(ui, p, card, &mut self.upload_draft, DRIVE, backups, idle);
+            } else if self.cloud_ready(DRIVE) {
                 let width = button_width(ui, "Connect", Some(Icon::External));
                 card.row(
                     ui,
@@ -1656,26 +1717,87 @@ impl BackitupApp {
             }
         });
 
+        let mut microsoft = false;
+        // Nothing is shown while OneDrive is switched off.
+        let offered = onedrive.is_some_and(|view| view.descriptor.available);
+        let mut onedrive_card = |ui: &mut Ui, card: &mut Card| {
+            let account = onedrive
+                .filter(|view| view.status.connected)
+                .map(|view| view.status.detail.clone());
+            if let Some(account) = account {
+                destination_actions(
+                    ui,
+                    p,
+                    card,
+                    &account,
+                    idle,
+                    ONEDRIVE,
+                    &mut copy_to,
+                    &mut disconnect,
+                );
+                copy_switch(ui, p, card, &mut self.upload_draft, ONEDRIVE, backups, idle);
+            } else if self.cloud_ready(ONEDRIVE) {
+                let width = button_width(ui, "Connect", Some(Icon::External));
+                card.row(
+                    ui,
+                    "Connect your Microsoft account",
+                    "Your browser opens so you can sign in.",
+                    width,
+                    |ui| {
+                        let primary = ButtonKind::Primary;
+                        microsoft =
+                            button(ui, p, "Connect", Some(Icon::External), primary, idle).clicked();
+                    },
+                );
+            } else {
+                card.row(
+                    ui,
+                    "Not set up in this version",
+                    "OneDrive will be turned on in a later update.",
+                    0.0,
+                    |_| {},
+                );
+            }
+        };
+        if offered {
+            section(ui, p, "OneDrive", &mut onedrive_card);
+        }
+
         advanced(ui, p, &mut self.copy_advanced);
         if self.copy_advanced {
             section(ui, p, "", |ui, card| {
-                card.field(ui, "Name of the copy", |ui| {
-                    let width = ui.available_width();
-                    text_input(
-                        ui,
-                        p,
-                        &mut self.upload_draft.remote_name,
-                        backitup_core::DEFAULT_ARCHIVE_NAME,
-                        width,
-                        false,
-                    );
-                });
-                card.field(ui, "Run after a successful copy", |ui| {
-                    hook_fields(ui, p, &mut self.upload_draft.on_success);
-                });
-                card.field(ui, "Run after a failed copy", |ui| {
-                    hook_fields(ui, p, &mut self.upload_draft.on_failure);
-                });
+                card.field(
+                    ui,
+                    "Name of the copy",
+                    "Date and time are added after it.",
+                    |ui| {
+                        let width = ui.available_width();
+                        text_input(
+                            ui,
+                            p,
+                            &mut self.upload_draft.remote_name,
+                            backitup_core::DEFAULT_ARCHIVE_NAME,
+                            width,
+                            false,
+                        );
+                    },
+                );
+                card.field(
+                    ui,
+                    "Run after a successful copy",
+                    "Starts a program of yours when a copy works.",
+                    |ui| {
+                        hook_fields(ui, p, &mut self.upload_draft.on_success);
+                    },
+                );
+                card.field(
+                    ui,
+                    "Run after a failed copy",
+                    "Starts a program of yours when a copy fails.",
+                    |ui| {
+                        hook_fields(ui, p, &mut self.upload_draft.on_failure);
+                    },
+                );
             });
         }
 
@@ -1699,6 +1821,9 @@ impl BackitupApp {
         }
         if sign_in {
             self.spawn_connect(DRIVE, json!({}));
+        }
+        if microsoft {
+            self.spawn_connect(ONEDRIVE, json!({}));
         }
         if key_file {
             self.pick(
@@ -1736,11 +1861,15 @@ impl BackitupApp {
         }
     }
 
-    /// Whether Google sign-in can start without a key file.
-    fn drive_ready(&self) -> bool {
-        backitup_connectors::google_has_bundled_client()
+    /// Whether signing in can start without being given anything first.
+    fn cloud_ready(&self, id: &str) -> bool {
+        let bundled = match id {
+            DRIVE => backitup_connectors::google_has_bundled_client(),
+            _ => backitup_connectors::onedrive_has_bundled_client(),
+        };
+        bundled
             || self.snapshot.connectors.iter().any(|view| {
-                view.descriptor.id == DRIVE
+                view.descriptor.id == id
                     && view.record.as_ref().is_some_and(|record| {
                         record
                             .settings
@@ -1752,7 +1881,7 @@ impl BackitupApp {
     }
 
     /// Connect the folder in the draft, if it differs from what is saved.
-    fn connect_folder(&mut self) {
+    pub(super) fn connect_folder(&mut self) {
         let folder = self.local_dir_draft.trim().to_string();
         if folder.is_empty() {
             return;
@@ -1822,7 +1951,7 @@ impl BackitupApp {
             .filter(|run| run.status == RunStatus::Success)
             .filter_map(|run| run.archive_path.as_deref().map(PathBuf::from))
             .find(|path| path.is_file())
-            .or_else(|| Some(self.snapshot.config.archive_path()).filter(|path| path.is_file()));
+            .or_else(|| backitup_service::latest_local_archive(&self.snapshot.config));
         match found {
             Some(path) => self.choose_archive(path),
             None => self.toast(
@@ -1844,7 +1973,7 @@ impl BackitupApp {
         let mut inspect = false;
         let mut check = false;
         section(ui, p, "Backup", |ui, card| {
-            card.field(ui, "File", |ui| {
+            card.field(ui, "File", "The backup or ZIP file to open.", |ui| {
                 let (field, clicked) = input_with_button(
                     ui,
                     p,
@@ -1887,7 +2016,7 @@ impl BackitupApp {
         let mut browse = false;
         let mut extract = false;
         section(ui, p, "Restore to", |ui, card| {
-            card.field(ui, "Folder", |ui| {
+            card.field(ui, "Folder", "Where the files are put.", |ui| {
                 browse = input_with_button(
                     ui,
                     p,
@@ -2224,7 +2353,7 @@ impl BackitupApp {
             match self.activity_tab {
                 ActivityTab::Backups => {
                     for run in &self.history.backups {
-                        run_item(ui, p, card, run, &mut show);
+                        run_item(ui, p, card, run, &mut self.skipped_open, &mut show);
                     }
                 }
                 ActivityTab::Uploads => {
@@ -2240,6 +2369,7 @@ impl BackitupApp {
                         };
                         let place = match transfer.connector_id.as_str() {
                             DRIVE => "Google Drive",
+                            ONEDRIVE => "OneDrive",
                             _ => "Folder",
                         };
                         let detail_color = if transfer.error.is_some() {
@@ -2330,11 +2460,17 @@ impl BackitupApp {
         let mut close = self.snapshot.config.general.close_after_archive_task;
         let mut startup_check = self.snapshot.config.general.check_updates;
         section(ui, p, "General", |ui, card| {
-            card.row(ui, "Show notifications", "", 40.0, |ui| {
-                if toggle_switch(ui, p, &mut notify, true).changed() {
-                    self.save_general(|general| general.allow_notifications = notify);
-                }
-            });
+            card.row(
+                ui,
+                "Show notifications",
+                "Tells you when a backup finishes or fails.",
+                40.0,
+                |ui| {
+                    if toggle_switch(ui, p, &mut notify, true).changed() {
+                        self.save_general(|general| general.allow_notifications = notify);
+                    }
+                },
+            );
             card.row(
                 ui,
                 "Close after compressing or extracting",
@@ -2381,11 +2517,17 @@ impl BackitupApp {
                     check = button(ui, p, label, Some(Icon::Refresh), second, !checking).clicked();
                 }
             });
-            card.row(ui, "Check when BackItUp starts", "", 40.0, |ui| {
-                if toggle_switch(ui, p, &mut startup_check, true).changed() {
-                    self.save_general(|general| general.check_updates = startup_check);
-                }
-            });
+            card.row(
+                ui,
+                "Check when BackItUp starts",
+                "Looks for a newer version.",
+                40.0,
+                |ui| {
+                    if toggle_switch(ui, p, &mut startup_check, true).changed() {
+                        self.save_general(|general| general.check_updates = startup_check);
+                    }
+                },
+            );
         });
 
         let mut data = false;
@@ -2550,14 +2692,48 @@ fn copy_switch(
     card: &mut Card,
     upload: &mut UploadConfig,
     id: &str,
+    backups: u32,
     idle: bool,
 ) {
     let mut on = upload.copies_to(id);
-    card.row(ui, "Copy every backup here", "", 40.0, |ui| {
-        if toggle_switch(ui, p, &mut on, idle).changed() {
-            upload.set_copy(id, on);
+    card.row(
+        ui,
+        "Copy every backup here",
+        "New backups are copied without you asking.",
+        40.0,
+        |ui| {
+            if toggle_switch(ui, p, &mut on, idle).changed() {
+                upload.set_copy(id, on);
+            }
+        },
+    );
+    let note = "Extra copies are removed after the next copy.";
+    card.row(ui, "Versions to keep here", note, 264.0, |ui| {
+        let mut choice = usize::from(upload.keep.contains_key(id));
+        let same = format!("Same as backup ({backups})");
+        if segmented(ui, p, &[&same, "Custom"], &mut choice, idle) {
+            if choice == 1 {
+                upload.keep.insert(id.to_string(), backups);
+            } else {
+                upload.keep.remove(id);
+            }
         }
     });
+    if let Some(keep) = upload.keep.get_mut(id) {
+        card.row(
+            ui,
+            "Number to keep",
+            "How many copies stay here.",
+            88.0,
+            |ui| {
+                ui.spacing_mut().interact_size = Vec2::new(88.0, CONTROL);
+                ui.add_enabled(
+                    idle,
+                    egui::DragValue::new(keep).range(1..=MAX_KEEP_SNAPSHOTS),
+                );
+            },
+        );
+    }
 }
 
 fn picked_items(
@@ -2617,6 +2793,7 @@ fn run_item(
     p: &Palette,
     card: &mut Card,
     run: &backitup_store::BackupRun,
+    open: &mut Option<i64>,
     show: &mut Option<PathBuf>,
 ) {
     let (color, icon, word) = run_state(p, run.status);
@@ -2633,7 +2810,8 @@ fn run_item(
                 format_bytes(run.archive_bytes),
                 format_duration(Duration::from_millis(run.duration_ms))
             );
-            if run.skipped_files_count > 0 {
+            // With a list to open, the button carries the count instead.
+            if run.skipped_files_count > 0 && run.skipped.is_empty() {
                 detail.push_str(&format!("  ·  {} skipped", run.skipped_files_count));
             }
             detail
@@ -2649,11 +2827,16 @@ fn run_item(
     } else {
         p.text_muted
     };
-    let width = if file.is_some() {
+    let skipped = (!run.skipped.is_empty()).then(|| format!("{} skipped", run.skipped_files_count));
+    let expanded = skipped.is_some() && *open == Some(run.id);
+    let mut width = if file.is_some() {
         button_width(ui, "Show", None)
     } else {
         0.0
     };
+    if let Some(label) = &skipped {
+        width += button_width(ui, label, None) + 8.0;
+    }
     card.item(
         ui,
         (icon, color),
@@ -2667,8 +2850,64 @@ fn run_item(
                     *show = Some(file);
                 }
             }
+            if let Some(label) = &skipped {
+                let kind = if expanded {
+                    ButtonKind::Secondary
+                } else {
+                    ButtonKind::Quiet
+                };
+                if button(ui, p, label, None, kind, true).clicked() {
+                    *open = (!expanded).then_some(run.id);
+                }
+            }
         },
     );
+    if expanded {
+        card.block(ui, |ui| skipped_list(ui, p, run));
+    }
+}
+
+/// What a backup left out, and why.
+fn skipped_list(ui: &mut Ui, p: &Palette, run: &backitup_store::BackupRun) {
+    let line = |ui: &mut Ui, text: &str, color| {
+        let text = egui::RichText::new(text)
+            .font(theme::regular(12.0))
+            .color(color);
+        ui.add(egui::Label::new(text).truncate())
+    };
+    egui::ScrollArea::vertical()
+        .id_salt(("skipped", run.id))
+        .max_height(232.0)
+        .auto_shrink([false, true])
+        .show_rows(ui, 38.0, run.skipped.len(), |ui, rows| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for item in &run.skipped[rows] {
+                ui.allocate_ui(Vec2::new(ui.available_width(), 38.0), |ui| {
+                    ui.set_min_height(38.0);
+                    line(ui, &item.path, p.text).on_hover_text(&item.path);
+                    line(ui, &skip_reason(&item.reason), p.text_muted);
+                });
+            }
+        });
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        if button(ui, p, "Copy list", None, ButtonKind::Secondary, true).clicked() {
+            let text = run
+                .skipped
+                .iter()
+                .map(|item| format!("{}\t{}", item.path, skip_reason(&item.reason)))
+                .collect::<Vec<_>>()
+                .join("\n");
+            ui.ctx().copy_text(text);
+        }
+        let left = run
+            .skipped_files_count
+            .saturating_sub(run.skipped.len() as u64);
+        if left > 0 {
+            ui.add_space(8.0);
+            line(ui, &format!("and {left} more not listed"), p.text_muted);
+        }
+    });
 }
 
 const JOB_SIZE: Vec2 = Vec2::new(408.0, 176.0);

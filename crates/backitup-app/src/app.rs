@@ -216,6 +216,7 @@ pub struct BackitupApp {
     accent: Option<theme::Accent>,
     /// Files page: 0 shows what is included, 1 what is excluded.
     sources_tab: usize,
+    sizes: sizes::Sizes,
     /// Tools page: restore, compress or extract.
     tool_tab: usize,
     backup_advanced: bool,
@@ -267,6 +268,8 @@ pub struct BackitupApp {
     history_filter: HistoryFilter,
     history: HistoryPage,
     activity_tab: ActivityTab,
+    /// The run whose skipped files are listed under it.
+    skipped_open: Option<i64>,
 
     event_rx: Option<Receiver<JobEvent>>,
     done_rx: Option<Receiver<WorkerDone>>,
@@ -360,6 +363,7 @@ impl BackitupApp {
         let mut app = Self {
             accent,
             sources_tab: 0,
+            sizes: Default::default(),
             tool_tab: 0,
             backup_advanced: false,
             copy_advanced: false,
@@ -398,6 +402,7 @@ impl BackitupApp {
             archive_result: None,
             history_filter: HistoryFilter::All,
             history: HistoryPage::default(),
+            skipped_open: None,
             activity_tab: ActivityTab::Backups,
             event_rx: None,
             done_rx: None,
@@ -961,11 +966,7 @@ impl BackitupApp {
                     "Upload started",
                     &format!(
                         "Sending your latest backup to {}.",
-                        if worker_name == "google-drive" {
-                            "Google Drive"
-                        } else {
-                            "the folder"
-                        }
+                        connector_name(&worker_name)
                     ),
                 );
             }
@@ -1909,11 +1910,7 @@ impl BackitupApp {
                 self.finished = Some(match result {
                     Ok(result) => match result.status {
                         RunStatus::Success => {
-                            let place = if result.connector_id == "google-drive" {
-                                "Google Drive"
-                            } else {
-                                "the folder"
-                            };
+                            let place = connector_name(&result.connector_id);
                             let detail = format!("Your latest backup is now in {place}.");
                             self.send_notification("Copy finished", &detail);
                             ended(RunStatus::Success, "Copy finished", &detail)
@@ -1981,10 +1978,10 @@ impl BackitupApp {
                     self.load_connector_draft();
                     self.toast(
                         ToastKind::Success,
-                        if connector_id == "google-drive" {
-                            "Google Drive connected."
-                        } else {
-                            "Folder connected."
+                        match connector_id.as_str() {
+                            "google-drive" => "Google Drive connected.",
+                            "onedrive" => "OneDrive connected.",
+                            _ => "Folder connected.",
                         },
                     );
                 }
@@ -2206,6 +2203,7 @@ impl eframe::App for BackitupApp {
             .unwrap_or_default();
         self.poll_picker(ctx);
         self.poll_inspect(ctx);
+        self.sizes.poll();
         self.poll_workers(ctx);
         self.poll_quit(ctx);
         self.poll_update(ctx);
@@ -2357,6 +2355,21 @@ fn friendly_backup(error: &str) -> String {
     text
 }
 
+/// Why a file was left out of a backup, in a few words.
+pub(crate) fn skip_reason(reason: &str) -> String {
+    let code = reason
+        .rsplit_once("(os error ")
+        .and_then(|(_, rest)| rest.split(')').next());
+    match code {
+        Some("32" | "33") => "In use by another program".into(),
+        Some("5") => "Windows blocked access".into(),
+        Some("2" | "3") => "Removed while backing up".into(),
+        _ if reason.starts_with("symbolic links") => "A link, which isn't followed".into(),
+        _ if reason.starts_with("special filesystem") => "Not an ordinary file".into(),
+        _ => reason.into(),
+    }
+}
+
 fn friendly(error: &str) -> String {
     const DAMAGED: [&str; 4] = [
         "invalid Zip archive",
@@ -2385,7 +2398,7 @@ fn friendly(error: &str) -> String {
     } else {
         let error = error.replace(
             "remote service returned HTTP ",
-            "Google Drive returned error ",
+            "the service returned error ",
         );
         // Drop the labels the layers below put in front of their messages.
         [
@@ -2470,11 +2483,13 @@ fn open_folder(path: &Path) -> std::io::Result<()> {
 mod exclusions;
 #[path = "probe.rs"]
 mod probe;
+#[path = "sizes.rs"]
+mod sizes;
 #[path = "tray.rs"]
 mod tray;
 #[path = "views.rs"]
 mod views;
-use views::plural;
+use views::{connector_name, plural};
 
 #[cfg(test)]
 #[path = "ui_tests.rs"]
