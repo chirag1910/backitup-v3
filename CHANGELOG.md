@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- History says which old backups or copies were deleted to make room.
 - A full Google Drive or folder can now delete its oldest copy to make room, chosen for each destination.
 - Destinations have the same options, and "Copy every backup here" is now "Copy automatically".
 

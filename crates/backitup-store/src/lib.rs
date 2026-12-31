@@ -94,6 +94,8 @@ pub struct BackupRun {
     pub skipped: Vec<SkippedPath>,
     pub preload_hit_files: u64,
     pub preload_hit_bytes: u64,
+    /// Older backups deleted so that this one would fit.
+    pub freed: Vec<String>,
 }
 
 /// One thing to back up, with its own files, options and schedule.
@@ -110,6 +112,22 @@ struct PlanParts {
     backup: BackupConfig,
     upload: UploadConfig,
     schedule: ScheduleConfig,
+}
+
+/// What something was deleted to make room for.
+#[derive(Clone, Copy, Debug)]
+pub enum Freed {
+    Backup,
+    Copy,
+}
+
+impl Freed {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Backup => "backup",
+            Self::Copy => "copy",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -130,6 +148,8 @@ pub struct TransferRecord {
     pub error: Option<String>,
     /// Cloud account the upload went to, when the provider has one.
     pub account: Option<String>,
+    /// Older copies deleted so that this one would fit.
+    pub freed: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -378,6 +398,15 @@ impl Store {
             )?;
             tx.commit()?;
         }
+        // Not a new schema version: earlier releases simply don't read it, and
+        // can still open the database.
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS freed(
+                 kind TEXT NOT NULL,
+                 id INTEGER NOT NULL,
+                 name TEXT NOT NULL
+             );",
+        )?;
         Ok(())
     }
 
@@ -811,6 +840,7 @@ impl Store {
                 [],
             )?;
         }
+        self.forget_freed()?;
         Ok(())
     }
 
@@ -851,7 +881,9 @@ impl Store {
             "SELECT id, started_at, finished_at, status, format, archive_path,
                     total_files, backed_up_files, skipped_files_count,
                     bytes_total, bytes_processed, archive_bytes, duration_ms,
-                    error, skipped_json, preload_hit_files, preload_hit_bytes, plan_id
+                    error, skipped_json, preload_hit_files, preload_hit_bytes, plan_id,
+                    (SELECT group_concat(name, char(10)) FROM freed
+                     WHERE kind = 'backup' AND freed.id = backup_runs.id)
              FROM backup_runs {status_clause}
              ORDER BY started_at DESC, id DESC LIMIT ?1 OFFSET ?2"
         );
@@ -885,7 +917,9 @@ impl Store {
                 "SELECT id, started_at, finished_at, status, format, archive_path,
                         total_files, backed_up_files, skipped_files_count,
                         bytes_total, bytes_processed, archive_bytes, duration_ms,
-                        error, skipped_json, preload_hit_files, preload_hit_bytes, plan_id
+                        error, skipped_json, preload_hit_files, preload_hit_bytes, plan_id,
+                    (SELECT group_concat(name, char(10)) FROM freed
+                     WHERE kind = 'backup' AND freed.id = backup_runs.id)
                  FROM backup_runs WHERE id = ?1",
                 params![id],
                 map_backup_run,
@@ -922,12 +956,13 @@ impl Store {
         tx.execute("DELETE FROM backup_runs WHERE hidden = 1", [])?;
         tx.execute("UPDATE backup_runs SET hidden = 1 WHERE hidden = 2", [])?;
         tx.commit()?;
+        self.forget_freed()?;
         Ok(())
     }
 
     pub fn clear_transfers(&self) -> Result<()> {
         self.conn.execute("DELETE FROM transfers", [])?;
-        Ok(())
+        self.forget_freed()
     }
 
     pub fn begin_transfer(
@@ -952,6 +987,25 @@ impl Store {
             ],
         )?;
         Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Note that `name` was deleted to make room for a backup run or a copy.
+    pub fn note_freed(&self, what: Freed, id: i64, name: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO freed(kind, id, name) VALUES(?1, ?2, ?3)",
+            params![what.as_str(), id, name],
+        )?;
+        Ok(())
+    }
+
+    /// Drop the notes of runs and copies that are gone.
+    fn forget_freed(&self) -> Result<()> {
+        self.conn.execute_batch(
+            "DELETE FROM freed WHERE
+                 (kind = 'backup' AND id NOT IN (SELECT id FROM backup_runs)) OR
+                 (kind = 'copy' AND id NOT IN (SELECT id FROM transfers));",
+        )?;
+        Ok(())
     }
 
     pub fn finish_transfer(&self, id: i64, finish: &FinishTransfer) -> Result<()> {
@@ -1015,7 +1069,9 @@ impl Store {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT id, backup_run_id, connector_id, started_at, finished_at, status,
                     source_path, remote_name, remote_id, remote_url,
-                    bytes_total, bytes_sent, duration_ms, error, account
+                    bytes_total, bytes_sent, duration_ms, error, account,
+                    (SELECT group_concat(name, char(10)) FROM freed
+                     WHERE kind = 'copy' AND freed.id = transfers.id)
              FROM transfers WHERE {condition} ORDER BY started_at DESC, id DESC LIMIT ?1 OFFSET ?2"
         ))?;
         let rows = stmt.query_map(params![limit as i64, skip as i64], map_transfer)?;
@@ -1075,7 +1131,12 @@ fn map_backup_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<BackupRun> {
         preload_hit_files: row.get::<_, i64>(15)? as u64,
         preload_hit_bytes: row.get::<_, i64>(16)? as u64,
         plan_id: row.get(17)?,
+        freed: names(row.get(18)?),
     })
+}
+
+fn names(joined: Option<String>) -> Vec<String> {
+    joined.map_or_else(Vec::new, |text| text.lines().map(str::to_string).collect())
 }
 
 fn map_transfer(row: &rusqlite::Row<'_>) -> rusqlite::Result<TransferRecord> {
@@ -1096,6 +1157,7 @@ fn map_transfer(row: &rusqlite::Row<'_>) -> rusqlite::Result<TransferRecord> {
         duration_ms: row.get::<_, i64>(12)? as u64,
         error: row.get(13)?,
         account: row.get(14)?,
+        freed: names(row.get(15)?),
     })
 }
 
@@ -1190,6 +1252,28 @@ mod tests {
             store.list_backups(10, HistoryFilter::All).unwrap()[0].plan_id,
             first
         );
+    }
+
+    #[test]
+    fn what_was_deleted_for_room_shows_until_history_is_cleared() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store.begin_backup(1, "zip", Path::new("a.zip")).unwrap();
+        let copy = store
+            .begin_transfer(None, "google-drive", Path::new("a.zip"), "a.zip", 1)
+            .unwrap();
+        store.note_freed(Freed::Backup, run, "old.zip").unwrap();
+        store.note_freed(Freed::Backup, run, "older.zip").unwrap();
+        store.note_freed(Freed::Copy, copy, "far.zip").unwrap();
+        let runs = store.list_backups(5, HistoryFilter::All).unwrap();
+        assert_eq!(runs[0].freed, ["old.zip", "older.zip"]);
+        assert_eq!(store.list_transfers(5).unwrap()[0].freed, ["far.zip"]);
+
+        store.clear_backup_history().unwrap();
+        let left: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM freed", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
     }
 
     #[test]

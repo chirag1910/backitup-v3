@@ -2479,6 +2479,9 @@ impl BackitupApp {
                             0.0,
                             |_| {},
                         );
+                        if !transfer.freed.is_empty() {
+                            freed_note(ui, p, card, "copy", &transfer.freed);
+                        }
                     }
                 }
             }
@@ -3016,9 +3019,30 @@ fn run_item(
             }
         },
     );
+    if !run.freed.is_empty() {
+        freed_note(ui, p, card, "backup", &run.freed);
+    }
     if expanded {
         card.block(ui, |ui| skipped_list(ui, p, run));
     }
+}
+
+/// Say what was deleted so that a new backup or copy would fit.
+fn freed_note(ui: &mut Ui, p: &Palette, card: &mut Card, what: &str, names: &[String]) {
+    let old = match names.len() {
+        1 => format!("an old {what}"),
+        count => format!(
+            "{count} old {}",
+            if what == "copy" { "copies" } else { "backups" }
+        ),
+    };
+    let text = format!("Deleted {old} to make room: {}", names.join(", "));
+    card.block(ui, |ui| {
+        let text = egui::RichText::new(text)
+            .font(theme::regular(12.0))
+            .color(p.warning);
+        ui.add(egui::Label::new(text).wrap());
+    });
 }
 
 /// What a backup left out, and why.

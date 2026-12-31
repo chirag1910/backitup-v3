@@ -1056,3 +1056,26 @@ fn a_bad_value_on_screen_does_not_stop_a_scheduled_backup() {
     h.app.start_scheduled_backup(service);
     assert!(h.app.active_job.is_some());
 }
+
+#[test]
+fn history_says_what_was_deleted_to_make_room() {
+    use backitup_store::{Freed, Store};
+    let mut h = Harness::new();
+    let store = Store::open(&h.app.snapshot.db_path).unwrap();
+    let file = h.root.join("a.zip");
+    let run = store.begin_backup(1, "zip", &file).unwrap();
+    let copy = store
+        .begin_transfer(Some(run), "google-drive", &file, "a.zip", 1)
+        .unwrap();
+    store.note_freed(Freed::Backup, run, "old.zip").unwrap();
+    store.note_freed(Freed::Copy, copy, "older.zip").unwrap();
+    store.note_freed(Freed::Copy, copy, "oldest.zip").unwrap();
+    h.app.reload().unwrap();
+
+    h.open("History");
+    assert!(h.sees("Deleted an old backup to make room: old.zip"));
+    h.assert_layout("History with a deleted backup");
+    h.click("Copies");
+    assert!(h.sees("Deleted 2 old copies to make room: older.zip, oldest.zip"));
+    h.assert_layout("History with deleted copies");
+}

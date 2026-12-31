@@ -119,7 +119,7 @@ use backitup_engine::{
     JobControl, PreloadConfig, VerifyProgress, VerifyReport,
 };
 use backitup_store::{
-    BackupRun, ConnectorRecord, FinishBackup, FinishTransfer, HistoryFilter, RunStatus,
+    BackupRun, ConnectorRecord, FinishBackup, FinishTransfer, Freed, HistoryFilter, RunStatus,
     SkippedPath, Store, TransferRecord,
 };
 use chrono::{DateTime, Local};
@@ -772,6 +772,12 @@ impl AppService {
             events,
             &mut warnings,
         );
+        // Those that were there and are gone now made room for this one.
+        for gone in snapshot_candidates.iter().filter(|path| !path.exists()) {
+            if let Some(name) = gone.file_name() {
+                store.note_freed(Freed::Backup, run_id, &name.to_string_lossy())?;
+            }
+        }
         let mut hook_errors = Vec::new();
         let mut outcome_opt = None;
         let status;
@@ -1130,6 +1136,10 @@ impl AppService {
                 connector.remove_oldest(&record.settings, &base, &request.remote_name, needed, free)
             },
             |name| {
+                // The copy goes on even if the note can't be written.
+                if let Err(err) = store.note_freed(Freed::Copy, transfer_id, name) {
+                    self.log_error("upload", &err.to_string());
+                }
                 let message = format!("Removed an old copy to make room: {name}");
                 let _ = events.send(JobEvent::Info(message));
             },
@@ -1573,10 +1583,6 @@ fn run_archive_with_policy(
     )
 }
 
-/// Retry an archive-producing attempt after a storage-full error by deleting
-/// the oldest managed snapshot one at a time. The retry loop is generic over
-/// the attempt so its policy can be tested deterministically without filling
-/// a real disk.
 /// Copy, and where the destination is full and `policy` allows, delete its
 /// oldest copy and try again until it fits or `remove` finds nothing to delete.
 fn upload_making_room<T>(
@@ -1606,6 +1612,10 @@ fn upload_making_room<T>(
     }
 }
 
+/// Retry an archive-producing attempt after a storage-full error by deleting
+/// the oldest managed snapshot one at a time. The retry loop is generic over
+/// the attempt so its policy can be tested deterministically without filling
+/// a real disk.
 fn run_with_disk_full_policy<T>(
     policy: DiskFullPolicy,
     candidates: &mut std::collections::VecDeque<PathBuf>,
