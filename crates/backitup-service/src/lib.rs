@@ -733,11 +733,8 @@ impl AppService {
             None
         };
         let archive_path = next_snapshot_path(config, &Local::now());
-        // With one kept, the oldest is also the only one: never delete it early.
-        let snapshot_candidates = if config.backup.on_disk_full == DiskFullPolicy::DeleteOldest
-            && config.backup.keep_snapshots > 1
-        {
-            snapshot_history_oldest_first(&store, config, Some(&archive_path))?
+        let snapshot_candidates = if config.backup.on_disk_full == DiskFullPolicy::DeleteOldest {
+            spare_for_room(&store, config, &archive_path)?
         } else {
             Vec::new()
         };
@@ -775,7 +772,9 @@ impl AppService {
         // Those that were there and are gone now made room for this one.
         for gone in snapshot_candidates.iter().filter(|path| !path.exists()) {
             if let Some(name) = gone.file_name() {
-                store.note_freed(Freed::Backup, run_id, &name.to_string_lossy())?;
+                if let Err(err) = store.note_freed(Freed::Backup, run_id, &name.to_string_lossy()) {
+                    self.log_error("backup", &err.to_string());
+                }
             }
         }
         let mut hook_errors = Vec::new();
@@ -1443,6 +1442,14 @@ fn snapshot_history_oldest_first(
     Ok(snapshots)
 }
 
+/// Backups that may be deleted when the drive is full, oldest first. The newest
+/// one stays: if other files fill the drive, it must not end up with none.
+fn spare_for_room(store: &Store, config: &AppConfig, current: &Path) -> Result<Vec<PathBuf>> {
+    let mut snapshots = snapshot_history_oldest_first(store, config, Some(current))?;
+    snapshots.pop();
+    Ok(snapshots)
+}
+
 fn emit_info(events: &Sender<JobEvent>, message: String) {
     let _ = events.send(JobEvent::Info(message));
 }
@@ -1877,6 +1884,33 @@ mod retention_tests {
 
     use super::*;
     use std::collections::VecDeque;
+
+    #[test]
+    fn making_room_on_the_drive_never_takes_the_newest_backup() {
+        let root = std::env::temp_dir().join(format!("backitup-spare-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let mut config = AppConfig::default();
+        config.backup.save_location = root.clone();
+        let names = ["20261201-090000", "20261202-090000", "20261203-090000"];
+        let paths = names.map(|stamp| {
+            let name = format!("{} {stamp}.zip", config.backup.archive_name);
+            let path = root.join(name);
+            fs::write(&path, b"x").unwrap();
+            path
+        });
+        for (at, path) in paths.iter().enumerate() {
+            let id = store.begin_backup(at as i64 + 1, "zip", path).unwrap();
+            let finish = FinishBackup {
+                status: RunStatus::Success,
+                ..Default::default()
+            };
+            store.finish_backup(id, &finish).unwrap();
+        }
+        let spare = spare_for_room(&store, &config, &root.join("next.zip")).unwrap();
+        assert_eq!(spare, paths[..2]);
+        fs::remove_dir_all(&root).unwrap();
+    }
     use std::sync::mpsc;
 
     #[test]

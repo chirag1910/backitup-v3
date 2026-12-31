@@ -259,10 +259,10 @@ impl Connector for LocalFolderConnector {
         })();
         match written {
             Err(ConnectorError::Io(err)) if err.kind() == std::io::ErrorKind::StorageFull => {
-                // What did fit is what was free.
+                // What did fit is what was free, less what was still buffered.
                 return Err(ConnectorError::Full {
                     message: "The folder's drive is full.".into(),
-                    free: i64::try_from(done).ok(),
+                    free: i64::try_from(done.saturating_sub(BUFFER_SIZE as u64)).ok(),
                 });
             }
             written => written?,
