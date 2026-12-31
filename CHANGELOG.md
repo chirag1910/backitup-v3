@@ -1,7 +1,8 @@
 # Changes
 
-## Unreleased
+## 3.5.1
 
+- Fixed: with "Delete oldest", a drive filled by other files could cost you every earlier backup. The newest one now stays.
 - History says which old backups or copies were deleted to make room.
 - A full Google Drive or folder can now delete its oldest copy to make room, chosen for each destination.
 - Destinations have the same options, and "Copy every backup here" is now "Copy automatically".

@@ -88,6 +88,8 @@ Patterns work like `.gitignore` lines, ignoring upper and lower case:
 
 Links and junctions are never followed.
 
+When a drive or destination is full, **Delete oldest** removes old backups to make room. The newest earlier one always stays, and History says what was deleted.
+
 ## Destinations
 
 Local or network folder:
