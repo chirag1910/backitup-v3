@@ -1491,7 +1491,7 @@ impl BackitupApp {
             card.row(
                 ui,
                 "When the drive is full",
-                "Delete oldest removes old backups to make room.",
+                "Delete oldest removes old backups to make room. The newest stays.",
                 264.0,
                 |ui| {
                     let mut policy =
@@ -3038,10 +3038,23 @@ fn freed_note(ui: &mut Ui, p: &Palette, card: &mut Card, what: &str, names: &[St
     };
     let text = format!("Deleted {old} to make room: {}", names.join(", "));
     card.more(ui, |ui| {
-        let text = egui::RichText::new(text)
-            .font(theme::regular(12.0))
-            .color(p.warning);
-        ui.add(egui::Label::new(text).wrap());
+        ui.add_space(6.0);
+        egui::Frame::new()
+            .fill(theme::tint(p.warning, 20))
+            .corner_radius(egui::CornerRadius::same(6))
+            .inner_margin(egui::Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_top(|ui| {
+                    let size = egui::Vec2::splat(14.0);
+                    let (at, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                    paint_icon(ui.painter(), Icon::Info, at, p.warning);
+                    let text = egui::RichText::new(text)
+                        .font(theme::regular(12.0))
+                        .color(p.text);
+                    ui.add(egui::Label::new(text).wrap());
+                });
+            });
     });
 }
 
