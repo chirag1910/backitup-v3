@@ -1,4 +1,6 @@
-use crate::providers::util::{atomic_replace, expired_versions, validate_remote_name};
+use crate::providers::util::{
+    atomic_replace, expired_versions, oldest_to_remove, validate_remote_name,
+};
 use crate::types::{
     AuthEvent, CancelFlag, Connector, ConnectorDescriptor, ConnectorIcon, ConnectorStatus,
     TransferProgress, UploadReceipt, UploadRequest,
@@ -151,6 +153,31 @@ impl Connector for LocalFolderConnector {
         Ok(())
     }
 
+    fn remove_oldest(
+        &self,
+        settings: &serde_json::Value,
+        base: &str,
+        current: &str,
+        needed: u64,
+        free: Option<i64>,
+    ) -> Result<Option<String>, ConnectorError> {
+        let folder = normalized_destination(&parse_settings(settings)?)?;
+        let mut files = Vec::new();
+        for entry in fs::read_dir(folder)? {
+            let entry = entry?;
+            let metadata = entry.metadata()?;
+            if metadata.is_file() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                files.push((name, metadata.len(), entry.path()));
+            }
+        }
+        let Some((name, path)) = oldest_to_remove(files, base, current, needed, free) else {
+            return Ok(None);
+        };
+        fs::remove_file(path)?;
+        Ok(Some(name))
+    }
+
     fn upload(
         &self,
         request: &UploadRequest,
@@ -206,7 +233,7 @@ impl Connector for LocalFolderConnector {
         let mut hasher = Sha256::new();
         let mut done = 0u64;
         let mut last_emit = Instant::now() - PROGRESS_INTERVAL;
-        {
+        let written = (|| -> Result<(), ConnectorError> {
             let output = File::create(&temp)?;
             let mut writer = std::io::BufWriter::with_capacity(BUFFER_SIZE, output);
             loop {
@@ -228,6 +255,17 @@ impl Connector for LocalFolderConnector {
                 .into_inner()
                 .map_err(|err| ConnectorError::Io(err.into_error()))?;
             output.sync_all()?;
+            Ok(())
+        })();
+        match written {
+            Err(ConnectorError::Io(err)) if err.kind() == std::io::ErrorKind::StorageFull => {
+                // What did fit is what was free.
+                return Err(ConnectorError::Full {
+                    message: "The folder's drive is full.".into(),
+                    free: i64::try_from(done).ok(),
+                });
+            }
+            written => written?,
         }
         emit("Copying", done, Some(remote.clone()), None);
         let source_digest = hex::encode(hasher.finalize());

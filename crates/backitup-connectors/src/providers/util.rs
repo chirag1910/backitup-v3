@@ -38,6 +38,29 @@ pub(crate) fn expired_versions<T>(
         .collect()
 }
 
+/// Which copy to delete to make room: the oldest of `files` (name, size, and
+/// how to delete it), sparing the newest one. Nothing, if even deleting all the
+/// others would not fit `needed` bytes.
+pub(crate) fn oldest_to_remove<T>(
+    files: Vec<(String, u64, T)>,
+    base: &str,
+    current: &str,
+    needed: u64,
+    free: Option<i64>,
+) -> Option<(String, T)> {
+    let files = files
+        .into_iter()
+        .map(|(name, size, file)| (name.clone(), (name, size, file)));
+    let mut spare = expired_versions(files, base, current, 2);
+    if let Some(free) = free {
+        let freed: i128 = spare.iter().map(|(_, size, _)| i128::from(*size)).sum();
+        if i128::from(free) + freed < i128::from(needed) {
+            return None;
+        }
+    }
+    spare.pop().map(|(name, _, file)| (name, file))
+}
+
 /// `name` is the archive called `base`, with no date.
 fn is_undated(name: &str, base: &str) -> bool {
     let lower = name.to_ascii_lowercase();
@@ -57,6 +80,32 @@ fn is_undated(name: &str, base: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn making_room_spares_the_newest_and_never_deletes_in_vain() {
+        let files = || {
+            [
+                ("Cloud 20261228-090000.zip", 10),
+                ("Cloud 20261226-090000.zip", 10),
+                ("Cloud 20261227-090000.zip", 10),
+                ("Other 20261201-090000.zip", 90),
+            ]
+            .map(|(name, size)| (name.to_string(), size, ()))
+            .to_vec()
+        };
+        let pick = |needed, free| {
+            oldest_to_remove(files(), "Cloud", "Cloud 20261229-090000.zip", needed, free)
+                .map(|(name, ())| name)
+        };
+        let oldest = Some("Cloud 20261226-090000.zip".to_string());
+        assert_eq!(pick(15, Some(0)), oldest);
+        assert_eq!(pick(15, None), oldest);
+        // Two can go, 20 in all. Short of that, keep them.
+        assert_eq!(pick(25, Some(4)), None);
+        assert_eq!(pick(25, Some(-1)), None);
+        let one = files()[..1].to_vec();
+        assert!(oldest_to_remove(one, "Cloud", "new", 1, None).is_none());
+    }
 
     #[test]
     fn only_the_oldest_dated_copies_expire() {

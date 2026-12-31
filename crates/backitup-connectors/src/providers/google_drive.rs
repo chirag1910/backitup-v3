@@ -1,5 +1,5 @@
 use crate::providers::oauth::{open_browser, pkce_challenge, random_token, wait_for_code};
-use crate::providers::util::{expired_versions, validate_remote_name};
+use crate::providers::util::{expired_versions, oldest_to_remove, validate_remote_name};
 use crate::types::{
     AuthEvent, CancelFlag, Connector, ConnectorDescriptor, ConnectorIcon, ConnectorStatus,
     TransferProgress, UploadReceipt, UploadRequest,
@@ -150,6 +150,12 @@ fn ensure_success(response: Response) -> Result<Response, ConnectorError> {
         Ok(response)
     } else {
         let body = response.text().unwrap_or_default();
+        if body.contains("storageQuotaExceeded") {
+            return Err(ConnectorError::Full {
+                message: "Google Drive is full.".into(),
+                free: None,
+            });
+        }
         Err(ConnectorError::Remote {
             status: status.as_u16(),
             message: error_message(status, &body),
@@ -211,6 +217,8 @@ struct TokenResponse {
 struct DriveFile {
     id: Option<String>,
     name: Option<String>,
+    /// Sent as text; only asked for when making room.
+    size: Option<serde_json::Value>,
     #[serde(rename = "webViewLink")]
     web_view_link: Option<String>,
 }
@@ -227,6 +235,24 @@ struct DriveFileList {
 #[serde(default)]
 struct DriveAbout {
     user: DriveUser,
+    #[serde(rename = "storageQuota")]
+    storage_quota: DriveQuota,
+}
+
+/// Sent as text. An account without a limit has none.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct DriveQuota {
+    limit: Option<String>,
+    usage: Option<String>,
+}
+
+impl DriveQuota {
+    /// Below zero when the account holds more than it may.
+    fn free(&self) -> Option<i64> {
+        let number = |text: &Option<String>| text.as_deref()?.parse::<i64>().ok();
+        Some(number(&self.limit)?.saturating_sub(number(&self.usage)?))
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -364,7 +390,7 @@ impl GoogleDriveConnector {
         access_token: &str,
     ) -> Result<DriveAbout, ConnectorError> {
         let url = format!(
-            "{}/about?fields=user(emailAddress,displayName)",
+            "{}/about?fields=user(emailAddress,displayName),storageQuota(limit,usage)",
             settings.api_base()
         );
         let response = self.http.get(url).bearer_auth(access_token).send()?;
@@ -560,6 +586,66 @@ impl GoogleDriveConnector {
         let response = ensure_success(response)?;
         let list: DriveFileList = response.json()?;
         Ok(list.files.into_iter().next())
+    }
+
+    /// Name, size and id of every file in the BackItUp folder.
+    fn list_copies(
+        &self,
+        settings: &GoogleSettings,
+        token: &str,
+    ) -> Result<Vec<(String, u64, String)>, ConnectorError> {
+        let folder_id = self.ensure_folder(settings, token)?;
+        let query = format!(
+            "'{}' in parents and trashed = false",
+            escape_query_value(&folder_id)
+        );
+        let mut files = Vec::new();
+        let mut page = String::new();
+        loop {
+            let mut params = vec![
+                ("q", query.as_str()),
+                ("spaces", "drive"),
+                ("fields", "nextPageToken,files(id,name,size)"),
+                ("pageSize", "1000"),
+            ];
+            if !page.is_empty() {
+                params.push(("pageToken", page.as_str()));
+            }
+            let response = self
+                .http
+                .get(format!("{}/files", settings.api_base()))
+                .bearer_auth(token)
+                .query(&params)
+                .send()?;
+            let list: DriveFileList = ensure_success(response)?.json()?;
+            files.extend(list.files.into_iter().filter_map(|file| {
+                let size = file
+                    .size
+                    .as_ref()
+                    .and_then(|size| size.as_str()?.parse().ok());
+                Some((file.name?, size.unwrap_or(0), file.id?))
+            }));
+            match list.next_page_token {
+                Some(next) => page = next,
+                None => return Ok(files),
+            }
+        }
+    }
+
+    /// Deleted outright: the trash would still count against the quota.
+    fn delete_file(
+        &self,
+        settings: &GoogleSettings,
+        token: &str,
+        id: &str,
+    ) -> Result<(), ConnectorError> {
+        let response = self
+            .http
+            .delete(format!("{}/files/{id}", settings.api_base()))
+            .bearer_auth(token)
+            .send()?;
+        ensure_success(response)?;
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -816,50 +902,35 @@ impl Connector for GoogleDriveConnector {
     ) -> Result<(), ConnectorError> {
         let settings = parse_settings(settings)?;
         let token = self.access_token(&settings)?;
-        let folder_id = self.ensure_folder(&settings, &token)?;
-        let query = format!(
-            "'{}' in parents and trashed = false",
-            escape_query_value(&folder_id)
-        );
-        let mut files = Vec::new();
-        let mut page = String::new();
-        loop {
-            let mut params = vec![
-                ("q", query.as_str()),
-                ("spaces", "drive"),
-                ("fields", "nextPageToken,files(id,name)"),
-                ("pageSize", "1000"),
-            ];
-            if !page.is_empty() {
-                params.push(("pageToken", page.as_str()));
-            }
-            let response = self
-                .http
-                .get(format!("{}/files", settings.api_base()))
-                .bearer_auth(&token)
-                .query(&params)
-                .send()?;
-            let list: DriveFileList = ensure_success(response)?.json()?;
-            files.extend(
-                list.files
-                    .into_iter()
-                    .filter_map(|file| Some((file.name?, file.id?))),
-            );
-            match list.next_page_token {
-                Some(next) => page = next,
-                None => break,
-            }
-        }
-        // Deleted outright: the trash would still count against the quota.
+        let files = self.list_copies(&settings, &token)?;
+        let files = files.into_iter().map(|(name, _, id)| (name, id));
         for id in expired_versions(files, base, current, keep) {
-            let response = self
-                .http
-                .delete(format!("{}/files/{id}", settings.api_base()))
-                .bearer_auth(&token)
-                .send()?;
-            ensure_success(response)?;
+            self.delete_file(&settings, &token, &id)?;
         }
         Ok(())
+    }
+
+    fn remove_oldest(
+        &self,
+        settings: &serde_json::Value,
+        base: &str,
+        current: &str,
+        needed: u64,
+        free: Option<i64>,
+    ) -> Result<Option<String>, ConnectorError> {
+        let settings = parse_settings(settings)?;
+        let token = self.access_token(&settings)?;
+        // Gmail and Photos share the space, so ask how much is left.
+        let free = match free {
+            Some(free) => Some(free),
+            None => self.fetch_about(&settings, &token)?.storage_quota.free(),
+        };
+        let files = self.list_copies(&settings, &token)?;
+        let Some((name, id)) = oldest_to_remove(files, base, current, needed, free) else {
+            return Ok(None);
+        };
+        self.delete_file(&settings, &token, &id)?;
+        Ok(Some(name))
     }
 
     fn disconnect(&self, settings: &serde_json::Value) -> Result<(), ConnectorError> {

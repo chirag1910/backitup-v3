@@ -946,3 +946,68 @@ fn drive_prune_deletes_only_the_oldest_dated_copies() {
     // The undated copy from an older version counts as the oldest.
     assert_eq!(deleted, ["/drive/v3/files/old", "/drive/v3/files/plain"]);
 }
+
+#[test]
+fn a_full_drive_is_recognised_and_makes_room_only_when_that_helps() {
+    let server = MockServer::start(|request| {
+        if request.method == "POST" && request.path() == "/token" {
+            return MockResponse::json(200, json!({"access_token": "a", "expires_in": 3600}));
+        }
+        if request.method == "DELETE" {
+            return MockResponse::text(204, "");
+        }
+        if request.path() == "/drive/v3/about" {
+            // 5 bytes over what the account may hold.
+            return MockResponse::json(
+                200,
+                json!({"storageQuota": {"limit": "100", "usage": "105"}}),
+            );
+        }
+        if request.method == "POST" {
+            return MockResponse::json(
+                403,
+                json!({"error": {"message": "The user's Drive storage quota has been exceeded.",
+                    "errors": [{"reason": "storageQuotaExceeded"}]}}),
+            );
+        }
+        let q = request.query("q").unwrap_or_default();
+        if q.contains("mimeType") {
+            return MockResponse::json(200, json!({"files": [{"id": "folder-1"}]}));
+        }
+        if q.contains("name = ") {
+            return MockResponse::json(200, json!({"files": []}));
+        }
+        MockResponse::json(
+            200,
+            json!({"files": [
+                {"id": "new", "name": "Cloud 20261228-090000.zip", "size": "40"},
+                {"id": "old", "name": "Cloud 20261226-090000.zip", "size": "40"}
+            ]}),
+        )
+    });
+    let connector = GoogleDriveConnector::new(Arc::new(MemoryVault::new())).unwrap();
+    connector.save_secret(&connected_secret()).unwrap();
+    let settings = serde_json::to_value(settings_for(&server.base)).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("a.zip");
+    std::fs::write(&source, b"data").unwrap();
+    let request = UploadRequest {
+        source,
+        remote_name: "Cloud 20261229-090000.zip".into(),
+        settings: settings.clone(),
+    };
+    let err = connector
+        .upload(&request, &CancelFlag::new(), Arc::new(|_| {}))
+        .unwrap_err();
+    assert!(matches!(err, ConnectorError::Full { .. }), "{err}");
+
+    let make_room = |needed| {
+        connector
+            .remove_oldest(&settings, "Cloud", &request.remote_name, needed, None)
+            .unwrap()
+    };
+    // Only the older one can go: 40 - 5 = 35 bytes of room.
+    assert_eq!(make_room(36), None);
+    assert!(server.requests().iter().all(|one| one.method != "DELETE"));
+    assert_eq!(make_room(35).as_deref(), Some("Cloud 20261226-090000.zip"));
+}

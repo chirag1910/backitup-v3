@@ -16,6 +16,9 @@ pub enum ConnectorError {
     Cancelled,
     #[error("secure storage error: {0}")]
     Vault(String),
+    /// There is no room at the destination. `free` is what was left, if known.
+    #[error("{message}")]
+    Full { message: String, free: Option<i64> },
     #[error("remote service returned HTTP {status}: {message}")]
     Remote { status: u16, message: String },
 }

@@ -106,8 +106,8 @@ pub struct HistoryPage {
 pub use schedule::{apply_schedule, repair_schedule, schedule_query, task_name, TASK_NAME};
 
 use backitup_connectors::{
-    AuthEvent, CancelFlag, ConnectorRegistry, ConnectorStatus, KeyringVault, MemoryVault,
-    SecretVault, TransferProgress, UploadReceipt, UploadRequest,
+    AuthEvent, CancelFlag, ConnectorError, ConnectorRegistry, ConnectorStatus, KeyringVault,
+    MemoryVault, SecretVault, TransferProgress, UploadReceipt, UploadRequest,
 };
 use backitup_core::{
     AppConfig, DiskFullPolicy, HookConfig, TimestampMs, DATABASE_FILE, DEFAULT_ARCHIVE_NAME,
@@ -1118,11 +1118,25 @@ impl AppService {
             settings: record.settings.clone(),
         };
         let started = Instant::now();
-        let result = connector.upload(&request, &cancel, progress);
+        let base = backitup_core::strip_archive_extensions(config.upload.remote_name.trim());
+        let policy = config
+            .upload
+            .full_policy(&connector_id, config.backup.on_disk_full);
+        let result = upload_making_room(
+            policy,
+            || connector.upload(&request, &cancel, Arc::clone(&progress)),
+            |free| {
+                let needed = metadata.len();
+                connector.remove_oldest(&record.settings, &base, &request.remote_name, needed, free)
+            },
+            |name| {
+                let message = format!("Removed an old copy to make room: {name}");
+                let _ = events.send(JobEvent::Info(message));
+            },
+        );
         let mut hook_errors = Vec::new();
         // Also when one is kept, to clear what a higher number left behind.
         if result.is_ok() {
-            let base = backitup_core::strip_archive_extensions(config.upload.remote_name.trim());
             if let Err(err) = connector.prune(&record.settings, &base, &request.remote_name, keep) {
                 let message = format!("Could not remove old copies: {err}");
                 let _ = events.send(JobEvent::Info(message.clone()));
@@ -1563,6 +1577,35 @@ fn run_archive_with_policy(
 /// the oldest managed snapshot one at a time. The retry loop is generic over
 /// the attempt so its policy can be tested deterministically without filling
 /// a real disk.
+/// Copy, and where the destination is full and `policy` allows, delete its
+/// oldest copy and try again until it fits or `remove` finds nothing to delete.
+fn upload_making_room<T>(
+    policy: DiskFullPolicy,
+    mut upload: impl FnMut() -> std::result::Result<T, ConnectorError>,
+    mut remove: impl FnMut(Option<i64>) -> std::result::Result<Option<String>, ConnectorError>,
+    mut removed: impl FnMut(&str),
+) -> std::result::Result<T, ConnectorError> {
+    loop {
+        match upload() {
+            Err(ConnectorError::Full { message, free })
+                if policy == DiskFullPolicy::DeleteOldest =>
+            {
+                let why = match remove(free) {
+                    Ok(Some(name)) => {
+                        removed(&name);
+                        continue;
+                    }
+                    Ok(None) => "Deleting old copies wouldn't make enough room.".to_string(),
+                    Err(err) => format!("An old copy couldn't be deleted: {err}"),
+                };
+                let message = format!("{message} {why}");
+                return Err(ConnectorError::Full { message, free });
+            }
+            other => return other,
+        }
+    }
+}
+
 fn run_with_disk_full_policy<T>(
     policy: DiskFullPolicy,
     candidates: &mut std::collections::VecDeque<PathBuf>,
@@ -1788,6 +1831,40 @@ pub fn default_archive_name() -> &'static str {
 
 #[cfg(test)]
 mod retention_tests {
+    #[test]
+    fn a_full_destination_is_cleared_only_when_allowed() {
+        use super::{upload_making_room, ConnectorError, DiskFullPolicy};
+        let run = |policy, room_after: u32, copies: u32| {
+            let (tried, left) = (std::cell::Cell::new(0), std::cell::Cell::new(copies));
+            let result = upload_making_room(
+                policy,
+                || {
+                    tried.set(tried.get() + 1);
+                    if tried.get() > room_after {
+                        return Ok(());
+                    }
+                    Err(ConnectorError::Full {
+                        message: "Full.".into(),
+                        free: None,
+                    })
+                },
+                |_| {
+                    Ok((left.get() > 0).then(|| {
+                        left.set(left.get() - 1);
+                        "old".to_string()
+                    }))
+                },
+                |_| {},
+            );
+            (result.map_err(|err| err.to_string()), copies - left.get())
+        };
+        assert_eq!(run(DiskFullPolicy::DeleteOldest, 2, 5), (Ok(()), 2));
+        assert_eq!(run(DiskFullPolicy::Fail, 2, 5), (Err("Full.".into()), 0));
+        let (result, removed) = run(DiskFullPolicy::DeleteOldest, 9, 3);
+        assert_eq!(removed, 3);
+        assert!(result.unwrap_err().contains("enough room"));
+    }
+
     use super::*;
     use std::collections::VecDeque;
     use std::sync::mpsc;

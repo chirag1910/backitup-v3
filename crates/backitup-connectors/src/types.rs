@@ -157,6 +157,20 @@ pub trait Connector: Send + Sync {
     ) -> Result<(), ConnectorError> {
         Ok(())
     }
+    /// Make room by deleting the oldest dated copy of `base`, when `needed`
+    /// bytes did not fit in `free`. The newest older copy always stays, and
+    /// nothing is deleted if deleting every other would still not be enough.
+    /// Returns the name of the copy deleted.
+    fn remove_oldest(
+        &self,
+        _settings: &serde_json::Value,
+        _base: &str,
+        _current: &str,
+        _needed: u64,
+        _free: Option<i64>,
+    ) -> Result<Option<String>, ConnectorError> {
+        Ok(None)
+    }
     /// Remove cached credentials. Non-secret configuration is left intact.
     fn disconnect(&self, settings: &serde_json::Value) -> Result<(), ConnectorError>;
 }

@@ -376,6 +376,9 @@ pub struct UploadConfig {
     /// Destinations that keep their own number of copies. The others follow
     /// the number of backups kept.
     pub keep: std::collections::BTreeMap<String, u32>,
+    /// What a destination does when it is full. The others do what the backup
+    /// does when its drive is full.
+    pub on_full: std::collections::BTreeMap<String, DiskFullPolicy>,
     pub on_success: HookConfig,
     pub on_failure: HookConfig,
 }
@@ -387,6 +390,7 @@ impl Default for UploadConfig {
             connector_ids: Vec::new(),
             remote_name: DEFAULT_ARCHIVE_NAME.to_string(),
             keep: Default::default(),
+            on_full: Default::default(),
             on_success: HookConfig::default(),
             on_failure: HookConfig::default(),
         }
@@ -401,6 +405,11 @@ impl UploadConfig {
     /// How many copies `id` keeps, when `backups` backups are kept.
     pub fn keep_for(&self, id: &str, backups: u32) -> u32 {
         self.keep.get(id).copied().unwrap_or(backups)
+    }
+
+    /// What `id` does when full, when the backup's own drive does `backups`.
+    pub fn full_policy(&self, id: &str, backups: DiskFullPolicy) -> DiskFullPolicy {
+        self.on_full.get(id).copied().unwrap_or(backups)
     }
 
     /// Turn copying to one destination on or off, leaving the others alone.
