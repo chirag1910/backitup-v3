@@ -1,5 +1,10 @@
 # Changes
 
+## Unreleased
+
+- A full Google Drive or folder can now delete its oldest copy to make room, chosen for each destination.
+- Destinations have the same options, and "Copy every backup here" is now "Copy automatically".
+
 ## 3.5.0
 
 - Several backup plans, each with its own files, options, destinations and history. Your current setup becomes the first one.

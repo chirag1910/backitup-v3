@@ -1688,7 +1688,11 @@ impl BackitupApp {
         let drive = views.iter().find(|view| view.descriptor.id == DRIVE);
         let onedrive = views.iter().find(|view| view.descriptor.id == ONEDRIVE);
         let local_on = self.connected(LOCAL);
-        let backups = self.backup_draft.keep_snapshots;
+        // What a destination does unless it has a choice of its own.
+        let inherited = (
+            self.backup_draft.keep_snapshots,
+            self.backup_draft.on_disk_full,
+        );
 
         let mut connect_folder = false;
         let mut choose = false;
@@ -1728,19 +1732,6 @@ impl BackitupApp {
                     );
                 }
             }
-            card.row(
-                ui,
-                "Check each copy",
-                "Reads the copy back to make sure it matches.",
-                40.0,
-                |ui| {
-                    if toggle_switch(ui, p, &mut self.local_verify_draft, idle).changed()
-                        && local_on
-                    {
-                        connect_folder = true;
-                    }
-                },
-            );
             if local_on {
                 destination_actions(
                     ui,
@@ -1752,7 +1743,13 @@ impl BackitupApp {
                     &mut copy_to,
                     &mut disconnect,
                 );
-                copy_switch(ui, p, card, &mut self.upload_draft, LOCAL, backups, idle);
+                copy_options(ui, p, card, &mut self.upload_draft, LOCAL, inherited, idle);
+                let note = "Reads the copy back to make sure it matches.";
+                card.row(ui, "Check each copy", note, 40.0, |ui| {
+                    if toggle_switch(ui, p, &mut self.local_verify_draft, idle).changed() {
+                        connect_folder = true;
+                    }
+                });
             }
         });
 
@@ -1773,7 +1770,7 @@ impl BackitupApp {
                     &mut copy_to,
                     &mut disconnect,
                 );
-                copy_switch(ui, p, card, &mut self.upload_draft, DRIVE, backups, idle);
+                copy_options(ui, p, card, &mut self.upload_draft, DRIVE, inherited, idle);
             } else if self.cloud_ready(DRIVE) {
                 let width = button_width(ui, "Connect", Some(Icon::External));
                 card.row(
@@ -1821,7 +1818,15 @@ impl BackitupApp {
                     &mut copy_to,
                     &mut disconnect,
                 );
-                copy_switch(ui, p, card, &mut self.upload_draft, ONEDRIVE, backups, idle);
+                copy_options(
+                    ui,
+                    p,
+                    card,
+                    &mut self.upload_draft,
+                    ONEDRIVE,
+                    inherited,
+                    idle,
+                );
             } else if self.cloud_ready(ONEDRIVE) {
                 let width = button_width(ui, "Connect", Some(Icon::External));
                 card.row(
@@ -2820,21 +2825,21 @@ fn destination_actions(
     );
 }
 
-/// Each destination has its own switch, so several can be on at once.
-fn copy_switch(
+/// What each destination can be told, the same for all of them.
+fn copy_options(
     ui: &mut Ui,
     p: &Palette,
     card: &mut Card,
     upload: &mut UploadConfig,
     id: &str,
-    backups: u32,
+    (backups, full): (u32, DiskFullPolicy),
     idle: bool,
 ) {
     let mut on = upload.copies_to(id);
     card.row(
         ui,
-        "Copy every backup here",
-        "New backups are copied without you asking.",
+        "Copy automatically",
+        "After every backup.",
         40.0,
         |ui| {
             if toggle_switch(ui, p, &mut on, idle).changed() {
@@ -2869,6 +2874,15 @@ fn copy_switch(
             },
         );
     }
+    let note = "Delete oldest removes old copies to make room. The newest stays.";
+    card.row(ui, "When it's full", note, 264.0, |ui| {
+        let now = upload.full_policy(id, full);
+        let mut choice = usize::from(now == DiskFullPolicy::DeleteOldest);
+        if segmented(ui, p, &["Stop", "Delete oldest"], &mut choice, idle) {
+            let chosen = [DiskFullPolicy::Fail, DiskFullPolicy::DeleteOldest][choice];
+            upload.on_full.insert(id.to_string(), chosen);
+        }
+    });
 }
 
 fn picked_items(

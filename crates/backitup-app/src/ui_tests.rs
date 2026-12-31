@@ -570,8 +570,21 @@ fn second_copy_folder_connects_copies_and_disconnects() {
     assert!(h.sees("Copy latest now"), "folder was not saved");
     h.toggle("Check each copy");
     h.finish_job();
-    h.toggle("Copy every backup here");
+    h.toggle("Copy automatically");
     assert!(h.config().upload.copies_to("local-folder"));
+    let full = |h: &Harness| {
+        let config = h.config();
+        config
+            .upload
+            .full_policy("local-folder", config.backup.on_disk_full)
+    };
+    assert_eq!(full(&h), backitup_core::DiskFullPolicy::Fail);
+    h.click("Delete oldest");
+    assert_eq!(full(&h), backitup_core::DiskFullPolicy::DeleteOldest);
+    // The "connected" message sits in the corner; look at the page itself.
+    h.app.toasts.clear();
+    h.run(Vec::new());
+    h.assert_layout("Destinations with a folder");
 
     h.open("Home");
     h.click("Back up now");
