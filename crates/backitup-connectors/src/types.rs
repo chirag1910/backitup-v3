@@ -157,19 +157,21 @@ pub trait Connector: Send + Sync {
     ) -> Result<(), ConnectorError> {
         Ok(())
     }
-    /// Make room by deleting the oldest dated copy of `base`, when `needed`
-    /// bytes did not fit in `free`. The newest older copy always stays, and
-    /// nothing is deleted if deleting every other would still not be enough.
-    /// Returns the name of the copy deleted.
-    fn remove_oldest(
+    /// Make room for `needed` bytes when only `free` were available, by deleting
+    /// the oldest dated copies of `base`: all that is needed in one go, and no
+    /// more. The newest older copy always stays, and nothing is deleted if
+    /// deleting every other would not be enough. `removed` is told each name.
+    /// Returns whether it is worth trying the copy again.
+    fn make_room(
         &self,
         _settings: &serde_json::Value,
         _base: &str,
         _current: &str,
         _needed: u64,
         _free: Option<i64>,
-    ) -> Result<Option<String>, ConnectorError> {
-        Ok(None)
+        _removed: &mut dyn FnMut(&str),
+    ) -> Result<bool, ConnectorError> {
+        Ok(false)
     }
     /// Remove cached credentials. Non-secret configuration is left intact.
     fn disconnect(&self, settings: &serde_json::Value) -> Result<(), ConnectorError>;

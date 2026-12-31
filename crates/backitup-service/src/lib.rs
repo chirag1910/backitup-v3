@@ -130,7 +130,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Windows Credential Manager key under the `BackItUp` service for the
 /// optional password used to encrypt newly produced archives.
@@ -1127,22 +1127,52 @@ impl AppService {
         let policy = config
             .upload
             .full_policy(&connector_id, config.backup.on_disk_full);
-        let result = upload_making_room(
-            policy,
+        // Deleting happens once. Until a copy gets through, don't delete again:
+        // the space may only be slow to show.
+        let blocked = policy == DiskFullPolicy::DeleteOldest
+            && deleted_without_success(&store.list_transfers(50)?, &connector_id);
+        let mut result = upload_making_room(
+            if blocked {
+                DiskFullPolicy::Fail
+            } else {
+                policy
+            },
             || connector.upload(&request, &cancel, Arc::clone(&progress)),
             |free| {
-                let needed = metadata.len();
-                connector.remove_oldest(&record.settings, &base, &request.remote_name, needed, free)
+                connector.make_room(
+                    &record.settings,
+                    &base,
+                    &request.remote_name,
+                    metadata.len(),
+                    free,
+                    &mut |name| {
+                        // The copy goes on even if the note can't be written.
+                        if let Err(err) = store.note_freed(Freed::Copy, transfer_id, name) {
+                            self.log_error("upload", &err.to_string());
+                        }
+                        let message = format!("Removed an old copy to make room: {name}");
+                        let _ = events.send(JobEvent::Info(message));
+                    },
+                )
             },
-            |name| {
-                // The copy goes on even if the note can't be written.
-                if let Err(err) = store.note_freed(Freed::Copy, transfer_id, name) {
-                    self.log_error("upload", &err.to_string());
-                }
-                let message = format!("Removed an old copy to make room: {name}");
+            |delay| {
+                let message = "Waiting for the freed space to show\u{2026}".to_string();
                 let _ = events.send(JobEvent::Info(message));
+                let until = Instant::now() + delay;
+                while Instant::now() < until {
+                    cancel.checkpoint()?;
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                cancel.checkpoint()
             },
         );
+        if blocked {
+            if let Err(ConnectorError::Full { message, .. }) = &mut result {
+                message.push_str(
+                    " Nothing was deleted: copies were already removed and none has got through since.",
+                );
+            }
+        }
         let mut hook_errors = Vec::new();
         // Also when one is kept, to clear what a higher number left behind.
         if result.is_ok() {
@@ -1590,33 +1620,51 @@ fn run_archive_with_policy(
     )
 }
 
-/// Copy, and where the destination is full and `policy` allows, delete its
-/// oldest copy and try again until it fits or `remove` finds nothing to delete.
+/// How long to wait, in turn, for freed space to show.
+const ROOM_WAITS: [u64; 4] = [5, 15, 30, 60];
+
+/// Whether copies were deleted for room at `connector` and none has got through
+/// since. `transfers` is newest first.
+fn deleted_without_success(transfers: &[TransferRecord], connector: &str) -> bool {
+    transfers
+        .iter()
+        .filter(|one| one.connector_id == connector)
+        .take_while(|one| one.status != RunStatus::Success)
+        .any(|one| !one.freed.is_empty())
+}
+
+/// Copy, and where the destination is full and `policy` allows, make room once
+/// and try again, waiting between tries. Nothing is deleted a second time: a
+/// service can take a while to count freed space, and reads as still full.
 fn upload_making_room<T>(
     policy: DiskFullPolicy,
     mut upload: impl FnMut() -> std::result::Result<T, ConnectorError>,
-    mut remove: impl FnMut(Option<i64>) -> std::result::Result<Option<String>, ConnectorError>,
-    mut removed: impl FnMut(&str),
+    make_room: impl FnOnce(Option<i64>) -> std::result::Result<bool, ConnectorError>,
+    mut wait: impl FnMut(Duration) -> std::result::Result<(), ConnectorError>,
 ) -> std::result::Result<T, ConnectorError> {
-    loop {
-        match upload() {
-            Err(ConnectorError::Full { message, free })
-                if policy == DiskFullPolicy::DeleteOldest =>
-            {
-                let why = match remove(free) {
-                    Ok(Some(name)) => {
-                        removed(&name);
-                        continue;
-                    }
-                    Ok(None) => "Deleting old copies wouldn't make enough room.".to_string(),
-                    Err(err) => format!("An old copy couldn't be deleted: {err}"),
-                };
-                let message = format!("{message} {why}");
-                return Err(ConnectorError::Full { message, free });
-            }
-            other => return other,
+    let (message, free) = match upload() {
+        Err(ConnectorError::Full { message, free }) if policy == DiskFullPolicy::DeleteOldest => {
+            (message, free)
         }
-    }
+        other => return other,
+    };
+    let why = match make_room(free) {
+        Ok(true) => {
+            for seconds in ROOM_WAITS {
+                wait(Duration::from_secs(seconds))?;
+                match upload() {
+                    Err(ConnectorError::Full { .. }) => {}
+                    other => return other,
+                }
+            }
+            "It still reads as full. Freed space can take a while to show, so try again later."
+                .to_string()
+        }
+        Ok(false) => "Deleting old copies wouldn't make enough room.".to_string(),
+        Err(err) => format!("An old copy couldn't be deleted: {err}"),
+    };
+    let message = format!("{message} {why}");
+    Err(ConnectorError::Full { message, free })
 }
 
 /// Retry an archive-producing attempt after a storage-full error by deleting
@@ -1849,15 +1897,16 @@ pub fn default_archive_name() -> &'static str {
 #[cfg(test)]
 mod retention_tests {
     #[test]
-    fn a_full_destination_is_cleared_only_when_allowed() {
+    fn a_destination_slow_to_free_space_is_cleared_only_once() {
         use super::{upload_making_room, ConnectorError, DiskFullPolicy};
-        let run = |policy, room_after: u32, copies: u32| {
-            let (tried, left) = (std::cell::Cell::new(0), std::cell::Cell::new(copies));
+        // `refused`: how many tries read as full before one gets through.
+        let run = |policy, refused: u32, enough: bool| {
+            let (mut tried, mut cleared, mut waited) = (0, 0, 0);
             let result = upload_making_room(
                 policy,
                 || {
-                    tried.set(tried.get() + 1);
-                    if tried.get() > room_after {
+                    tried += 1;
+                    if tried > refused {
                         return Ok(());
                     }
                     Err(ConnectorError::Full {
@@ -1866,20 +1915,62 @@ mod retention_tests {
                     })
                 },
                 |_| {
-                    Ok((left.get() > 0).then(|| {
-                        left.set(left.get() - 1);
-                        "old".to_string()
-                    }))
+                    cleared += 1;
+                    Ok(enough)
                 },
-                |_| {},
+                |delay| {
+                    waited += delay.as_secs();
+                    Ok(())
+                },
             );
-            (result.map_err(|err| err.to_string()), copies - left.get())
+            (result.map_err(|err| err.to_string()), cleared, waited)
         };
-        assert_eq!(run(DiskFullPolicy::DeleteOldest, 2, 5), (Ok(()), 2));
-        assert_eq!(run(DiskFullPolicy::Fail, 2, 5), (Err("Full.".into()), 0));
-        let (result, removed) = run(DiskFullPolicy::DeleteOldest, 9, 3);
-        assert_eq!(removed, 3);
+        let delete = DiskFullPolicy::DeleteOldest;
+        assert_eq!(run(delete, 3, true), (Ok(()), 1, 50));
+        let (result, cleared, waited) = run(delete, 99, true);
+        assert_eq!((cleared, waited), (1, 110));
+        assert!(result.unwrap_err().contains("try again later"));
+        let (result, cleared, waited) = run(delete, 99, false);
+        assert_eq!((cleared, waited), (1, 0));
         assert!(result.unwrap_err().contains("enough room"));
+        assert_eq!(
+            run(DiskFullPolicy::Fail, 1, true),
+            (Err("Full.".into()), 0, 0)
+        );
+    }
+
+    #[test]
+    fn nothing_more_is_deleted_until_a_copy_gets_through() {
+        let store = Store::open_in_memory().unwrap();
+        let copy = |status, freed: bool| {
+            let path = Path::new("a.zip");
+            let id = store
+                .begin_transfer(None, "google-drive", path, "a.zip", 1)
+                .unwrap();
+            if freed {
+                store.note_freed(Freed::Copy, id, "old.zip").unwrap();
+            }
+            let finish = FinishTransfer {
+                status,
+                ..Default::default()
+            };
+            store.finish_transfer(id, &finish).unwrap();
+        };
+        let blocked = || {
+            let all = store.list_transfers(50).unwrap();
+            deleted_without_success(&all, "google-drive")
+        };
+        copy(RunStatus::Failed, false);
+        assert!(!blocked());
+        copy(RunStatus::Failed, true);
+        copy(RunStatus::Failed, false);
+        assert!(blocked());
+        assert!(!deleted_without_success(
+            &store.list_transfers(50).unwrap(),
+            "local-folder"
+        ));
+        copy(RunStatus::Success, false);
+        assert!(!blocked());
     }
 
     use super::*;

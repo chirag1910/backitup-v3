@@ -38,27 +38,36 @@ pub(crate) fn expired_versions<T>(
         .collect()
 }
 
-/// Which copy to delete to make room: the oldest of `files` (name, size, and
-/// how to delete it), sparing the newest one. Nothing, if even deleting all the
-/// others would not fit `needed` bytes.
-pub(crate) fn oldest_to_remove<T>(
+/// Which copies to delete, oldest first, so that `needed` bytes fit where `free`
+/// are available. `files` are (name, size, how to delete it); the newest older
+/// one is never picked. None, if even deleting all the others would not be
+/// enough; none of them, if there is already room.
+pub(crate) fn copies_to_remove<T>(
     files: Vec<(String, u64, T)>,
     base: &str,
     current: &str,
     needed: u64,
     free: Option<i64>,
-) -> Option<(String, T)> {
+) -> Option<Vec<(String, T)>> {
     let files = files
         .into_iter()
         .map(|(name, size, file)| (name.clone(), (name, size, file)));
-    let mut spare = expired_versions(files, base, current, 2);
-    if let Some(free) = free {
-        let freed: i128 = spare.iter().map(|(_, size, _)| i128::from(*size)).sum();
-        if i128::from(free) + freed < i128::from(needed) {
-            return None;
+    let oldest_first = expired_versions(files, base, current, 2).into_iter().rev();
+    // With no way to know what is missing, one copy is all that may go.
+    let Some(free) = free else {
+        let (name, _, file) = { oldest_first }.next()?;
+        return Some(vec![(name, file)]);
+    };
+    let mut short = i128::from(needed) - i128::from(free);
+    let mut picked = Vec::new();
+    for (name, size, file) in oldest_first {
+        if short <= 0 {
+            break;
         }
+        short -= i128::from(size);
+        picked.push((name, file));
     }
-    spare.pop().map(|(name, _, file)| (name, file))
+    (short <= 0).then_some(picked)
 }
 
 /// `name` is the archive called `base`, with no date.
@@ -82,29 +91,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn making_room_spares_the_newest_and_never_deletes_in_vain() {
+    fn making_room_takes_only_what_is_missing_and_never_the_newest() {
         let files = || {
             [
                 ("Cloud 20261228-090000.zip", 10),
                 ("Cloud 20261226-090000.zip", 10),
                 ("Cloud 20261227-090000.zip", 10),
+                ("Cloud 20261225-090000.zip", 10),
                 ("Other 20261201-090000.zip", 90),
             ]
             .map(|(name, size)| (name.to_string(), size, ()))
             .to_vec()
         };
         let pick = |needed, free| {
-            oldest_to_remove(files(), "Cloud", "Cloud 20261229-090000.zip", needed, free)
-                .map(|(name, ())| name)
+            copies_to_remove(files(), "Cloud", "Cloud 20261229-090000.zip", needed, free).map(
+                |picked| {
+                    let days = picked.iter().map(|(name, ())| name[12..14].to_string());
+                    days.collect::<Vec<_>>().join(" ")
+                },
+            )
         };
-        let oldest = Some("Cloud 20261226-090000.zip".to_string());
-        assert_eq!(pick(15, Some(0)), oldest);
-        assert_eq!(pick(15, None), oldest);
-        // Two can go, 20 in all. Short of that, keep them.
-        assert_eq!(pick(25, Some(4)), None);
-        assert_eq!(pick(25, Some(-1)), None);
+        let days = |text: &str| Some(text.to_string());
+        assert_eq!(pick(15, Some(5)), days("25"));
+        assert_eq!(pick(25, Some(5)), days("25 26"));
+        assert_eq!(pick(15, Some(-10)), days("25 26 27"));
+        assert_eq!(pick(15, Some(20)), days(""));
+        assert_eq!(pick(15, None), days("25"));
+        // Three can go, 30 in all. Short of that, keep them.
+        assert_eq!(pick(45, Some(4)), None);
         let one = files()[..1].to_vec();
-        assert!(oldest_to_remove(one, "Cloud", "new", 1, None).is_none());
+        assert!(copies_to_remove(one, "Cloud", "new", 1, None).is_none());
     }
 
     #[test]

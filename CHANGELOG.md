@@ -1,5 +1,9 @@
 # Changes
 
+## 3.5.2
+
+- Fixed: making room on Google Drive could delete far more copies than needed. It now deletes only what is missing, once, and waits for the space to show.
+
 ## 3.5.1
 
 - Fixed: with "Delete oldest", a drive filled by other files could cost you every earlier backup. The newest one now stays.

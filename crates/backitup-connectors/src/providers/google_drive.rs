@@ -1,5 +1,5 @@
 use crate::providers::oauth::{open_browser, pkce_challenge, random_token, wait_for_code};
-use crate::providers::util::{expired_versions, oldest_to_remove, validate_remote_name};
+use crate::providers::util::{copies_to_remove, expired_versions, validate_remote_name};
 use crate::types::{
     AuthEvent, CancelFlag, Connector, ConnectorDescriptor, ConnectorIcon, ConnectorStatus,
     TransferProgress, UploadReceipt, UploadRequest,
@@ -910,14 +910,15 @@ impl Connector for GoogleDriveConnector {
         Ok(())
     }
 
-    fn remove_oldest(
+    fn make_room(
         &self,
         settings: &serde_json::Value,
         base: &str,
         current: &str,
         needed: u64,
         free: Option<i64>,
-    ) -> Result<Option<String>, ConnectorError> {
+        removed: &mut dyn FnMut(&str),
+    ) -> Result<bool, ConnectorError> {
         let settings = parse_settings(settings)?;
         let token = self.access_token(&settings)?;
         // Gmail and Photos share the space, so ask how much is left.
@@ -926,11 +927,14 @@ impl Connector for GoogleDriveConnector {
             None => self.fetch_about(&settings, &token)?.storage_quota.free(),
         };
         let files = self.list_copies(&settings, &token)?;
-        let Some((name, id)) = oldest_to_remove(files, base, current, needed, free) else {
-            return Ok(None);
+        let Some(picked) = copies_to_remove(files, base, current, needed, free) else {
+            return Ok(false);
         };
-        self.delete_file(&settings, &token, &id)?;
-        Ok(Some(name))
+        for (name, id) in picked {
+            self.delete_file(&settings, &token, &id)?;
+            removed(&name);
+        }
+        Ok(true)
     }
 
     fn disconnect(&self, settings: &serde_json::Value) -> Result<(), ConnectorError> {

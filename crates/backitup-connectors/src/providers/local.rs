@@ -1,5 +1,5 @@
 use crate::providers::util::{
-    atomic_replace, expired_versions, oldest_to_remove, validate_remote_name,
+    atomic_replace, copies_to_remove, expired_versions, validate_remote_name,
 };
 use crate::types::{
     AuthEvent, CancelFlag, Connector, ConnectorDescriptor, ConnectorIcon, ConnectorStatus,
@@ -153,14 +153,15 @@ impl Connector for LocalFolderConnector {
         Ok(())
     }
 
-    fn remove_oldest(
+    fn make_room(
         &self,
         settings: &serde_json::Value,
         base: &str,
         current: &str,
         needed: u64,
         free: Option<i64>,
-    ) -> Result<Option<String>, ConnectorError> {
+        removed: &mut dyn FnMut(&str),
+    ) -> Result<bool, ConnectorError> {
         let folder = normalized_destination(&parse_settings(settings)?)?;
         let mut files = Vec::new();
         for entry in fs::read_dir(folder)? {
@@ -171,11 +172,14 @@ impl Connector for LocalFolderConnector {
                 files.push((name, metadata.len(), entry.path()));
             }
         }
-        let Some((name, path)) = oldest_to_remove(files, base, current, needed, free) else {
-            return Ok(None);
+        let Some(picked) = copies_to_remove(files, base, current, needed, free) else {
+            return Ok(false);
         };
-        fs::remove_file(path)?;
-        Ok(Some(name))
+        for (name, path) in picked {
+            fs::remove_file(path)?;
+            removed(&name);
+        }
+        Ok(true)
     }
 
     fn upload(

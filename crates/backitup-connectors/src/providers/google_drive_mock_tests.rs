@@ -1002,12 +1002,22 @@ fn a_full_drive_is_recognised_and_makes_room_only_when_that_helps() {
     assert!(matches!(err, ConnectorError::Full { .. }), "{err}");
 
     let make_room = |needed| {
-        connector
-            .remove_oldest(&settings, "Cloud", &request.remote_name, needed, None)
-            .unwrap()
+        let mut removed = Vec::new();
+        let worth = connector
+            .make_room(
+                &settings,
+                "Cloud",
+                &request.remote_name,
+                needed,
+                None,
+                &mut |name| removed.push(name.to_string()),
+            )
+            .unwrap();
+        (worth, removed)
     };
     // Only the older one can go: 40 - 5 = 35 bytes of room.
-    assert_eq!(make_room(36), None);
+    assert_eq!(make_room(36), (false, vec![]));
     assert!(server.requests().iter().all(|one| one.method != "DELETE"));
-    assert_eq!(make_room(35).as_deref(), Some("Cloud 20261226-090000.zip"));
+    let old = "Cloud 20261226-090000.zip".to_string();
+    assert_eq!(make_room(35), (true, vec![old]));
 }
