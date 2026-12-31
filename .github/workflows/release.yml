@@ -2,7 +2,8 @@ name: Build and release
 
 # Builds the installer, the only download. A release is published when a v*
 # tag is pushed, or when this workflow is run by hand with "release" ticked,
-# which also creates the tag. Everyday checks are in ci.yml.
+# which also creates the tag. A failed check or
+# test stops it, and nothing is published.
 on:
   push:
     tags: ["v*"]
@@ -47,8 +48,7 @@ jobs:
 
       - run: cargo fmt --all --check
       # Tests are optimized like the program, so the libraries are compiled once.
-      # Keep both steps' settings the same, or they are compiled again. ci.yml
-      # also runs the tests unoptimized.
+      # Keep both steps' settings the same, or they are compiled again.
       - run: cargo test --release --workspace --locked
         env:
           BACKITUP_DISABLE_NOTIFICATIONS: "1"

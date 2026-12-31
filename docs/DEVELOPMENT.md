@@ -17,15 +17,14 @@ If the checkout has a `.tools` folder, the Makefile uses the toolchain inside it
 | `make cli ARGS="status"` | Run a command. |
 | `make check` | Fast compile check. |
 | `make test` | All tests. |
-| `make fmt` | Tidy the code. CI fails if it is not tidy. |
+| `make fmt` | Tidy the code. A release fails if it is not tidy. |
 | `make build` | Release build: `target\release\backitup.exe`. |
 | `make installer` | Build the setup program into `dist\`. |
 | `make clean` | Delete build output. |
 
 ## Automation on GitHub
 
-- `.github/workflows/ci.yml` runs on every push to `main` and on pull requests: formatting and tests. Release builds happen only in `release.yml`.
-- `.github/workflows/release.yml` builds the installer. It runs for `v*` tags, or by hand.
+- `.github/workflows/release.yml` builds the installer. It runs for `v*` tags, or by hand. It checks formatting and runs the tests first; if either fails, nothing is published. Ordinary pushes are not checked on GitHub.
 
 ## Make a release
 
