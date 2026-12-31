@@ -3037,7 +3037,7 @@ fn freed_note(ui: &mut Ui, p: &Palette, card: &mut Card, what: &str, names: &[St
         ),
     };
     let text = format!("Deleted {old} to make room: {}", names.join(", "));
-    card.block(ui, |ui| {
+    card.more(ui, |ui| {
         let text = egui::RichText::new(text)
             .font(theme::regular(12.0))
             .color(p.warning);

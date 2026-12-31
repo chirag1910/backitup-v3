@@ -376,6 +376,15 @@ impl Card<'_> {
         add(ui)
     }
 
+    /// Something that belongs to the row above, so no line parts them. It
+    /// starts where that row's text does.
+    pub fn more(&mut self, ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+        ui.horizontal(|ui| {
+            ui.add_space(28.0);
+            ui.vertical(add);
+        });
+    }
+
     /// A name and hint with a control under them.
     pub fn field<R>(
         &mut self,
