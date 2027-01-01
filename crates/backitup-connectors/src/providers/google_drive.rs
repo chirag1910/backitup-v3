@@ -7,10 +7,10 @@ use crate::types::{
 use crate::vault::SecretVault;
 use crate::{ConnectorError, GOOGLE_DRIVE_ID};
 use reqwest::blocking::{Body, Client, Response};
-use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, LOCATION};
+use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, LOCATION, RANGE};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::net::TcpListener;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,6 +23,12 @@ const DEFAULT_REVOKE_URL: &str = "https://oauth2.googleapis.com/revoke";
 const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive.file openid email";
 const FOLDER_NAME: &str = "BackItUp";
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(80);
+/// One request of an upload. Each has the whole time limit to itself, so a big
+/// file on a slow line still gets there. Google wants multiples of 256 KiB.
+const CHUNK: u64 = if cfg!(test) { 256 * 1024 } else { 8 * 1024 * 1024 };
+/// Failures in a row before an upload is given up.
+const TRIES: u32 = 6;
+const RETRY_STEP: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 1000 });
 
 /// Non-secret Google Drive configuration. OAuth test overrides are optional
 /// fields used only by the integration tests and self-hosted mock servers.
@@ -546,6 +552,105 @@ impl GoogleDriveConnector {
         })
     }
 
+    /// Send the file to an upload address a chunk at a time, carrying on from
+    /// what Google says it has after a dropped connection or a busy server.
+    fn send_file(
+        &self,
+        settings: &GoogleSettings,
+        location: &str,
+        request: &UploadRequest,
+        total: u64,
+        cancel: &CancelFlag,
+        progress: &Arc<dyn Fn(TransferProgress) + Send + Sync>,
+    ) -> Result<Response, ConnectorError> {
+        let mime = mime_type(&request.remote_name);
+        let mut offset = 0u64;
+        let mut failures = 0u32;
+        // After a failure, ask how far it got before sending any more.
+        let mut ask = false;
+        loop {
+            cancel.checkpoint()?;
+            let token = self.access_token(settings)?;
+            let put = self.http.put(location).bearer_auth(&token);
+            let sent = if ask {
+                put.header(CONTENT_LENGTH, "0")
+                    .header(CONTENT_RANGE, format!("bytes */{total}"))
+                    .send()
+            } else {
+                let length = CHUNK.min(total - offset);
+                let mut file = File::open(&request.source)?;
+                file.seek(SeekFrom::Start(offset))?;
+                let reader = ProgressReader {
+                    file,
+                    cancel: cancel.clone(),
+                    progress: Arc::clone(progress),
+                    remote_name: request.remote_name.clone(),
+                    total,
+                    done: offset,
+                    last_emit: Instant::now() - PROGRESS_INTERVAL,
+                };
+                let mut put = put
+                    .header(CONTENT_TYPE, mime)
+                    .header(CONTENT_LENGTH, length.to_string());
+                if length > 0 {
+                    let last = offset + length - 1;
+                    put = put.header(CONTENT_RANGE, format!("bytes {offset}-{last}/{total}"));
+                }
+                put.body(Body::sized(reader.take(length), length)).send()
+            };
+            let problem = match sent {
+                _ if cancel.is_cancelled() => return Err(ConnectorError::Cancelled),
+                // "Resume incomplete": Range says what has arrived.
+                Ok(response) if response.status().as_u16() == 308 => {
+                    let has = response
+                        .headers()
+                        .get(RANGE)
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|value| value.rsplit_once('-'))
+                        .and_then(|(_, last)| last.parse::<u64>().ok())
+                        .map_or(0, |last| last + 1)
+                        .min(total);
+                    let moved = has > offset;
+                    offset = has;
+                    if moved {
+                        failures = 0;
+                    }
+                    // An answer to a question, or more arrived: carry on.
+                    if ask || moved {
+                        ask = false;
+                        continue;
+                    }
+                    ConnectorError::Remote {
+                        status: 308,
+                        message: "Google Drive is not taking any more of the file".into(),
+                    }
+                }
+                Ok(response)
+                    if response.status().is_server_error()
+                        || response.status().as_u16() == 429 =>
+                {
+                    match ensure_success(response) {
+                        Err(err) => err,
+                        Ok(response) => return Ok(response),
+                    }
+                }
+                Ok(response) => return ensure_success(response),
+                Err(err) => ConnectorError::Http(err),
+            };
+            failures += 1;
+            if failures >= TRIES {
+                return Err(problem);
+            }
+            ask = true;
+            let wait = RETRY_STEP * (1 << (failures - 1));
+            let began = Instant::now();
+            while began.elapsed() < wait {
+                cancel.checkpoint()?;
+                std::thread::sleep(Duration::from_millis(100).min(wait));
+            }
+        }
+    }
+
     /// Deleted outright: the trash would still count against the quota.
     fn delete_file(
         &self,
@@ -744,31 +849,15 @@ impl Connector for GoogleDriveConnector {
                 message: "Google Drive did not return a resumable upload URL".into(),
             })?;
         let location = url::Url::parse(settings.upload_base())?.join(location)?;
-        let file = File::open(&request.source)?;
-        let reader = ProgressReader {
-            file,
-            cancel: cancel.clone(),
-            progress: Arc::clone(&progress),
-            remote_name: remote.clone(),
-            total,
-            done: 0,
-            last_emit: Instant::now() - PROGRESS_INTERVAL,
-        };
         emit("Uploading", 0, &progress);
-        let upload_result = self
-            .http
-            .put(location)
-            .bearer_auth(&token)
-            .header(CONTENT_TYPE, mime)
-            .header(CONTENT_LENGTH, total.to_string())
-            .body(Body::sized(reader, total))
-            .send();
-        let response = match upload_result {
-            Ok(response) => response,
-            Err(_err) if cancel.is_cancelled() => return Err(ConnectorError::Cancelled),
-            Err(err) => return Err(ConnectorError::Http(err)),
-        };
-        let response = ensure_success(response)?;
+        let response = self.send_file(
+            &settings,
+            location.as_str(),
+            request,
+            total,
+            cancel,
+            &progress,
+        )?;
         let uploaded: DriveFile = response.json()?;
         let id = uploaded.id.ok_or_else(|| ConnectorError::Remote {
             status: 200,

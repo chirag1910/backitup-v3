@@ -956,3 +956,52 @@ fn a_full_drive_is_recognised_and_nothing_is_deleted() {
     assert!(matches!(err, ConnectorError::Full { .. }), "{err}");
     assert!(server.requests().iter().all(|one| one.method != "DELETE"));
 }
+
+#[test]
+fn a_big_upload_goes_in_pieces_and_carries_on_after_a_failure() {
+    let total = CHUNK * 2 + 100;
+    let arrived = Arc::new(Mutex::new((Vec::<u8>::new(), 0u32)));
+    let seen = Arc::clone(&arrived);
+    let server = MockServer::start(move |request| {
+        if request.method == "POST" && request.path() == "/token" {
+            return MockResponse::json(200, json!({"access_token": "a", "expires_in": 3600}));
+        }
+        if request.method == "GET" {
+            return MockResponse::json(200, json!({"files": [{"id": "folder-1"}]}));
+        }
+        if request.method == "POST" {
+            return MockResponse::json(200, json!({})).with_header("Location", "/session");
+        }
+        let mut state = seen.lock().unwrap();
+        let range = request.headers.get("content-range").cloned().unwrap();
+        if !range.starts_with("bytes */") {
+            state.1 += 1;
+            // The second piece meets a busy server and is not kept.
+            if state.1 == 2 {
+                return MockResponse::text(503, "busy");
+            }
+            state.0.extend_from_slice(&request.body);
+        }
+        if state.0.len() as u64 == total {
+            return MockResponse::json(200, json!({"id": "file-1"}));
+        }
+        MockResponse::text(308, "").with_header("Range", &format!("bytes=0-{}", state.0.len() - 1))
+    });
+    let connector = GoogleDriveConnector::new(Arc::new(MemoryVault::new())).unwrap();
+    connector.save_secret(&connected_secret()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("big.zip");
+    let payload: Vec<u8> = (0..total).map(|n| (n % 253) as u8).collect();
+    fs::write(&source, &payload).unwrap();
+    let request = UploadRequest {
+        source,
+        remote_name: "big.zip".into(),
+        settings: serde_json::to_value(settings_for(&server.base)).unwrap(),
+        replaces: None,
+    };
+    let receipt = connector
+        .upload(&request, &CancelFlag::new(), Arc::new(|_| {}))
+        .unwrap();
+    assert_eq!(receipt.bytes_sent, total);
+    assert!(arrived.lock().unwrap().0 == payload, "the pieces do not add up");
+}
