@@ -1003,5 +1003,8 @@ fn a_big_upload_goes_in_pieces_and_carries_on_after_a_failure() {
         .upload(&request, &CancelFlag::new(), Arc::new(|_| {}))
         .unwrap();
     assert_eq!(receipt.bytes_sent, total);
-    assert!(arrived.lock().unwrap().0 == payload, "the pieces do not add up");
+    assert!(
+        arrived.lock().unwrap().0 == payload,
+        "the pieces do not add up"
+    );
 }

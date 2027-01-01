@@ -854,5 +854,9 @@ fn disconnecting_stops_every_plan_from_copying() {
     second.save_config(&config).unwrap();
     svc.disconnect_connector("local-folder").unwrap();
     assert!(!svc.load_config().unwrap().upload.copies_to("local-folder"));
-    assert!(!second.load_config().unwrap().upload.copies_to("local-folder"));
+    assert!(!second
+        .load_config()
+        .unwrap()
+        .upload
+        .copies_to("local-folder"));
 }

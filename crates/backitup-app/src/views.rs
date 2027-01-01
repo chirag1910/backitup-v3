@@ -1577,8 +1577,8 @@ impl BackitupApp {
                 );
                 // It cannot be recovered, so one slip must not be enough.
                 let typed = &self.archive_password_draft;
-                let differs =
-                    !self.archive_password_again.is_empty() && self.archive_password_again != *typed;
+                let differs = !self.archive_password_again.is_empty()
+                    && self.archive_password_again != *typed;
                 let ready = idle && !typed.is_empty() && self.archive_password_again == *typed;
                 let hint = if differs {
                     "The two don't match."

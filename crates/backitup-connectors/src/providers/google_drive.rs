@@ -25,7 +25,11 @@ const FOLDER_NAME: &str = "BackItUp";
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(80);
 /// One request of an upload. Each has the whole time limit to itself, so a big
 /// file on a slow line still gets there. Google wants multiples of 256 KiB.
-const CHUNK: u64 = if cfg!(test) { 256 * 1024 } else { 8 * 1024 * 1024 };
+const CHUNK: u64 = if cfg!(test) {
+    256 * 1024
+} else {
+    8 * 1024 * 1024
+};
 /// Failures in a row before an upload is given up.
 const TRIES: u32 = 6;
 const RETRY_STEP: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 1000 });
@@ -626,8 +630,7 @@ impl GoogleDriveConnector {
                     }
                 }
                 Ok(response)
-                    if response.status().is_server_error()
-                        || response.status().as_u16() == 429 =>
+                    if response.status().is_server_error() || response.status().as_u16() == 429 =>
                 {
                     match ensure_success(response) {
                         Err(err) => err,

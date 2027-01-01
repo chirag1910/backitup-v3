@@ -1098,7 +1098,14 @@ impl AppService {
             respect_gitignore: false,
             preload: None,
         };
-        let outcome = run_archive_once(&self.data_dir, &plan, output, password.as_deref(), &control, events)?;
+        let outcome = run_archive_once(
+            &self.data_dir,
+            &plan,
+            output,
+            password.as_deref(),
+            &control,
+            events,
+        )?;
         Ok(outcome)
     }
 
