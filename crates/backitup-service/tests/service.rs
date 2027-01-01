@@ -2,8 +2,8 @@ use backitup_connectors::MemoryVault;
 use backitup_core::{ArchiveFormat, CompressionLevel, HookConfig, UploadConfig};
 use backitup_engine::JobControl;
 use backitup_service::{
-    default_archive_name, default_data_dir, normalize_source_path, AppService, Archive, CopyState, JobEvent,
-    Restore, RestoreOptions, ServiceError,
+    default_archive_name, default_data_dir, normalize_source_path, AppService, Archive, CopyState,
+    JobEvent, Restore, RestoreOptions, ServiceError,
 };
 use backitup_store::{HistoryFilter, RunStatus, Store};
 use serde_json::json;
@@ -784,8 +784,14 @@ fn plans_do_not_touch_each_others_files() {
     let runs = first.list_backups(9, HistoryFilter::All).unwrap();
     assert_eq!(runs.len(), 2);
     assert_eq!(runs.iter().filter(|run| run.plan_id == id).count(), 1);
-    assert_eq!(first.copy_state("local-folder").unwrap(), CopyState::UpToDate);
-    assert_eq!(second.copy_state("local-folder").unwrap(), CopyState::UpToDate);
+    assert_eq!(
+        first.copy_state("local-folder").unwrap(),
+        CopyState::UpToDate
+    );
+    assert_eq!(
+        second.copy_state("local-folder").unwrap(),
+        CopyState::UpToDate
+    );
 
     // The second plan's drive is away while the password changes twice.
     let away = dir.path().join("away");
