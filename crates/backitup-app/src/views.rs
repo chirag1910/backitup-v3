@@ -2296,6 +2296,15 @@ impl BackitupApp {
                     self.backup_draft.compression = levels[level];
                 }
             });
+            if self.snapshot.archive_password_set || self.snapshot.config.backup.encrypt {
+                let hint = "Only your saved password opens it. Also used by the right-click menu.";
+                card.row(ui, "Protect with your password", hint, 40.0, |ui| {
+                    let mut protect = self.protects_archives();
+                    if toggle_switch(ui, p, &mut protect, true).changed() {
+                        self.compress_protect = Some(protect);
+                    }
+                });
+            }
         });
     }
 

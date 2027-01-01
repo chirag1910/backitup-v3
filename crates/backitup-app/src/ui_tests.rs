@@ -630,6 +630,14 @@ fn compress_and_extract() {
     h.settle();
     h.click("Clear list");
     assert!(h.app.compress_items.is_empty());
+    // A protected backup offers a protected archive, and says so.
+    assert!(!h.sees("Protect with your password"));
+    h.app.snapshot.config.backup.encrypt = true;
+    h.settle();
+    assert!(h.app.protects_archives());
+    h.toggle("Protect with your password");
+    assert!(!h.app.protects_archives());
+    h.app.snapshot.config.backup.encrypt = false;
 
     // Compressing asks where to save, so the archive is made without the dialog.
     let archive = h.root.join("out").join("made.zip");

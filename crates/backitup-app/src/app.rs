@@ -370,6 +370,8 @@ pub struct BackitupApp {
     shell_queue: VecDeque<backitup_shell::ShellRequest>,
     compress_items: Vec<PathBuf>,
     last_compressed: Option<PathBuf>,
+    /// Chosen on the Compress tab; until then the backup's password switch.
+    compress_protect: Option<bool>,
     compressing_to: PathBuf,
     update_rx: Option<Receiver<std::result::Result<UpdateStatus, String>>>,
     update_download: Option<Receiver<std::result::Result<PathBuf, String>>>,
@@ -504,6 +506,7 @@ impl BackitupApp {
             shell_arrived: None,
             compress_items: Vec::new(),
             last_compressed: None,
+            compress_protect: None,
             compressing_to: PathBuf::new(),
             update_rx: None,
             update_status: None,
@@ -1747,13 +1750,18 @@ impl BackitupApp {
         self.send_notification("Exclusions updated", &message);
     }
 
+    pub(super) fn protects_archives(&self) -> bool {
+        self.compress_protect
+            .unwrap_or(self.snapshot.config.backup.encrypt)
+    }
+
     fn spawn_quick_compress(&mut self, paths: &[PathBuf], ctx: &Context) -> bool {
         if paths.is_empty() {
             return false;
         }
         let config = self.snapshot.config.clone();
         let format = config.backup.format;
-        let encrypt = config.backup.encrypt;
+        let encrypt = self.protects_archives();
         let extension = extension_for(format, encrypt);
         let base = if paths.len() == 1 {
             paths[0]
@@ -1794,7 +1802,7 @@ impl BackitupApp {
         let config = self.snapshot.config.clone();
         let format = config.backup.format;
         let compression = config.backup.compression;
-        let encrypt = config.backup.encrypt;
+        let encrypt = self.protects_archives();
         let output = backitup_service::with_archive_suffix(output, format, encrypt);
         let worker_paths = paths.clone();
         let worker_output = output.clone();
@@ -1821,9 +1829,14 @@ impl BackitupApp {
                         clean: true,
                         title: "Compression finished".into(),
                         body: format!(
-                            "{} compressed into {}",
+                            "{} compressed into {}{}",
                             plural(outcome.backed_up_files as usize, "file"),
-                            outcome.archive_path.display()
+                            outcome.archive_path.display(),
+                            if encrypt {
+                                ", protected with your password"
+                            } else {
+                                ""
+                            }
                         ),
                     })
                     .map_err(|err| ("Compression failed", err.to_string()));
