@@ -102,7 +102,7 @@ fn full_backup_auto_upload_history_and_restore_workflow() {
     assert_eq!(outcome.backed_up_files, 2);
     let backup = output.join("Service Test.bku");
     assert_eq!(outcome.archive_path, backup);
-    let copy = cloud.join("Cloud Copy.bku");
+    let copy = cloud.join("Service Test.bku");
     let transfer = &result.transfers[0];
     assert_eq!(transfer.status, RunStatus::Success);
     assert_eq!(transfer.connector_id, "local-folder");
@@ -207,7 +207,7 @@ fn a_file_this_plan_did_not_make_is_never_written_over() {
     let run = || svc.run_backup(&mpsc::channel().0, None).unwrap();
     assert_eq!(run().status, RunStatus::Success);
     let backup = output.join("Service Test.bku");
-    let copy = cloud.join("Cloud Copy.bku");
+    let copy = cloud.join("Service Test.bku");
     let first = fs::read(&backup).unwrap();
 
     // An older copy of the file is put back: ask first.
