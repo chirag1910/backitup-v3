@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 /// The password before the latest change, for files that still have it.
 pub(crate) const PREVIOUS_PASSWORD_KEY: &str = "archive-password-previous";
 
-const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+const GIB: u64 = 1 << 30;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Copied {
@@ -44,25 +44,20 @@ struct Known {
     encrypted: bool,
 }
 
-/// Memory to read ahead with: the chosen amount, or a quarter of what is
-/// installed. Never more than three quarters, nor half of what is free.
-pub fn preload_bytes(chosen_gb: f64, installed: u64, free: u64) -> u64 {
-    let wanted = if chosen_gb > 0.0 {
-        (chosen_gb * GIB) as u64
-    } else {
-        installed / 4
-    };
+/// Memory to read ahead with: a quarter of what is installed, but never more
+/// than half of what is free.
+fn preload_bytes(installed: u64, free: u64) -> u64 {
     if installed == 0 {
-        return wanted.max(GIB as u64);
+        return GIB;
     }
-    wanted.min(installed / 4 * 3).min(free / 2)
+    (installed / 4).min(free / 2)
 }
 
 pub(crate) fn preload(config: &AppConfig) -> Option<PreloadConfig> {
     config.backup.allow_file_preload.then(|| {
         let (installed, free) = backitup_engine::memory();
-        let bytes = preload_bytes(config.backup.preload_cache_gb, installed, free);
-        PreloadConfig::from_gb(bytes as f64 / GIB)
+        let bytes = preload_bytes(installed, free);
+        PreloadConfig::from_gb(bytes as f64 / GIB as f64)
     })
 }
 
@@ -497,12 +492,8 @@ mod tests {
     #[test]
     fn preload_memory_stays_within_its_limits() {
         let gib = 1u64 << 30;
-        // A quarter when nothing was chosen.
-        assert_eq!(preload_bytes(0.0, 16 * gib, 16 * gib), 4 * gib);
-        // What was chosen, up to three quarters.
-        assert_eq!(preload_bytes(8.0, 16 * gib, 32 * gib), 8 * gib);
-        assert_eq!(preload_bytes(64.0, 16 * gib, 64 * gib), 12 * gib);
+        assert_eq!(preload_bytes(16 * gib, 16 * gib), 4 * gib);
         // Never more than half of what is free.
-        assert_eq!(preload_bytes(8.0, 16 * gib, 2 * gib), gib);
+        assert_eq!(preload_bytes(16 * gib, 2 * gib), gib);
     }
 }

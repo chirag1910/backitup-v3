@@ -49,7 +49,7 @@ pub use backitup_engine::{preview_exclusion, tidy_exclusion, ExclusionPreview};
 pub use backitup_engine::{SizeFolder, SizeItem, SizeReport};
 pub use backitup_store::Plan;
 pub use error::{Result, ServiceError};
-pub use incremental::{preload_bytes, CopyState};
+pub use incremental::CopyState;
 
 /// The plan that was there before there could be several. A scheduled task
 /// that names no plan means this one.

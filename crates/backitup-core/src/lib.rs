@@ -199,8 +199,6 @@ pub struct BackupConfig {
     pub compression: CompressionLevel,
     pub skip_files_on_error: bool,
     pub allow_file_preload: bool,
-    /// Memory for reading ahead. `0` means a quarter of what is installed.
-    pub preload_cache_gb: f64,
     /// Respect the repository's `.gitignore` hierarchy and `.git/info/exclude`
     /// while walking folders. Explicit selected files are still included.
     pub respect_gitignore: bool,
@@ -221,7 +219,6 @@ impl Default for BackupConfig {
             compression: CompressionLevel::None,
             skip_files_on_error: false,
             allow_file_preload: true,
-            preload_cache_gb: 0.0,
             respect_gitignore: false,
             keep_days: 30,
             encrypt: false,
@@ -409,14 +406,6 @@ impl AppConfig {
         if self.backup.save_location.as_os_str().is_empty() {
             return Err(CoreError::InvalidConfig(
                 "choose a folder for local backups".into(),
-            ));
-        }
-        if !self.backup.preload_cache_gb.is_finite()
-            || self.backup.preload_cache_gb < 0.0
-            || self.backup.preload_cache_gb > 256.0
-        {
-            return Err(CoreError::InvalidConfig(
-                "RAM preload cache must be between 0 and 256 GB".into(),
             ));
         }
         self.schedule.check()?;

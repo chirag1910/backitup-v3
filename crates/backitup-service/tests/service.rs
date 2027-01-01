@@ -41,7 +41,6 @@ fn configure_plan(svc: &AppService, output: &Path) {
     config.backup.format = ArchiveFormat::TarZst;
     config.backup.compression = CompressionLevel::Fast;
     config.backup.allow_file_preload = true;
-    config.backup.preload_cache_gb = 0.25;
     config.backup.skip_files_on_error = true;
     config.backup.on_success = HookConfig::default();
     config.backup.on_failure = HookConfig::default();
@@ -547,8 +546,6 @@ fn configuration_sources_exclusions_and_history_helpers() {
         Err(ServiceError::Store(_))
     ));
     config.backup.archive_name = "Good name".into();
-    config.backup.preload_cache_gb = -1.0;
-    assert!(svc.save_config(&config).is_err());
     assert!(normalize_source_path("").is_err());
     assert_eq!(default_archive_name(), "BackItUp Backup");
     assert!(!default_data_dir().as_os_str().is_empty());

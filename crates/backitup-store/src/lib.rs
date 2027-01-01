@@ -1294,7 +1294,6 @@ mod tests {
         let mut config = AppConfig::default();
         config.backup.archive_name = "Laptop".into();
         config.backup.allow_file_preload = true;
-        config.backup.preload_cache_gb = 2.5;
         store.save_config(&config).unwrap();
         assert_eq!(store.load_config().unwrap(), config);
     }

@@ -164,9 +164,6 @@ struct BackupArgs {
     /// Disable RAM preloading for this run
     #[arg(long, conflicts_with = "preload")]
     no_preload: bool,
-    /// RAM preload cache size in GB for this run
-    #[arg(long, value_name = "GB")]
-    preload_gb: Option<f64>,
     /// Skip unreadable files for this run
     #[arg(long, conflicts_with = "no_skip_errors")]
     skip_errors: bool,
@@ -275,8 +272,6 @@ struct SettingsSetArgs {
     skip_errors: Option<bool>,
     #[arg(long)]
     preload: Option<bool>,
-    #[arg(long)]
-    preload_gb: Option<f64>,
     /// Respect each repository's .gitignore hierarchy and .git/info/exclude
     #[arg(long)]
     gitignore: Option<bool>,
@@ -1314,9 +1309,6 @@ fn cmd_backup(service: &AppService, cli: &Cli, args: BackupArgs) -> CliResult<u8
     if args.no_preload {
         config.backup.allow_file_preload = false;
     }
-    if let Some(gb) = args.preload_gb {
-        config.backup.preload_cache_gb = gb;
-    }
     if args.skip_errors {
         config.backup.skip_files_on_error = true;
     }
@@ -1748,9 +1740,6 @@ fn cmd_settings(service: &AppService, cli: &Cli, command: SettingsCmd) -> CliRes
             }
             if let Some(value) = args.preload {
                 config.backup.allow_file_preload = value;
-            }
-            if let Some(value) = args.preload_gb {
-                config.backup.preload_cache_gb = value;
             }
             if let Some(value) = args.gitignore {
                 config.backup.respect_gitignore = value;
@@ -2462,11 +2451,11 @@ fn cmd_restore(
     Ok(0)
 }
 
-fn preload_text(backup: &backitup_core::BackupConfig) -> String {
-    match (backup.allow_file_preload, backup.preload_cache_gb) {
-        (false, _) => "off".into(),
-        (true, gb) if gb <= 0.0 => "on, a quarter of installed memory".into(),
-        (true, gb) => format!("on, up to {gb} GB"),
+fn preload_text(backup: &backitup_core::BackupConfig) -> &'static str {
+    if backup.allow_file_preload {
+        "on"
+    } else {
+        "off"
     }
 }
 

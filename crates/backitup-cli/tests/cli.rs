@@ -119,8 +119,6 @@ fn cli_is_a_complete_backup_control_surface() {
             "7",
             "--preload",
             "true",
-            "--preload-gb",
-            "0.25",
             "--skip-errors",
             "true",
             "--auto-upload",
@@ -139,7 +137,6 @@ fn cli_is_a_complete_backup_control_surface() {
     ));
     assert_eq!(config["backup"]["archive_name"], "CLI Backup");
     assert_eq!(config["backup"]["allow_file_preload"], true);
-    assert_eq!(config["backup"]["preload_cache_gb"], 0.25);
     assert_eq!(config["backup"]["keep_days"], 7);
     assert_eq!(config["schedule"]["time_minutes"], 195);
     assert_eq!(config["upload"]["connector_ids"][0], "local-folder");
@@ -173,8 +170,6 @@ fn cli_is_a_complete_backup_control_surface() {
         root,
         &[
             "backup",
-            "--preload-gb",
-            "0.5",
             "--output-dir",
             &override_output.to_string_lossy(),
             "--name",
@@ -185,7 +180,6 @@ fn cli_is_a_complete_backup_control_surface() {
     assert!(override_backup["transfers"][0].is_null());
     assert!(override_output.join("Override.bku").is_file());
     let unchanged = run_json(&data_args(root, &["settings", "show"]));
-    assert_eq!(unchanged["backup"]["preload_cache_gb"], 0.25);
     assert_eq!(unchanged["upload"]["auto_upload"], true);
 
     let points = run_json(&data_args(root, &["points"]));

@@ -1670,32 +1670,6 @@ impl BackitupApp {
                         toggle_switch(ui, p, &mut self.backup_draft.allow_file_preload, true);
                     },
                 );
-                if self.backup_draft.allow_file_preload {
-                    let installed = backitup_engine::memory().0 as f64 / f64::from(1u32 << 30);
-                    let automatic = format!("Auto ({:.1})", installed / 4.0);
-                    let most = (installed * 0.75).max(1.0);
-                    card.row(
-                        ui,
-                        "Memory to use (GB)",
-                        "Reading ahead rarely needs more than 0.1 GB, so a higher number changes nothing.",
-                        112.0,
-                        |ui| {
-                            ui.spacing_mut().interact_size = Vec2::new(112.0, CONTROL);
-                            ui.add(
-                                egui::DragValue::new(&mut self.backup_draft.preload_cache_gb)
-                                    .range(0.0..=most)
-                                    .speed(0.25)
-                                    .custom_formatter(move |value, _| {
-                                        if value <= 0.0 {
-                                            automatic.clone()
-                                        } else {
-                                            format!("{value:.2}")
-                                        }
-                                    }),
-                            );
-                        },
-                    );
-                }
                 card.field(
                     ui,
                     "Run after a successful backup",

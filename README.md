@@ -8,7 +8,7 @@ A backup app for Windows, written in Rust. It is one program, `backitup.exe`, th
 - Skips what you exclude, and can also skip what `.gitignore` ignores.
 - Restores any file or folder as it was on any day you still keep (30 days unless you change it).
 - Has several backup plans, each with its own files, destinations and schedule.
-- Reads several files at once, within a memory limit you can set.
+- Reads several files at once, to finish sooner.
 - Copies backups to a local folder, a network drive or Google Drive.
 - Runs every day, at one or more times, through Windows Task Scheduler.
 - Compresses and decompresses any files on demand, also from the Explorer right-click menu.
@@ -67,7 +67,7 @@ Add `--json` for output that scripts can read.
 ```powershell
 backitup settings set --keep-days 90
 backitup settings set --gitignore true
-backitup settings set --preload true --preload-gb 2
+backitup settings set --preload true
 backitup settings set --archive-password-stdin    # then type the password
 backitup settings set --encrypt true
 ```
