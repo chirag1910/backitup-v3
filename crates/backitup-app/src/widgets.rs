@@ -510,6 +510,37 @@ fn entry<R>(
     add(&mut control)
 }
 
+/// A tick box. `label` names it for screen readers.
+pub fn check_box(ui: &mut Ui, p: &Palette, on: &mut bool, label: &str) -> Response {
+    let (rect, mut response) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+        ui.ctx().request_repaint();
+    }
+    let edge = if *on || response.hovered() {
+        p.accent
+    } else {
+        p.border_strong
+    };
+    let fill = if *on { p.accent } else { Color32::TRANSPARENT };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(4),
+        fill,
+        Stroke::new(1.5_f32, edge),
+        StrokeKind::Inside,
+    );
+    if *on {
+        paint_icon(ui.painter(), Icon::Check, rect.shrink(2.0), p.on_accent);
+    }
+    let checked = *on;
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, checked, label)
+    });
+    response.on_hover_cursor(CursorIcon::PointingHand)
+}
+
 pub fn card_frame(p: &Palette) -> Frame {
     Frame::new()
         .fill(p.surface)

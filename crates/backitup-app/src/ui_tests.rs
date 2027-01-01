@@ -210,6 +210,18 @@ impl Harness {
         panic!("the backup was never opened");
     }
 
+    /// Wait for a file to be copied out to be looked at.
+    fn finish_copying(&mut self) {
+        for _ in 0..1000 {
+            self.settle();
+            if self.app.restore.last_opened.is_some() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the file was never copied out");
+    }
+
     fn finish_job(&mut self) {
         let start = Instant::now();
         while self.app.active_job.is_some() {
@@ -508,6 +520,7 @@ fn backup_then_history_then_restore() {
     h.app.restore_dest_draft = restored.to_string_lossy().to_string();
     h.settle();
     h.click("Restore everything");
+    h.click("Start restore");
     h.finish_job();
     h.done("Restore finished");
     assert_eq!(
@@ -522,6 +535,7 @@ fn backup_then_history_then_restore() {
     h.app.restore.ticked.insert("files/a.txt".into());
     h.settle();
     h.click("Restore 1 item");
+    h.click("Start restore");
     h.finish_job();
     h.done("Restore finished");
     assert_eq!(fs::read(&original).unwrap(), b"first file");
@@ -539,6 +553,62 @@ fn backup_then_history_then_restore() {
     h.click("Clear history");
     h.click_last("Clear history");
     assert!(h.app.snapshot.backups.is_empty());
+}
+
+#[test]
+fn an_earlier_version_of_a_file_can_be_opened_and_restored() {
+    let mut h = Harness::new();
+    h.add_files_source();
+    h.click("Back up now");
+    h.finish_job();
+    h.done("Backup finished");
+    fs::write(h.root.join("files").join("a.txt"), b"second, longer").unwrap();
+    h.click("Back up now");
+    h.finish_job();
+    h.done("Backup finished");
+
+    h.open("Restore");
+    h.click("Open");
+    h.finish_opening();
+    assert!(h.sees("Files as of"));
+    h.click("Open folder");
+    h.click("Versions");
+    h.finish_opening();
+    let versions = h.app.restore.loaded.as_ref().unwrap().history.clone();
+    assert_eq!(versions.unwrap().1.len(), 2);
+
+    // The oldest is last.
+    h.click_last("Open this");
+    h.finish_copying();
+    let copy = h.app.restore.last_opened.clone().unwrap();
+    assert_eq!(fs::read(&copy).unwrap(), b"first file");
+    assert!(fs::metadata(&copy).unwrap().permissions().readonly());
+
+    let restored = h.root.join("restored");
+    h.app.restore_dest_draft = restored.to_string_lossy().to_string();
+    h.click_last("Restore this");
+    assert!(h.sees("a.txt, saved"));
+    h.click("Start restore");
+    h.finish_job();
+    h.done("Restore finished");
+    assert_eq!(
+        fs::read(restored.join("files").join("a.txt")).unwrap(),
+        b"first file"
+    );
+
+    // Back and forth in time.
+    let latest = h.app.restore.loaded.as_ref().unwrap().point;
+    h.click("Older");
+    h.finish_opening();
+    assert_ne!(h.app.restore.loaded.as_ref().unwrap().point, latest);
+    h.click("Newer");
+    h.finish_opening();
+    assert_eq!(h.app.restore.loaded.as_ref().unwrap().point, latest);
+
+    for folder in h.app.restore.opened.clone() {
+        restore::remove_opened(&folder);
+        assert!(!folder.exists());
+    }
 }
 
 #[test]

@@ -12,7 +12,7 @@ mod write;
 mod tests;
 
 pub use format::KDF_LOG_N;
-pub use read::{Archive, CheckReport, ItemInfo, Restore, RestoreOptions, RestoreReport};
+pub use read::{Archive, CheckReport, ItemInfo, Restore, RestoreOptions, RestoreReport, Version};
 pub use rewrite::{change_password, rewrite, Rewrite};
 pub use write::{backup, BackupRequest, Outcome};
 

@@ -43,7 +43,7 @@ pub fn with_archive_suffix(
     text.into()
 }
 pub use backitup_engine::bku::{
-    Archive, CheckReport, ItemInfo, Point, Restore, RestoreOptions, RestoreReport,
+    Archive, CheckReport, ItemInfo, Point, Restore, RestoreOptions, RestoreReport, Version,
 };
 pub use backitup_engine::{preview_exclusion, tidy_exclusion, ExclusionPreview};
 pub use backitup_engine::{SizeFolder, SizeItem, SizeReport};

@@ -1,13 +1,15 @@
-//! The Restore page: choose a backup, a date, what to bring back, and where.
+//! The Restore page. The files are what matter; the date is a control above
+//! them for looking back in time.
 
 use super::*;
 use crate::widgets::{
-    button, button_width, input_with_button, page_header, section, segmented, text_input,
-    toggle_switch, ButtonKind, CONTROL,
+    button, button_width, card, check_box, input_with_button, page_header, section, segmented,
+    text_input, toggle_switch, ButtonKind, CONTROL,
 };
 use backitup_engine::EngineError;
-use backitup_service::{CheckReport, ItemInfo, Point, Restore, RestoreOptions, RestoreReport};
-use chrono::NaiveDate;
+use backitup_service::{
+    CheckReport, ItemInfo, Point, Restore, RestoreOptions, RestoreReport, Version,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// More rows than this are left for searching or opening folders.
@@ -21,8 +23,10 @@ pub(super) struct Loaded {
     own: bool,
     pub(super) point: u64,
     pub(super) items: Vec<ItemInfo>,
-    /// The folder or file looked at, and the dates where it changed.
-    versions: Option<(String, Vec<u64>)>,
+    /// The folder looked at, and the dates where it changed.
+    changes: Option<(String, Vec<u64>)>,
+    /// The file whose versions are shown, and what they are.
+    pub(super) history: Option<(String, Vec<Version>)>,
 }
 
 /// Which date to open a backup at.
@@ -41,6 +45,9 @@ enum Failed {
 
 type Answer = std::result::Result<Loaded, Failed>;
 
+/// A file copied out to be looked at.
+type Opened = std::result::Result<PathBuf, String>;
+
 #[derive(Default)]
 pub(super) struct RestoreState {
     pub(super) file: Option<PathBuf>,
@@ -49,13 +56,28 @@ pub(super) struct RestoreState {
     problem: Option<String>,
     loading: Option<mpsc::Receiver<Answer>>,
     pub(super) loaded: Option<Loaded>,
-    versions_view: bool,
-    open_day: Option<NaiveDate>,
+    /// The list of backups to switch to is showing.
+    switching: bool,
+    /// The list of dates is showing.
+    picking: bool,
+    /// Only dates where the folder being looked at changed.
+    changes_only: bool,
     folder: String,
     search: String,
+    /// The file whose versions are asked for.
+    looking: Option<String>,
     pub(super) ticked: BTreeSet<String>,
+    /// The restore bar is asking where to put things.
+    pub(super) asking: bool,
+    /// One version of one file to restore, in place of the ticked rows.
+    only: Option<(u64, String)>,
     pub(super) original: bool,
     pub(super) overwrite: bool,
+    opening_file: Option<mpsc::Receiver<Opened>>,
+    /// Temporary folders of files opened from here, removed on closing.
+    pub(super) opened: Vec<PathBuf>,
+    #[cfg(test)]
+    pub(super) last_opened: Option<PathBuf>,
 }
 
 /// What a row in the browser stands for.
@@ -74,12 +96,72 @@ pub(super) fn is_backup(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("bku"))
 }
 
-fn day_of(ms: i64) -> NaiveDate {
-    local(ms).date_naive()
-}
-
 fn local(ms: i64) -> DateTime<Local> {
     DateTime::<Local>::from(std::time::UNIX_EPOCH + Duration::from_millis(ms.max(0) as u64))
+}
+
+fn when(ms: i64) -> String {
+    local(ms).format("%a %d %b %Y, %H:%M").to_string()
+}
+
+/// Documents, pictures and the like. Anything else might run when opened, and
+/// nothing in a backup is ever run.
+fn safe_to_open(path: &Path) -> bool {
+    const KINDS: &[&str] = &[
+        "txt", "md", "log", "csv", "json", "xml", "yaml", "yml", "toml", "ini", "pdf", "doc",
+        "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "rtf", "png", "jpg", "jpeg",
+        "gif", "bmp", "webp", "tif", "tiff", "ico", "mp3", "wav", "flac", "m4a", "mp4", "mkv",
+        "mov", "avi", "webm", "c", "h", "cpp", "hpp", "cs", "rs", "go", "java", "kt", "swift",
+        "ts", "tsx", "jsx", "css", "scss", "sql",
+    ];
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| KINDS.contains(&extension.to_ascii_lowercase().as_str()))
+}
+
+fn opened_root() -> PathBuf {
+    std::env::temp_dir().join("backitup-open")
+}
+
+/// Remove a folder of opened copies. They are read-only, which Windows takes
+/// to mean they can't be deleted either.
+pub(super) fn remove_opened(folder: &Path) {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            remove_opened(&path);
+            continue;
+        }
+        if let Ok(meta) = fs::metadata(&path) {
+            let mut permissions = meta.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(false);
+            let _ = fs::set_permissions(&path, permissions);
+        }
+        let _ = fs::remove_file(&path);
+    }
+    let _ = fs::remove_dir(folder);
+}
+
+/// Copies left behind by a run that did not close cleanly.
+pub(super) fn sweep_opened() {
+    let Ok(entries) = fs::read_dir(opened_root()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|time| time.elapsed().ok())
+            .is_some_and(|age| age > Duration::from_secs(24 * 60 * 60));
+        if old {
+            remove_opened(&entry.path());
+        }
+    }
 }
 
 /// What is directly inside `folder`, folders first.
@@ -152,7 +234,8 @@ fn load(
     path: &Path,
     password: Option<&str>,
     at: At,
-    watched: Option<String>,
+    folder: Option<String>,
+    file: Option<String>,
 ) -> Answer {
     let describe = |err: backitup_service::ServiceError| match err {
         backitup_service::ServiceError::Engine(EngineError::PasswordNeeded) => {
@@ -174,12 +257,19 @@ fn load(
         return Err(Failed::Other("That date is no longer kept.".into()));
     };
     let items = archive.items(point).map_err(|err| describe(err.into()))?;
-    let versions = match watched {
-        Some(watched) => {
+    let changes = match folder {
+        Some(folder) => {
             let changed = archive
-                .versions(&watched)
+                .versions(&folder)
                 .map_err(|err| describe(err.into()))?;
-            Some((watched, changed))
+            Some((folder, changed))
+        }
+        None => None,
+    };
+    let history = match file {
+        Some(file) => {
+            let versions = archive.history(&file).map_err(|err| describe(err.into()))?;
+            Some((file, versions))
         }
         None => None,
     };
@@ -190,8 +280,42 @@ fn load(
         own,
         point,
         items,
-        versions,
+        changes,
+        history,
     })
+}
+
+/// Copy one file, as it was at `point`, to a folder of its own.
+fn copy_out(
+    service: &AppService,
+    backup: &Path,
+    password: Option<&str>,
+    point: u64,
+    path: &str,
+    folder: &Path,
+) -> Opened {
+    let options = RestoreOptions {
+        point,
+        paths: vec![path.to_string()],
+        to: Restore::Folder(folder.to_path_buf()),
+        overwrite: false,
+    };
+    let report = service
+        .open_backup(backup, password)
+        .and_then(|mut archive| Ok(archive.restore(&options, &JobControl::new(), &mut |_| {})?))
+        .map_err(|err| friendly(&err.to_string()))?;
+    if let Some((_, why)) = report.failed.first() {
+        return Err(why.clone());
+    }
+    let copy = path
+        .split('/')
+        .fold(folder.to_path_buf(), |at, part| at.join(part));
+    let meta = fs::metadata(&copy).map_err(|err| err.to_string())?;
+    // Changes saved into a temporary copy would be lost without a word.
+    let mut permissions = meta.permissions();
+    permissions.set_readonly(true);
+    let _ = fs::set_permissions(&copy, permissions);
+    Ok(copy)
 }
 
 impl BackitupApp {
@@ -199,30 +323,43 @@ impl BackitupApp {
     pub(super) fn restore_from(&mut self, path: PathBuf, at: At) {
         self.page = Page::Restore;
         if !is_backup(&path) {
-            self.restore = RestoreState::default();
+            self.new_restore(None);
             self.choose_archive(path);
             return;
         }
         if self.restore.file.as_ref() != Some(&path) {
-            self.restore = RestoreState {
-                file: Some(path),
-                ..Default::default()
-            };
+            self.new_restore(Some(path));
         }
-        self.load_restore(at, None);
+        self.restore.switching = false;
+        self.load_restore(at);
     }
 
-    fn load_restore(&mut self, at: At, watched: Option<String>) {
+    /// Start over on another file, keeping what is to be cleaned up.
+    fn new_restore(&mut self, file: Option<PathBuf>) {
+        let opened = std::mem::take(&mut self.restore.opened);
+        self.restore = RestoreState {
+            file,
+            opened,
+            ..Default::default()
+        };
+    }
+
+    fn load_restore(&mut self, at: At) {
         let Some(path) = self.restore.file.clone() else {
             return;
         };
         let service = self.service.clone();
         let password = (!self.restore.password.is_empty()).then(|| self.restore.password.clone());
+        // The whole backup changes at every date, so the top needs no list.
+        let folder = (self.restore.changes_only && !self.restore.folder.is_empty())
+            .then(|| self.restore.folder.clone());
+        let file = self.restore.looking.clone();
         let (tx, rx) = mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("backitup-open".into())
             .spawn(move || {
-                let _ = tx.send(load(&service, &path, password.as_deref(), at, watched));
+                let password = password.as_deref();
+                let _ = tx.send(load(&service, &path, password, at, folder, file));
             });
         match spawned {
             Ok(_) => {
@@ -233,7 +370,15 @@ impl BackitupApp {
         }
     }
 
+    /// Read the backup again at the date shown.
+    fn reread_backup(&mut self) {
+        if let Some(point) = self.restore.loaded.as_ref().map(|loaded| loaded.point) {
+            self.load_restore(At::Point(point));
+        }
+    }
+
     pub(super) fn poll_restore(&mut self, ctx: &Context) {
+        self.poll_opened(ctx);
         let Some(loading) = &self.restore.loading else {
             return;
         };
@@ -257,12 +402,9 @@ impl BackitupApp {
                     .is_some_and(|old| old.path == loaded.path && old.point == loaded.point);
                 if !same {
                     self.restore.ticked.clear();
+                    self.restore.asking = false;
+                    self.restore.only = None;
                 }
-                self.restore.open_day = loaded
-                    .points
-                    .iter()
-                    .find(|point| point.id == loaded.point)
-                    .map(|point| day_of(point.time_ms));
                 self.restore.original &= loaded.own;
                 self.restore.needs_password = false;
                 self.restore.loaded = Some(loaded);
@@ -278,12 +420,82 @@ impl BackitupApp {
         }
     }
 
+    /// Show one file as it was at `point`.
+    fn open_version(&mut self, point: u64, path: String) {
+        let Some(loaded) = &self.restore.loaded else {
+            return;
+        };
+        if self.restore.opening_file.is_some() {
+            return;
+        }
+        let backup = loaded.path.clone();
+        let folder = opened_root().join(format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |time| time.as_nanos())
+        ));
+        self.restore.opened.push(folder.clone());
+        let service = self.service.clone();
+        let password = (!self.restore.password.is_empty()).then(|| self.restore.password.clone());
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("backitup-copy-out".into())
+            .spawn(move || {
+                let password = password.as_deref();
+                let _ = tx.send(copy_out(&service, &backup, password, point, &path, &folder));
+            });
+        match spawned {
+            Ok(_) => self.restore.opening_file = Some(rx),
+            Err(err) => self.toast(ToastKind::Error, format!("Couldn't open it: {err}")),
+        }
+    }
+
+    fn poll_opened(&mut self, ctx: &Context) {
+        let Some(opening) = &self.restore.opening_file else {
+            return;
+        };
+        let answer = match opening.try_recv() {
+            Ok(answer) => answer,
+            Err(TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(100));
+                return;
+            }
+            Err(TryRecvError::Disconnected) => Err("The file couldn't be read.".into()),
+        };
+        self.restore.opening_file = None;
+        match answer {
+            Ok(copy) => self.show_copy(&copy),
+            Err(why) => self.toast(ToastKind::Error, format!("Couldn't open it: {why}")),
+        }
+    }
+
+    fn show_copy(&mut self, copy: &Path) {
+        // Tests must not start other programs.
+        #[cfg(test)]
+        {
+            self.restore.last_opened = Some(copy.to_path_buf());
+        }
+        #[cfg(not(test))]
+        if safe_to_open(copy) {
+            if let Err(err) = crate::platform::open_path(copy) {
+                self.toast(ToastKind::Error, format!("Couldn't open it: {err}"));
+            }
+        } else {
+            self.toast(
+                ToastKind::Info,
+                "This kind of file can run, so it is shown in its folder instead.",
+            );
+            self.show_reporting(copy);
+        }
+    }
+
     pub(super) fn page_restore(&mut self, ui: &mut Ui, p: &Palette) {
         page_header(ui, p, "Restore", |_| {});
         ui.add_space(8.0);
         self.restore_choose(ui, p);
-        let old_format = self.restore.file.is_none();
-        if old_format {
+        if self.restore.file.is_none() {
             if !self.archive_path_draft.trim().is_empty() {
                 self.tool_restore(ui, p);
             }
@@ -306,18 +518,17 @@ impl BackitupApp {
                 );
             });
         }
-        if self.restore.loading.is_some() {
+        if self.restore.loaded.is_some() {
+            self.restore_when(ui, p);
+            self.restore_browse(ui, p);
+        } else if self.restore.loading.is_some() {
             section(ui, p, "", |ui, card| {
                 card.row(ui, "Reading the backup...", "", 0.0, |_| {});
             });
         }
-        if self.restore.loaded.is_some() {
-            self.restore_dates(ui, p);
-            self.restore_browse(ui, p);
-            self.restore_to(ui, p);
-        }
     }
 
+    /// Which backup is being looked at.
     fn restore_choose(&mut self, ui: &mut Ui, p: &Palette) {
         let mut plans = Vec::new();
         for plan in &self.snapshot.plans {
@@ -336,36 +547,59 @@ impl BackitupApp {
         };
         let mut open = None;
         let mut other = false;
-        section(ui, p, "Backup", |ui, card| {
-            let width = button_width(ui, "Open", None);
-            for (name, path) in &plans {
-                let shown = current.as_ref() == Some(path);
-                let color = if shown { p.accent } else { p.text_muted };
-                let full = path.to_string_lossy();
-                card.item(
-                    ui,
-                    (Icon::Shield, color),
-                    name,
-                    &full,
-                    p.text_faint,
-                    width,
-                    |ui| {
+        let mut switch = false;
+        let mut check = false;
+        let idle = !self.is_busy() && self.restore.loading.is_none();
+        match (&self.restore.loaded, self.restore.switching) {
+            // One line once a backup is open, so the files come up top.
+            (Some(loaded), false) => {
+                let full = loaded.path.to_string_lossy().to_string();
+                let name = plans
+                    .iter()
+                    .find(|(_, path)| *path == loaded.path)
+                    .map_or_else(|| file_stem(&loaded.path), |(name, _)| name.clone());
+                section(ui, p, "", |ui, card| {
+                    let width = button_width(ui, "Check backup", None)
+                        + button_width(ui, "Change", None)
+                        + 8.0;
+                    let icon = (Icon::Shield, p.accent);
+                    card.item(ui, icon, &name, &full, p.text_faint, width, |ui| {
+                        let kind = ButtonKind::Quiet;
+                        switch = button(ui, p, "Change", None, kind, true).clicked();
+                        check = button(ui, p, "Check backup", None, kind, idle).clicked();
+                    });
+                });
+            }
+            _ => section(ui, p, "Backup", |ui, card| {
+                let width = button_width(ui, "Open", None);
+                for (name, path) in &plans {
+                    let shown = current.as_ref() == Some(path);
+                    let color = if shown { p.accent } else { p.text_muted };
+                    let full = path.to_string_lossy();
+                    let icon = (Icon::Shield, color);
+                    card.item(ui, icon, name, &full, p.text_faint, width, |ui| {
                         let kind = ButtonKind::Secondary;
                         if button(ui, p, "Open", None, kind, true).clicked() {
                             open = Some(path.clone());
                         }
-                    },
-                );
-            }
-            let width = button_width(ui, "Open a file", Some(Icon::File));
-            let hint = "A backup from elsewhere, or an older ZIP or TAR.ZST.";
-            card.row(ui, "Another file", hint, width, |ui| {
-                let kind = ButtonKind::Secondary;
-                other = button(ui, p, "Open a file", Some(Icon::File), kind, true).clicked();
-            });
-        });
+                    });
+                }
+                let width = button_width(ui, "Open a file", Some(Icon::File));
+                let hint = "A backup from elsewhere, or an older ZIP or TAR.ZST.";
+                card.row(ui, "Another file", hint, width, |ui| {
+                    let kind = ButtonKind::Secondary;
+                    other = button(ui, p, "Open a file", Some(Icon::File), kind, true).clicked();
+                });
+            }),
+        }
+        if switch {
+            self.restore.switching = true;
+        }
+        if check {
+            self.spawn_check();
+        }
         if let Some(path) = open {
-            self.restore = RestoreState::default();
+            self.new_restore(None);
             self.restore_from(path, At::Latest);
         }
         if other {
@@ -379,7 +613,7 @@ impl BackitupApp {
                 },
                 |app, _, picked| {
                     if let Some(file) = picked.into_iter().next() {
-                        app.restore = RestoreState::default();
+                        app.new_restore(None);
                         app.restore_from(file, At::Latest);
                     }
                 },
@@ -412,21 +646,18 @@ impl BackitupApp {
             });
         });
         if go {
-            self.load_restore(At::Latest, None);
+            self.load_restore(At::Latest);
         }
     }
 
-    fn restore_dates(&mut self, ui: &mut Ui, p: &Palette) {
+    /// The date the files are shown at, and ways to move through time.
+    fn restore_when(&mut self, ui: &mut Ui, p: &Palette) {
         let Some(loaded) = &self.restore.loaded else {
             return;
         };
-        let watched = loaded
-            .versions
-            .as_ref()
-            .map(|(path, _)| path.clone())
-            .unwrap_or_default();
-        let shown: Vec<Point> = match (&loaded.versions, self.restore.versions_view) {
-            (Some((_, ids)), true) => loaded
+        let folder = self.restore.folder.clone();
+        let shown: Vec<Point> = match &loaded.changes {
+            Some((watched, ids)) if self.restore.changes_only && *watched == folder => loaded
                 .points
                 .iter()
                 .filter(|point| ids.contains(&point.id))
@@ -435,104 +666,91 @@ impl BackitupApp {
             _ => loaded.points.clone(),
         };
         let selected = loaded.point;
-        let mut days: BTreeMap<NaiveDate, Vec<Point>> = BTreeMap::new();
-        for point in &shown {
-            days.entry(day_of(point.time_ms))
-                .or_default()
-                .push(point.clone());
-        }
-        let mut view = usize::from(self.restore.versions_view);
-        let mut choose = None;
-        let mut toggle_day = None;
-        let versions_view = self.restore.versions_view;
-        let open_day = self.restore.open_day;
-        section(ui, p, "Date", |ui, card| {
-            let hint = if versions_view && !watched.is_empty() {
-                format!("Only the dates where {watched} changed.")
+        let Some(now) = loaded.points.iter().find(|point| point.id == selected) else {
+            return;
+        };
+        let latest = loaded.points.last().map(|point| point.id) == Some(selected);
+        let older = shown
+            .iter()
+            .rev()
+            .find(|point| point.time_ms < now.time_ms)
+            .map(|point| point.id);
+        let newer = shown
+            .iter()
+            .find(|point| point.time_ms > now.time_ms)
+            .map(|point| point.id);
+        let title = format!("Files as of {}", when(now.time_ms));
+        let total = format!(
+            "{}  ·  {}  ·  {}",
+            if latest {
+                "Latest backup"
             } else {
-                "Days lists every date. Versions lists only changes to what you are viewing.".into()
-            };
-            card.row(ui, "Show", &hint, 200.0, |ui| {
-                segmented(ui, p, &["Days", "Versions"], &mut view, true);
-            });
+                "Earlier backup"
+            },
+            plural(now.files as usize, "file"),
+            format_bytes(now.bytes)
+        );
+        let mut choose = None;
+        let mut pick = false;
+        let mut view = usize::from(self.restore.changes_only);
+        let picking = self.restore.picking;
+        section(ui, p, "", |ui, card| {
+            let width = button_width(ui, "Older", None)
+                + button_width(ui, "Newer", None)
+                + button_width(ui, "All dates", None)
+                + 16.0;
+            card.item(
+                ui,
+                (Icon::Clock, p.accent),
+                &title,
+                &total,
+                p.text_muted,
+                width,
+                |ui| {
+                    let kind = ButtonKind::Secondary;
+                    let label = if picking { "Hide dates" } else { "All dates" };
+                    pick = button(ui, p, label, None, kind, true).clicked();
+                    if button(ui, p, "Newer", None, kind, newer.is_some()).clicked() {
+                        choose = newer;
+                    }
+                    if button(ui, p, "Older", None, kind, older.is_some()).clicked() {
+                        choose = older;
+                    }
+                },
+            );
+            if !picking {
+                return;
+            }
+            if !folder.is_empty() {
+                let hint = format!("Every backup, or only those where {folder} changed.");
+                card.row(ui, "Dates to show", &hint, 240.0, |ui| {
+                    segmented(ui, p, &["Every date", "Changes here"], &mut view, true);
+                });
+            }
             card.block(ui, |ui| {
                 ScrollArea::vertical()
                     .id_salt("backitup-dates")
                     .max_height(220.0)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        for (day, points) in days.iter().rev() {
-                            let label = day.format("%a %d %b %Y").to_string();
-                            if versions_view {
-                                for point in points.iter().rev() {
-                                    let label = format!(
-                                        "{label}  {}",
-                                        local(point.time_ms).format("%H:%M")
-                                    );
-                                    if point_row(ui, p, &label, point, point.id == selected) {
-                                        choose = Some(point.id);
-                                    }
-                                }
-                                continue;
-                            }
-                            let last = &points[points.len() - 1];
-                            let inside = points.iter().any(|point| point.id == selected);
-                            if points.len() == 1 {
-                                if point_row(ui, p, &label, last, inside) {
-                                    choose = Some(last.id);
-                                }
-                                continue;
-                            }
-                            let label = format!("{label}  ({} times)", points.len());
-                            if point_row(ui, p, &label, last, inside) {
-                                toggle_day = Some(*day);
-                            }
-                            if open_day == Some(*day) {
-                                for point in points.iter().rev() {
-                                    let label =
-                                        format!("      {}", local(point.time_ms).format("%H:%M"));
-                                    if point_row(ui, p, &label, point, point.id == selected) {
-                                        choose = Some(point.id);
-                                    }
-                                }
+                        for point in shown.iter().rev() {
+                            let label = when(point.time_ms);
+                            if point_row(ui, p, &label, point, point.id == selected) {
+                                choose = Some(point.id);
                             }
                         }
                     });
             });
         });
-        if let Some(day) = toggle_day {
-            self.restore.open_day = (self.restore.open_day != Some(day)).then_some(day);
+        if pick {
+            self.restore.picking = !picking;
         }
-        if (view == 1) != self.restore.versions_view {
-            self.restore.versions_view = view == 1;
-            if view == 1 {
-                let folder = self.restore.folder.clone();
-                self.watch(folder);
-            }
+        if (view == 1) != self.restore.changes_only {
+            self.restore.changes_only = view == 1;
+            self.reread_backup();
         }
         if let Some(id) = choose {
-            let watched = self
-                .restore
-                .loaded
-                .as_ref()
-                .and_then(|loaded| loaded.versions.as_ref())
-                .map(|(path, _)| path.clone());
-            self.load_restore(At::Point(id), watched);
-        }
-    }
-
-    /// List the dates where `path` changed. The whole backup changes at
-    /// every date, so the top needs no list.
-    fn watch(&mut self, path: String) {
-        let Some(point) = self.restore.loaded.as_ref().map(|loaded| loaded.point) else {
-            return;
-        };
-        if path.is_empty() {
-            if let Some(loaded) = &mut self.restore.loaded {
-                loaded.versions = None;
-            }
-        } else {
-            self.load_restore(At::Point(point), Some(path));
+            self.load_restore(At::Point(id));
         }
     }
 
@@ -549,10 +767,14 @@ impl BackitupApp {
         };
         let more = rows.len() > ROWS;
         rows.truncate(ROWS);
+        let looking = self.restore.looking.clone();
+        let history = loaded.history.clone();
+        let point = loaded.point;
+        let busy = self.restore.opening_file.is_some();
+        let mut enter = None;
         let mut open = None;
-        let mut history = None;
-        let mut up = false;
-        let versions_view = self.restore.versions_view;
+        let mut look = None;
+        let mut restore_one = None;
         section(ui, p, "Files", |ui, card| {
             card.block(ui, |ui| {
                 let width = ui.available_width();
@@ -562,7 +784,13 @@ impl BackitupApp {
             if search.is_empty() && !folder.is_empty() {
                 let width = button_width(ui, "Up", None);
                 card.row(ui, &folder, "", width, |ui| {
-                    up = button(ui, p, "Up", None, ButtonKind::Quiet, true).clicked();
+                    if button(ui, p, "Up", None, ButtonKind::Secondary, true).clicked() {
+                        enter = Some(
+                            folder
+                                .rsplit_once('/')
+                                .map_or_else(String::new, |(parent, _)| parent.to_string()),
+                        );
+                    }
                 });
             }
             if rows.is_empty() {
@@ -589,130 +817,260 @@ impl BackitupApp {
                         local(since).format("%d %b %Y")
                     ));
                 }
-                let mut labels = Vec::new();
-                if row.folder {
-                    labels.push("Open");
-                }
-                if versions_view {
-                    labels.push("Changes");
-                }
-                let mut width = 40.0;
-                for label in &labels {
-                    width += button_width(ui, label, None) + 8.0;
-                }
-                let icon = if row.folder { Icon::Folder } else { Icon::File };
-                let color = p.text_muted;
-                card.item(
-                    ui,
-                    (icon, color),
-                    &row.name,
-                    &detail,
-                    p.text_faint,
-                    width,
-                    |ui| {
-                        let mut on = self.restore.ticked.contains(&row.path);
-                        if toggle_switch(ui, p, &mut on, true).changed() {
-                            if on {
+                let labels: &[&str] = if row.folder {
+                    &["Open folder"]
+                } else {
+                    &["Open", "Versions"]
+                };
+                // The tick box sits with the buttons' space taken from the text.
+                let width = labels.iter().fold(0.0, |width, label| {
+                    width + button_width(ui, label, None) + 8.0
+                });
+                let mut ticked = self.restore.ticked.contains(&row.path);
+                card.block(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        if check_box(ui, p, &mut ticked, &format!("Select {}", row.name)).changed()
+                        {
+                            if ticked {
                                 self.restore.ticked.insert(row.path.clone());
                             } else {
                                 self.restore.ticked.remove(&row.path);
                             }
                         }
-                        for label in labels.iter().rev() {
-                            let kind = ButtonKind::Quiet;
-                            if button(ui, p, label, None, kind, true).clicked() {
-                                if *label == "Open" {
-                                    open = Some(row.path.clone());
-                                } else {
-                                    history = Some(row.path.clone());
+                        let icon = if row.folder { Icon::Folder } else { Icon::File };
+                        let size = Vec2::splat(16.0);
+                        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                        crate::icons::paint_icon(ui.painter(), icon, rect, p.text_muted);
+                        ui.vertical(|ui| {
+                            ui.set_width((ui.available_width() - width - 8.0).max(80.0));
+                            let name = egui::Label::new(
+                                RichText::new(&row.name)
+                                    .font(theme::medium(13.0))
+                                    .color(p.text),
+                            );
+                            ui.add(name.truncate());
+                            let hint = egui::Label::new(
+                                RichText::new(&detail)
+                                    .font(theme::regular(12.0))
+                                    .color(p.text_faint),
+                            );
+                            ui.add(hint.truncate());
+                        });
+                        right_panel(ui, CONTROL, Align::Center, |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            for label in labels.iter().rev() {
+                                let kind = ButtonKind::Quiet;
+                                let ready = *label != "Open" || !busy;
+                                if !button(ui, p, label, None, kind, ready).clicked() {
+                                    continue;
+                                }
+                                match *label {
+                                    "Open folder" => enter = Some(row.path.clone()),
+                                    "Open" => open = Some((point, row.path.clone())),
+                                    _ => look = Some(row.path.clone()),
                                 }
                             }
-                        }
-                    },
-                );
+                        });
+                    });
+                });
+                if looking.as_ref() != Some(&row.path) || row.folder {
+                    continue;
+                }
+                card.more(ui, |ui| {
+                    ui.add_space(4.0);
+                    let Some((_, versions)) =
+                        history.as_ref().filter(|(path, _)| *path == row.path)
+                    else {
+                        ui.label(
+                            RichText::new("Looking through the dates...")
+                                .font(theme::regular(12.0))
+                                .color(p.text_muted),
+                        );
+                        return;
+                    };
+                    for version in versions.iter().rev() {
+                        let line = format!(
+                            "Saved {}  ·  {}",
+                            when(version.point.time_ms),
+                            format_bytes(version.size)
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(line).font(theme::regular(12.5)).color(p.text));
+                            right_panel(ui, CONTROL, Align::Center, |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let kind = ButtonKind::Quiet;
+                                let id = version.point.id;
+                                if button(ui, p, "Restore this", None, kind, true).clicked() {
+                                    restore_one = Some((id, row.path.clone()));
+                                }
+                                if button(ui, p, "Open this", None, kind, !busy).clicked() {
+                                    open = Some((id, row.path.clone()));
+                                }
+                            });
+                        });
+                    }
+                });
             }
             if more {
                 let hint = "Search, or open a folder, to see the rest.";
                 card.row(ui, "More not shown", hint, 0.0, |_| {});
             }
         });
-        if up {
-            open = Some(
-                folder
-                    .rsplit_once('/')
-                    .map_or_else(String::new, |(parent, _)| parent.to_string()),
-            );
-        }
-        if let Some(folder) = open {
-            self.restore.folder = folder.clone();
+        if let Some(folder) = enter {
+            self.restore.folder = folder;
             self.restore.search.clear();
-            if versions_view {
-                self.watch(folder);
+            self.restore.looking = None;
+            if self.restore.changes_only {
+                self.reread_backup();
             }
         }
-        if let Some(path) = history {
-            self.watch(path);
+        if let Some((point, path)) = open {
+            self.open_version(point, path);
+        }
+        if let Some(path) = look {
+            if self.restore.looking.as_ref() == Some(&path) {
+                self.restore.looking = None;
+            } else {
+                self.restore.looking = Some(path);
+                self.reread_backup();
+            }
+        }
+        if let Some(only) = restore_one {
+            self.restore.only = Some(only);
+            self.restore.asking = true;
         }
     }
 
-    fn restore_to(&mut self, ui: &mut Ui, p: &Palette) {
+    /// Whether the bar with "Restore" belongs under the page.
+    pub(super) fn has_restore_bar(&self) -> bool {
+        self.page == Page::Restore && self.restore.loaded.is_some() && !self.restore.needs_password
+    }
+
+    pub(super) fn restore_bar_height(&self) -> f32 {
+        let own = self
+            .restore
+            .loaded
+            .as_ref()
+            .is_some_and(|loaded| loaded.own);
+        match (self.restore.asking, own, self.restore.original) {
+            (false, _, _) => 64.0,
+            (true, false, _) => 196.0,
+            (true, true, false) => 244.0,
+            (true, true, true) => 168.0,
+        }
+    }
+
+    /// Kept in view under the files: what is chosen, and restoring it.
+    pub(super) fn restore_bar(&mut self, ui: &mut Ui, p: &Palette) {
         let Some(loaded) = &self.restore.loaded else {
             return;
         };
         let own = loaded.own;
         let idle = !self.is_busy() && self.restore.loading.is_none();
         let ticked = self.restore.ticked.len();
+        let only = self.restore.only.as_ref().map(|(id, path)| {
+            let name = path.rsplit('/').next().unwrap_or_default();
+            let saved = loaded.points.iter().find(|point| point.id == *id);
+            let saved = saved.map_or_else(String::new, |point| when(point.time_ms));
+            format!("{name}, saved {saved}")
+        });
+        let asking = self.restore.asking;
+        let mut place = usize::from(self.restore.original);
         let mut browse = false;
         let mut go = false;
-        let mut check = false;
+        let mut ask = false;
+        let mut cancel = false;
+        let mut clear = false;
         let mut forget = false;
-        let mut place = usize::from(self.restore.original);
-        section(ui, p, "Restore to", |ui, card| {
-            if own {
-                let hint = "Original place puts each file back where it was.";
-                card.row(ui, "Place", hint, 264.0, |ui| {
-                    segmented(ui, p, &["A folder", "Original place"], &mut place, true);
+        card(ui, p, |ui, card| {
+            if asking {
+                if own {
+                    let hint = "Original place puts each file back where it was.";
+                    card.row(ui, "Place", hint, 264.0, |ui| {
+                        segmented(ui, p, &["A folder", "Original place"], &mut place, true);
+                    });
+                }
+                if place == 0 {
+                    card.block(ui, |ui| {
+                        browse = input_with_button(
+                            ui,
+                            p,
+                            &mut self.restore_dest_draft,
+                            "Folder the files go to",
+                            "Choose",
+                            Icon::Folder,
+                            idle,
+                        )
+                        .1;
+                    });
+                }
+                let hint = "Off keeps files that are already there.";
+                card.row(ui, "Replace existing files", hint, 40.0, |ui| {
+                    toggle_switch(ui, p, &mut self.restore.overwrite, idle);
                 });
             }
-            if place == 0 {
-                card.field(ui, "Folder", "Where the files are put.", |ui| {
-                    browse = input_with_button(
-                        ui,
-                        p,
-                        &mut self.restore_dest_draft,
-                        "Where the files go",
-                        "Choose",
-                        Icon::Folder,
-                        idle,
-                    )
-                    .1;
-                });
-            }
-            let hint = "Off keeps files that are already there.";
-            card.row(ui, "Replace existing files", hint, 40.0, |ui| {
-                toggle_switch(ui, p, &mut self.restore.overwrite, idle);
-            });
+            let what = match (&only, ticked) {
+                (Some(only), _) => only.clone(),
+                (None, 0) => "Nothing selected".to_string(),
+                (None, count) => format!("{} selected", plural(count, "item")),
+            };
             card.block(ui, |ui| {
-                right_panel(ui, CONTROL, Align::Center, |ui| {
+                ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    let label = if ticked == 0 {
-                        "Restore everything".to_string()
-                    } else {
-                        format!("Restore {}", plural(ticked, "item"))
-                    };
-                    let ready = idle && (place == 1 || !self.restore_dest_draft.trim().is_empty());
-                    let kind = ButtonKind::Primary;
-                    go = button(ui, p, &label, Some(Icon::Download), kind, ready).clicked();
-                    let kind = ButtonKind::Secondary;
-                    check = button(ui, p, "Check backup", Some(Icon::Shield), kind, idle).clicked();
-                    if own && ticked > 0 {
-                        let kind = ButtonKind::Danger;
-                        forget = button(ui, p, "Delete from all dates", None, kind, idle).clicked();
-                    }
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(0.0, CONTROL),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.label(
+                                RichText::new(&what)
+                                    .font(theme::regular(12.5))
+                                    .color(p.text_muted),
+                            );
+                            let kind = ButtonKind::Quiet;
+                            if ticked > 0 && only.is_none() && !asking {
+                                clear = button(ui, p, "Clear", None, kind, true).clicked();
+                                if own {
+                                    let kind = ButtonKind::Danger;
+                                    let label = "Delete from all dates";
+                                    forget = button(ui, p, label, None, kind, idle).clicked();
+                                }
+                            }
+                        },
+                    );
+                    right_panel(ui, CONTROL, Align::Center, |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let kind = ButtonKind::Primary;
+                        let icon = Some(Icon::Download);
+                        if asking {
+                            let placed = place == 1 || !self.restore_dest_draft.trim().is_empty();
+                            let ready = idle && placed;
+                            go = button(ui, p, "Start restore", icon, kind, ready).clicked();
+                            let kind = ButtonKind::Secondary;
+                            cancel = button(ui, p, "Cancel", None, kind, true).clicked();
+                        } else {
+                            let label = if ticked == 0 {
+                                "Restore everything".to_string()
+                            } else {
+                                format!("Restore {}", plural(ticked, "item"))
+                            };
+                            ask = button(ui, p, &label, icon, kind, idle).clicked();
+                        }
+                    });
                 });
             });
         });
         self.restore.original = place == 1;
+        if ask {
+            self.restore.asking = true;
+        }
+        if cancel {
+            self.restore.asking = false;
+            self.restore.only = None;
+        }
+        if clear {
+            self.restore.ticked.clear();
+        }
         if browse {
             self.pick(
                 ui.ctx(),
@@ -729,9 +1087,6 @@ impl BackitupApp {
         }
         if go {
             self.spawn_restore();
-        }
-        if check {
-            self.spawn_check();
         }
         if forget {
             let paths = self.ticked_originals();
@@ -795,12 +1150,17 @@ impl BackitupApp {
             Restore::Original => None,
         };
         let path = loaded.path.clone();
+        let (point, paths) = match self.restore.only.take() {
+            Some((point, only)) => (point, vec![only]),
+            None => (loaded.point, self.restore.ticked.iter().cloned().collect()),
+        };
         let options = RestoreOptions {
-            point: loaded.point,
-            paths: self.restore.ticked.iter().cloned().collect(),
+            point,
+            paths,
             to,
             overwrite: self.restore.overwrite,
         };
+        self.restore.asking = false;
         let service = self.service.clone();
         let password = (!self.restore.password.is_empty()).then(|| self.restore.password.clone());
         self.spawn_task(ActiveJobKind::Extract, move |events, control| {
@@ -915,6 +1275,13 @@ impl BackitupApp {
     }
 }
 
+fn file_stem(path: &Path) -> String {
+    path.file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+
 /// A date to pick, with how much it holds.
 fn point_row(ui: &mut Ui, p: &Palette, label: &str, point: &Point, selected: bool) -> bool {
     let (rect, response) =
@@ -985,6 +1352,26 @@ mod browsing {
             ["docs/sub", "docs/b.txt"]
         );
         assert_eq!(matching(&items, "C.TXT")[0].path, "docs/sub/c.txt");
+    }
+
+    #[test]
+    fn nothing_that_could_run_is_opened() {
+        for name in ["a.TXT", "photo.jpg", "main.rs"] {
+            assert!(safe_to_open(Path::new(name)), "{name}");
+        }
+        for name in [
+            "a.exe",
+            "a.bat",
+            "a.ps1",
+            "a.lnk",
+            "a.js",
+            "a.py",
+            "a.docm",
+            "a",
+            "a.txt.scr",
+        ] {
+            assert!(!safe_to_open(Path::new(name)), "{name}");
+        }
     }
 }
 

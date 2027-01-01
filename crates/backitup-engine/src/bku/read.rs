@@ -27,6 +27,15 @@ pub struct ItemInfo {
     pub old_since_ms: Option<i64>,
 }
 
+/// One of the forms a file has had.
+#[derive(Clone, Debug)]
+pub struct Version {
+    /// The first restore point that holds it.
+    pub point: Point,
+    pub size: u64,
+    pub modified_ms: i64,
+}
+
 /// Where restored files go.
 #[derive(Clone, Debug)]
 pub enum Restore {
@@ -264,6 +273,27 @@ impl Archive {
             }
         }
         Ok(changed)
+    }
+
+    /// Every different form the file at `path` has had, oldest first.
+    pub fn history(&mut self, path: &str) -> Result<Vec<Version>, EngineError> {
+        let mut found = Vec::new();
+        for id in self.versions(path)? {
+            let list = self.list(id)?;
+            let entry = list
+                .entries
+                .iter()
+                .find(|entry| !entry.d && list.shown(entry) == path);
+            let point = self.catalog.points.iter().find(|point| point.id == id);
+            if let (Some(entry), Some(point)) = (entry, point) {
+                found.push(Version {
+                    point: point.clone(),
+                    size: entry.s,
+                    modified_ms: entry.m / 1_000_000,
+                });
+            }
+        }
+        Ok(found)
     }
 
     pub fn restore(

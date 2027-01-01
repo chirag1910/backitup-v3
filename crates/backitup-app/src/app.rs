@@ -379,6 +379,7 @@ pub struct BackitupApp {
 
 impl BackitupApp {
     pub fn new(cc: &eframe::CreationContext<'_>, service: AppService) -> Self {
+        restore::sweep_opened();
         let ctx = &cc.egui_ctx;
         theme::install_fonts(ctx);
         let snapshot = service
@@ -2448,6 +2449,12 @@ fn time_short(ms: i64) -> String {
 }
 
 impl eframe::App for BackitupApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        for folder in &self.restore.opened {
+            restore::remove_opened(folder);
+        }
+    }
+
     fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
         self.owner = crate::platform::window_of(frame)
             .filter(|_| !self.stash.hidden())
