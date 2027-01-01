@@ -480,6 +480,37 @@ pub fn hide_private_console() {
     }
 }
 
+/// Whether a process with this id is still running.
+pub fn process_running(id: u32) -> bool {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, id: u32) -> isize;
+            fn GetExitCodeProcess(process: isize, code: *mut u32) -> i32;
+            fn CloseHandle(handle: isize) -> i32;
+        }
+        const QUERY_LIMITED: u32 = 0x1000;
+        const STILL_ACTIVE: u32 = 259;
+        // SAFETY: the handle is checked before use and closed once.
+        unsafe {
+            let process = OpenProcess(QUERY_LIMITED, 0, id);
+            if process == 0 {
+                return false;
+            }
+            let mut code = 0;
+            let running = GetExitCodeProcess(process, &mut code) != 0 && code == STILL_ACTIVE;
+            CloseHandle(process);
+            running
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = id;
+        true
+    }
+}
+
 /// Give Windows a stable application identity for toast notifications and
 /// taskbar grouping. The installer creates a Start Menu shortcut carrying the
 /// same AppUserModelID, which Windows requires for reliable toast attribution.

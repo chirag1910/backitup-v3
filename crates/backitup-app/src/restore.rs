@@ -173,7 +173,15 @@ pub(super) fn sweep_opened() {
             .ok()
             .and_then(|time| time.elapsed().ok())
             .is_some_and(|age| age > Duration::from_secs(24 * 60 * 60));
-        if old {
+        // Folders are named for the program that made them.
+        let orphaned = entry
+            .file_name()
+            .to_string_lossy()
+            .split('-')
+            .next()
+            .and_then(|id| id.parse().ok())
+            .is_some_and(|id| !crate::platform::process_running(id));
+        if old || orphaned {
             remove_opened(&entry.path());
         }
     }
