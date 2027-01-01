@@ -1,5 +1,20 @@
 # Changes
 
+## 3.6.2
+
+- Fixed: **Add folder** and **Add files** on the Size tab added to Excluded instead of the backup.
+- Fixed: **Reset settings** moved backup files to Downloads and dropped their password protection.
+- Fixed: Google Drive uploads longer than 15 minutes failed. They now go in pieces and carry on after a dropped connection.
+- Fixed: removing one of two folders with the same name swapped their names and mixed their versions.
+- Fixed: renaming a backup to another plan's name could move the file and then refuse the name.
+- Fixed: one online-only cloud file could fail the whole backup.
+- Fixed: disconnecting a destination left other plans trying to copy to it.
+- A new password is typed twice, and removing it asks first.
+- Compress shows whether the archive will be protected with your password.
+- A backup that cannot start is recorded in History. Every skipped file is listed.
+- Unprotected temporary files left by a closed program are removed at the next start.
+- A copy deleted from Google Drive is sent again.
+
 ## 3.6.1
 
 - Restore page: files come first, with the date as one control above them.
