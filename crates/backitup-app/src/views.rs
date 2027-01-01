@@ -937,7 +937,7 @@ impl BackitupApp {
                 format!(
                     "Last backup {}  ·  {}",
                     time_short(run.started_at),
-                    format_bytes(run.archive_bytes)
+                    size_or_unchanged(run.archive_bytes)
                 ),
             ),
             _ => (
