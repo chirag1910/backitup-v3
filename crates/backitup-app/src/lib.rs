@@ -38,7 +38,9 @@ pub fn run_gui_for_data_dir(data_dir: Option<&Path>) -> u8 {
             .map(Path::to_path_buf)
             .unwrap_or_else(backitup_service::default_data_dir);
         maintenance::append_error(&dir, "startup", &err.to_string());
-        if offer_fresh_database(&err.to_string()) {
+        // A newer version's data is not broken, and must not be set aside.
+        let newer = err.to_string().contains("is newer than this app supports");
+        if !newer && offer_fresh_database(&err.to_string()) {
             match maintenance::set_database_aside(&dir) {
                 Ok(_) => service = open(),
                 Err(err) => show_error_dialog("BackItUp could not reset", &err.to_string()),
