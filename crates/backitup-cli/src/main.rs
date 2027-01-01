@@ -1235,15 +1235,7 @@ fn cmd_status(service: &AppService, cli: &Cli) -> CliResult<u8> {
         "  Backup file:    {}",
         snapshot.config.backup_path().display()
     );
-    println!(
-        "  RAM preload:    {} ({} GB budget)",
-        if backup.allow_file_preload {
-            "on"
-        } else {
-            "off"
-        },
-        backup.preload_cache_gb
-    );
+    println!("  RAM preload:    {}", preload_text(backup));
     println!("  History:        keep {} days", backup.keep_days);
     println!(
         "  Respect .gitignore: {}",
@@ -1846,15 +1838,7 @@ fn cmd_settings(service: &AppService, cli: &Cli, command: SettingsCmd) -> CliRes
             } else {
                 println!("Settings saved.");
                 println!("  Backup file: {}", config.backup_path().display());
-                println!(
-                    "  RAM preload: {} ({} GB)",
-                    if config.backup.allow_file_preload {
-                        "on"
-                    } else {
-                        "off"
-                    },
-                    config.backup.preload_cache_gb
-                );
+                println!("  RAM preload: {}", preload_text(&config.backup));
                 println!("  History: keep {} days", config.backup.keep_days);
                 println!(
                     "  Respect .gitignore: {}",
@@ -2403,8 +2387,13 @@ fn cmd_restore(
             );
         } else {
             println!(
-                "Restored {} files ({}) to {}",
+                "Restored {} {} ({}) to {}",
                 report.restored,
+                if report.restored == 1 {
+                    "file"
+                } else {
+                    "files"
+                },
                 format_bytes(report.bytes),
                 destination.display()
             );
@@ -2469,6 +2458,14 @@ fn cmd_restore(
         println!("  Time: {}", format_duration(outcome.duration));
     }
     Ok(0)
+}
+
+fn preload_text(backup: &backitup_core::BackupConfig) -> String {
+    match (backup.allow_file_preload, backup.preload_cache_gb) {
+        (false, _) => "off".into(),
+        (true, gb) if gb <= 0.0 => "on, a quarter of installed memory".into(),
+        (true, gb) => format!("on, up to {gb} GB"),
+    }
 }
 
 fn is_backup_file(path: &Path) -> bool {

@@ -535,7 +535,7 @@ fn cli_reports_errors_and_human_output() {
         &root.join("restore-human").to_string_lossy(),
     ]);
     assert!(restore.status.success());
-    assert!(String::from_utf8_lossy(&restore.stdout).contains("Restored 1 files"));
+    assert!(String::from_utf8_lossy(&restore.stdout).contains("Restored 1 file"));
     let history = human(&["history", "--filter", "all"]);
     assert!(String::from_utf8_lossy(&history.stdout)
         .to_lowercase()
