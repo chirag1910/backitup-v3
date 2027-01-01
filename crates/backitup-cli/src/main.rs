@@ -694,7 +694,9 @@ fn repair_task(data_dir: &Path) {
     }
     let data_dir = data_dir.to_path_buf();
     std::thread::spawn(move || {
-        if let Err(err) = backitup_service::repair_schedule() {
+        let repaired = backitup_service::AppService::with_data_dir(&data_dir)
+            .and_then(|service| service.repair_schedules());
+        if let Err(err) = repaired {
             maintenance::append_error(&data_dir, "schedule", &err.to_string());
         }
     });

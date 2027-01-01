@@ -706,6 +706,14 @@ impl AppService {
         matches!(asked(), Ok(Some(true)))
     }
 
+    /// Bring the daily tasks of every plan up to date.
+    pub fn repair_schedules(&self) -> Result<()> {
+        for plan in self.plans()? {
+            repair_schedule(plan.id)?;
+        }
+        Ok(())
+    }
+
     /// Run a configured backup, persist its history, invoke hooks and perform
     /// auto-upload when enabled. Engine failures are recorded as history and
     /// returned in the result rather than as an `Err`.

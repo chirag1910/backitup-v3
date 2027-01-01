@@ -132,19 +132,20 @@ fn needs_settings(xml: &str) -> bool {
 /// Bring a task made by an earlier version up to date, keeping its time and
 /// program. Does nothing when there is no task.
 #[cfg(windows)]
-pub fn repair_schedule() -> Result<()> {
+pub fn repair_schedule(plan: i64) -> Result<()> {
+    let task = task_name(plan);
     let found = schtasks()
-        .args(["/Query", "/TN", TASK_NAME, "/XML"])
+        .args(["/Query", "/TN", &task, "/XML"])
         .output()
         .map_err(|err| ServiceError::Scheduler(format!("could not run schtasks: {err}")))?;
     if found.status.success() && needs_settings(&String::from_utf8_lossy(&found.stdout)) {
-        set_task_settings(TASK_NAME, &[])?;
+        set_task_settings(&task, &[])?;
     }
     Ok(())
 }
 
 #[cfg(not(windows))]
-pub fn repair_schedule() -> Result<()> {
+pub fn repair_schedule(_plan: i64) -> Result<()> {
     Ok(())
 }
 
@@ -169,6 +170,10 @@ pub fn apply_schedule(
             return Ok("Daily backup schedule was already disabled.".into());
         }
     }
+    let existed = schtasks()
+        .args(["/Query", "/TN", &task])
+        .output()
+        .is_ok_and(|output| output.status.success());
     let mut command = schtasks();
     if enabled {
         command.args(create_args(executable, first, plan)?);
@@ -180,7 +185,13 @@ pub fn apply_schedule(
         .map_err(|err| ServiceError::Scheduler(format!("could not run schtasks: {err}")))?;
     if output.status.success() {
         if enabled {
-            set_task_settings(&task, times)?;
+            if let Err(err) = set_task_settings(&task, times) {
+                // A half-made task would run once a day and miss the rest.
+                if !existed {
+                    let _ = schtasks().args(["/Delete", "/TN", &task, "/F"]).output();
+                }
+                return Err(err);
+            }
         }
         remove_earlier_task();
         return Ok(if enabled {
