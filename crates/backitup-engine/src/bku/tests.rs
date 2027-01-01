@@ -866,3 +866,22 @@ fn a_name_stays_with_its_folder_when_another_is_removed() {
     lab.try_run(&plan, 2).unwrap();
     assert_eq!(shown(&lab), ["Photos (3)/a.txt", "Photos (2)/a.txt"]);
 }
+
+#[cfg(windows)]
+#[test]
+fn an_online_only_file_is_listed_and_does_not_fail_the_backup() {
+    let lab = Lab::new();
+    lab.write("here.txt", b"here");
+    lab.write("cloud.txt", b"elsewhere");
+    let marked = std::process::Command::new("attrib")
+        .arg("+O")
+        .arg(lab.source().join("cloud.txt"))
+        .status()
+        .unwrap();
+    assert!(marked.success());
+    let mut plan = lab.plan();
+    plan.skip_files_on_error = false;
+    let outcome = lab.try_run(&plan, 0).unwrap();
+    assert_eq!(outcome.skipped.len(), 1);
+    assert!(outcome.skipped[0].reason.contains("only stored online"));
+}

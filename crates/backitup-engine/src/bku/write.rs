@@ -73,6 +73,8 @@ fn nanos(time: Option<SystemTime>) -> i64 {
     }
 }
 
+const ONLINE_ONLY: &str = "only stored online, so it was not downloaded";
+
 /// Reading a file that only exists in the cloud would download it.
 #[cfg(windows)]
 fn online_only(path: &Path) -> bool {
@@ -459,7 +461,8 @@ fn run(
     };
     for (index, reason) in failed {
         let path = sources[index].source.clone();
-        if !plan.skip_files_on_error {
+        // Never downloading these is our own choice, not a fault to stop for.
+        if !plan.skip_files_on_error && reason != ONLINE_ONLY {
             return Err(EngineError::Io(io::Error::other(format!(
                 "cannot read {}: {reason}",
                 path.display()
@@ -804,7 +807,7 @@ impl Reader<'_> {
     #[allow(clippy::type_complexity)]
     fn content(&mut self, path: &Path) -> Result<Result<(Vec<String>, u64, i64), String>, Stopped> {
         if online_only(path) {
-            return Ok(Err("only stored online, so it was not downloaded".into()));
+            return Ok(Err(ONLINE_ONLY.into()));
         }
         let mut file = match File::open(path) {
             Ok(file) => file,
