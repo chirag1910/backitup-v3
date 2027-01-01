@@ -66,6 +66,8 @@ pub(super) struct RestoreState {
     search: String,
     /// The file whose versions are asked for.
     looking: Option<String>,
+    /// Tick boxes are showing, to restore several things at once.
+    pub(super) selecting: bool,
     pub(super) ticked: BTreeSet<String>,
     /// The restore bar is asking where to put things.
     pub(super) asking: bool,
@@ -425,6 +427,7 @@ impl BackitupApp {
                     .is_some_and(|old| old.path == loaded.path && old.point == loaded.point);
                 if !same {
                     self.restore.ticked.clear();
+                    self.restore.selecting = false;
                     self.restore.asking = false;
                     self.restore.only = None;
                 }
@@ -797,6 +800,7 @@ impl BackitupApp {
         let point = loaded.point;
         let all = loaded.points.clone();
         let busy = self.restore.opening_file.is_some();
+        let selecting = self.restore.selecting;
         let mut enter = None;
         let mut open = None;
         let mut look = None;
@@ -843,10 +847,12 @@ impl BackitupApp {
                         local(since).format("%d %b %Y")
                     ));
                 }
-                let labels: &[&str] = if row.folder {
-                    &["Open folder"]
-                } else {
-                    &["Open", "Versions"]
+                // While picking several, the bar below is the one way to restore.
+                let labels: &[&str] = match (row.folder, selecting) {
+                    (true, false) => &["Open folder", "Restore"],
+                    (true, true) => &["Open folder"],
+                    (false, false) => &["Open", "Versions", "Restore"],
+                    (false, true) => &["Open", "Versions"],
                 };
                 // The tick box sits with the buttons' space taken from the text.
                 let width = labels.iter().fold(0.0, |width, label| {
@@ -856,7 +862,9 @@ impl BackitupApp {
                 card.block(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 12.0;
-                        if check_box(ui, p, &mut ticked, &format!("Select {}", row.name)).changed()
+                        if selecting
+                            && check_box(ui, p, &mut ticked, &format!("Select {}", row.name))
+                                .changed()
                         {
                             if ticked {
                                 self.restore.ticked.insert(row.path.clone());
@@ -894,6 +902,7 @@ impl BackitupApp {
                                 match *label {
                                     "Open folder" => enter = Some(row.path.clone()),
                                     "Open" => open = Some((point, row.path.clone())),
+                                    "Restore" => restore_one = Some((point, row.path.clone())),
                                     _ => look = Some(row.path.clone()),
                                 }
                             }
@@ -927,7 +936,9 @@ impl BackitupApp {
                                 ui.spacing_mut().item_spacing.x = 8.0;
                                 let kind = ButtonKind::Quiet;
                                 let id = version.point.id;
-                                if button(ui, p, "Restore this", None, kind, true).clicked() {
+                                if !selecting
+                                    && button(ui, p, "Restore this", None, kind, true).clicked()
+                                {
                                     restore_one = Some((id, row.path.clone()));
                                 }
                                 if button(ui, p, "Open this", None, kind, !busy).clicked() {
@@ -995,6 +1006,7 @@ impl BackitupApp {
         let own = loaded.own;
         let idle = !self.is_busy() && self.restore.loading.is_none();
         let ticked = self.restore.ticked.len();
+        let selecting = self.restore.selecting;
         let only = self.restore.only.as_ref().map(|(id, path)| {
             let name = path.rsplit('/').next().unwrap_or_default();
             let saved = loaded.points.iter().find(|point| point.id == *id);
@@ -1008,7 +1020,7 @@ impl BackitupApp {
         let mut go = false;
         let mut ask = false;
         let mut cancel = false;
-        let mut clear = false;
+        let mut select = None;
         footer(ui, p, |ui, card| {
             if asking {
                 if own {
@@ -1038,7 +1050,9 @@ impl BackitupApp {
             }
             let what = match (&only, ticked) {
                 (Some(only), _) => only.clone(),
-                (None, 0) => "Nothing selected".to_string(),
+                (None, 0) if asking => "Everything in this backup".to_string(),
+                (None, 0) if selecting => "Nothing selected".to_string(),
+                (None, 0) => String::new(),
                 (None, count) => format!("{} selected", plural(count, "item")),
             };
             card.block(ui, |ui| {
@@ -1048,15 +1062,22 @@ impl BackitupApp {
                         Vec2::new(0.0, CONTROL),
                         Layout::left_to_right(Align::Center),
                         |ui| {
+                            if !asking {
+                                let kind = ButtonKind::Secondary;
+                                let label = if selecting {
+                                    "Stop selecting"
+                                } else {
+                                    "Select several"
+                                };
+                                if button(ui, p, label, None, kind, true).clicked() {
+                                    select = Some(!selecting);
+                                }
+                            }
                             ui.label(
                                 RichText::new(&what)
                                     .font(theme::regular(12.5))
                                     .color(p.text_muted),
                             );
-                            let kind = ButtonKind::Quiet;
-                            if ticked > 0 && only.is_none() && !asking {
-                                clear = button(ui, p, "Clear", None, kind, true).clicked();
-                            }
                         },
                     );
                     right_panel(ui, CONTROL, Align::Center, |ui| {
@@ -1070,12 +1091,15 @@ impl BackitupApp {
                             let kind = ButtonKind::Secondary;
                             cancel = button(ui, p, "Cancel", None, kind, true).clicked();
                         } else {
-                            let label = if ticked == 0 {
+                            let label = if !selecting {
                                 "Restore everything".to_string()
+                            } else if ticked == 0 {
+                                "Restore selected".to_string()
                             } else {
                                 format!("Restore {}", plural(ticked, "item"))
                             };
-                            ask = button(ui, p, &label, icon, kind, idle).clicked();
+                            let ready = idle && (!selecting || ticked > 0);
+                            ask = button(ui, p, &label, icon, kind, ready).clicked();
                         }
                     });
                 });
@@ -1089,7 +1113,9 @@ impl BackitupApp {
             self.restore.asking = false;
             self.restore.only = None;
         }
-        if clear {
+        if let Some(on) = select {
+            self.restore.selecting = on;
+            self.restore.only = None;
             self.restore.ticked.clear();
         }
         if browse {

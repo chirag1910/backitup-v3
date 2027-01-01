@@ -532,6 +532,7 @@ fn backup_then_history_then_restore() {
     let original = h.root.join("files").join("a.txt");
     fs::remove_file(&original).unwrap();
     h.app.restore.original = true;
+    h.click("Select several");
     h.app.restore.ticked.insert("files/a.txt".into());
     h.settle();
     h.click("Restore 1 item");
