@@ -49,6 +49,9 @@ pub struct RestoreOptions {
     pub point: u64,
     /// Paths as shown; a folder brings everything in it. Empty means all.
     pub paths: Vec<String>,
+    /// Files taken from another restore point in place of how they were at
+    /// `point`. Everything is restored only when this and `paths` are empty.
+    pub versions: Vec<(u64, String)>,
     pub to: Restore,
     pub overwrite: bool,
 }
@@ -303,29 +306,43 @@ impl Archive {
         progress: &mut dyn FnMut(ExtractProgress),
     ) -> Result<RestoreReport, EngineError> {
         let list = self.list(options.point)?;
-        let chosen: Vec<&Entry> = list
+        let mut others = Vec::new();
+        for (point, path) in &options.versions {
+            others.push((path, self.list(*point)?));
+        }
+        let all = options.paths.is_empty() && options.versions.is_empty();
+        let mut chosen: Vec<(&List, &Entry)> = list
             .entries
             .iter()
             .filter(|entry| {
-                options.paths.is_empty()
-                    || options
-                        .paths
-                        .iter()
-                        .any(|path| within(&list.shown(entry), path))
+                let shown = list.shown(entry);
+                (all || options.paths.iter().any(|path| within(&shown, path)))
+                    && !options.versions.iter().any(|(_, path)| *path == shown)
             })
+            .map(|entry| (&list, entry))
             .collect();
+        let mut missing = Vec::new();
+        for (path, other) in &others {
+            match other.entries.iter().find(|e| other.shown(e) == **path) {
+                Some(entry) => chosen.push((other, entry)),
+                None => missing.push(((*path).clone(), "not in that date".to_string())),
+            }
+        }
         let backup = fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone());
         let started = Instant::now();
         let mut state = ExtractProgress {
             phase: "Extracting",
-            files_total: chosen.iter().filter(|entry| !entry.d).count() as u64,
+            files_total: chosen.iter().filter(|(_, entry)| !entry.d).count() as u64,
             bytes_total: chosen
                 .iter()
-                .fold(0, |total, entry| total.saturating_add(entry.s)),
+                .fold(0, |total, (_, entry)| total.saturating_add(entry.s)),
             ..Default::default()
         };
         let mut last_emit = started - PROGRESS_INTERVAL;
-        let mut report = RestoreReport::default();
+        let mut report = RestoreReport {
+            failed: missing,
+            ..Default::default()
+        };
         let chunks = self.catalog.chunk_map();
         let mut blocks = Vec::new();
         let mut buffer = vec![0u8; 1 << 20];
@@ -334,7 +351,7 @@ impl Archive {
             fs::create_dir_all(folder)?;
         }
 
-        for entry in chosen {
+        for (list, entry) in chosen {
             control.checkpoint()?;
             let shown = list.shown(entry);
             // Names from a file are never trusted to stay inside the folder.

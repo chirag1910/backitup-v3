@@ -2359,6 +2359,7 @@ fn cmd_restore(
             &RestoreOptions {
                 point,
                 paths,
+                versions: Vec::new(),
                 to: Restore::Folder(std::path::absolute(destination)?),
                 overwrite,
             },

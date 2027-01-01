@@ -167,6 +167,7 @@ fn full_backup_auto_upload_history_and_restore_workflow() {
             &RestoreOptions {
                 point,
                 paths: Vec::new(),
+                versions: Vec::new(),
                 to: Restore::Folder(restore.clone()),
                 overwrite: false,
             },

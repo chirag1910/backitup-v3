@@ -98,6 +98,7 @@ impl Lab {
                 &RestoreOptions {
                     point,
                     paths: Vec::new(),
+                    versions: Vec::new(),
                     to: Restore::Folder(target.path().to_path_buf()),
                     overwrite: false,
                 },
@@ -370,6 +371,7 @@ fn damage_is_found_and_never_restored_as_good() {
             let options = RestoreOptions {
                 point,
                 paths: Vec::new(),
+                versions: Vec::new(),
                 to: Restore::Folder(target.path().to_path_buf()),
                 overwrite: false,
             };
@@ -553,6 +555,7 @@ fn restore_keeps_existing_files_unless_told_and_can_pick_a_folder() {
     let mut options = RestoreOptions {
         point: lab.latest(),
         paths: vec!["src/sub".into()],
+        versions: Vec::new(),
         to: Restore::Original,
         overwrite: false,
     };
@@ -695,6 +698,7 @@ fn hostile_names_never_leave_the_restore_folder() {
         let options = RestoreOptions {
             point: 0,
             paths: Vec::new(),
+            versions: Vec::new(),
             to,
             overwrite: true,
         };
@@ -862,4 +866,40 @@ fn an_online_only_file_is_listed_and_does_not_fail_the_backup() {
     let outcome = lab.try_run(&plan, 0).unwrap();
     assert_eq!(outcome.skipped.len(), 1);
     assert!(outcome.skipped[0].reason.contains("only stored online"));
+}
+
+#[test]
+fn single_files_can_come_from_another_date() {
+    let lab = Lab::new();
+    lab.write("a.txt", b"first a");
+    lab.write("b.txt", b"first b");
+    lab.run(0);
+    let first = lab.latest();
+    lab.write("a.txt", b"second a, longer");
+    lab.write("b.txt", b"second b, longer");
+    lab.run(1);
+    let restore = |paths: Vec<String>| {
+        let target = tempfile::tempdir().unwrap();
+        let options = RestoreOptions {
+            point: lab.latest(),
+            paths,
+            versions: vec![(first, "src/a.txt".into())],
+            to: Restore::Folder(target.path().to_path_buf()),
+            overwrite: false,
+        };
+        let report = lab
+            .open()
+            .restore(&options, &JobControl::new(), &mut |_| {})
+            .unwrap();
+        assert!(report.failed.is_empty() && report.renamed.is_empty());
+        snapshot(&target.path().join("src"))
+    };
+    // A folder that holds it: the rest as shown, that file from before.
+    let both = restore(vec!["src".into()]);
+    assert_eq!(both["a.txt"], b"first a");
+    assert_eq!(both["b.txt"], b"second b, longer");
+    // On its own it does not bring everything else with it.
+    let one = restore(Vec::new());
+    assert_eq!(one.len(), 1);
+    assert_eq!(one["a.txt"], b"first a");
 }

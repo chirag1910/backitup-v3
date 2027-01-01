@@ -322,6 +322,7 @@ fn copy_out(
     let options = RestoreOptions {
         point,
         paths: vec![path.to_string()],
+        versions: Vec::new(),
         to: Restore::Folder(folder.to_path_buf()),
         overwrite: false,
     };
@@ -1162,6 +1163,7 @@ impl BackitupApp {
         let options = RestoreOptions {
             point,
             paths,
+            versions: Vec::new(),
             to,
             overwrite: self.restore.overwrite,
         };
