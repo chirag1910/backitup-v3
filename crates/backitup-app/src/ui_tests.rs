@@ -968,6 +968,7 @@ fn the_size_tab_lists_the_largest_first_and_leaves_things_out() {
         panic!("the size never arrived");
     };
     wait(&mut h);
+    assert!(!h.app.picks_exclusions(), "adding here must back up");
     assert!(h.sees("in 3 files"), "wrong total");
     h.assert_layout("Size");
     // Open the selected folder, then leave the big one out.

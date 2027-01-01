@@ -1187,6 +1187,12 @@ impl BackitupApp {
         self.new_exclusion_draft.clear();
     }
 
+    /// Whether the pickers above the Files tabs leave things out. Only on the
+    /// Excluded tab: from Included and Size they add to the backup.
+    pub(super) fn picks_exclusions(&self) -> bool {
+        self.sources_tab == 1
+    }
+
     fn page_files(&mut self, ui: &mut Ui, p: &Palette) {
         let idle = !self.is_busy();
         let included = self.sources_tab == 0;
@@ -1353,7 +1359,8 @@ impl BackitupApp {
         }
 
         if folders || files {
-            let title = match (included, folders) {
+            let adds = !self.picks_exclusions();
+            let title = match (adds, folders) {
                 (true, true) => "Choose folders to back up",
                 (true, false) => "Choose files to back up",
                 (false, true) => "Choose folders to leave out",
@@ -1371,7 +1378,7 @@ impl BackitupApp {
                     picked.unwrap_or_default()
                 },
                 move |app, _, picked| {
-                    if included {
+                    if adds {
                         app.add_sources(picked);
                     } else {
                         app.add_excluded_paths(picked);
