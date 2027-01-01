@@ -106,6 +106,7 @@ enum ConfirmAction {
         name: String,
     },
     ResetSettings,
+    RemovePassword,
     DeletePlan {
         id: i64,
         name: String,
@@ -307,6 +308,8 @@ pub struct BackitupApp {
     local_dir_draft: String,
     local_verify_draft: bool,
     archive_password_draft: String,
+    /// The same password typed a second time.
+    archive_password_again: String,
     new_exclusion_draft: String,
     /// The exclusion now in the field to be changed.
     editing_exclusion: Option<String>,
@@ -459,6 +462,7 @@ impl BackitupApp {
             local_dir_draft: String::new(),
             local_verify_draft: false,
             archive_password_draft: String::new(),
+            archive_password_again: String::new(),
             new_exclusion_draft: String::new(),
             editing_exclusion: None,
             exclusion_check: Default::default(),
@@ -2357,6 +2361,16 @@ impl BackitupApp {
                     }
                 }
             }
+            ConfirmAction::RemovePassword => match self.service.clear_archive_password() {
+                Ok(()) => {
+                    self.snapshot.archive_password_set = false;
+                    self.toast(ToastKind::Success, "Password removed.");
+                }
+                Err(err) => self.toast(
+                    ToastKind::Error,
+                    format!("Couldn't remove the password. {err}"),
+                ),
+            },
             ConfirmAction::ResetSettings => match self.service.reset_settings() {
                 Ok(()) => {
                     if let Err(err) = self.reload() {

@@ -780,6 +780,12 @@ impl BackitupApp {
                 "The current job will be cancelled.".to_string(),
                 "Quit",
             ),
+            ConfirmAction::RemovePassword => (
+                "Remove the password?",
+                "This PC forgets it. Backups already made still need it to open. Earlier passwords stay, so a drive that was away can catch up."
+                    .to_string(),
+                "Remove",
+            ),
             ConfirmAction::ResetSettings => (
                 "Reset settings?",
                 "Options return to how they started and the daily backup turns off. Where backups go, their password, your destinations and your history stay."
@@ -1548,27 +1554,46 @@ impl BackitupApp {
                     label,
                     "Needed to open the backup. It cannot be recovered.",
                     |ui| {
-                        let ready = idle && !self.archive_password_draft.is_empty();
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            let width = ui.available_width()
-                                - button_width(ui, "Save password", Some(Icon::Check))
-                                - 8.0;
-                            text_input(
-                                ui,
-                                p,
-                                &mut self.archive_password_draft,
-                                "Type a password",
-                                width,
-                                true,
-                            );
-                            let second = ButtonKind::Secondary;
-                            store =
-                                button(ui, p, "Save password", Some(Icon::Check), second, ready)
-                                    .clicked();
-                        });
+                        let width = ui.available_width();
+                        text_input(
+                            ui,
+                            p,
+                            &mut self.archive_password_draft,
+                            "Type a password",
+                            width,
+                            true,
+                        );
                     },
                 );
+                // It cannot be recovered, so one slip must not be enough.
+                let typed = &self.archive_password_draft;
+                let differs =
+                    !self.archive_password_again.is_empty() && self.archive_password_again != *typed;
+                let ready = idle && !typed.is_empty() && self.archive_password_again == *typed;
+                let hint = if differs {
+                    "The two don't match."
+                } else {
+                    "Both must match."
+                };
+                card.field(ui, "Type it again", hint, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let width = ui.available_width()
+                            - button_width(ui, "Save password", Some(Icon::Check))
+                            - 8.0;
+                        text_input(
+                            ui,
+                            p,
+                            &mut self.archive_password_again,
+                            "The same password",
+                            width,
+                            true,
+                        );
+                        let second = ButtonKind::Secondary;
+                        store = button(ui, p, "Save password", Some(Icon::Check), second, ready)
+                            .clicked();
+                    });
+                });
             }
             if has_password && self.password_changed {
                 let width = if destination.is_some() {
@@ -1579,7 +1604,7 @@ impl BackitupApp {
                 card.row(
                     ui,
                     "The new password applies on this PC now",
-                    "Other copies get it at their next backup and open with the old one until then.",
+                    "Other copies change at their next backup. If the old password got out, use Re-encrypt too.",
                     width,
                     |ui| {
                         if destination.is_some() {
@@ -1722,6 +1747,7 @@ impl BackitupApp {
                 Ok(()) => {
                     self.password_changed = has_password;
                     self.archive_password_draft.clear();
+                    self.archive_password_again.clear();
                     self.snapshot.archive_password_set = true;
                     self.check_backup_files();
                     self.toast(ToastKind::Success, "Password saved.");
@@ -1733,16 +1759,7 @@ impl BackitupApp {
             }
         }
         if forget {
-            match self.service.clear_archive_password() {
-                Ok(()) => {
-                    self.snapshot.archive_password_set = false;
-                    self.toast(ToastKind::Success, "Password removed.");
-                }
-                Err(err) => self.toast(
-                    ToastKind::Error,
-                    format!("Couldn't remove the password. {err}"),
-                ),
-            }
+            self.confirm = Some(ConfirmAction::RemovePassword);
         }
     }
 

@@ -736,8 +736,16 @@ fn password_and_reset() {
     assert!(h.sees("Save a password below"));
     h.type_into("Type a password", "correct horse");
     h.click("Save password");
+    assert!(
+        !h.app.service.has_archive_password().unwrap(),
+        "saved after typing it once"
+    );
+    h.type_into("The same password", "correct horse");
+    h.click("Save password");
     assert!(h.app.service.has_archive_password().unwrap());
     h.click("Remove");
+    assert!(h.app.service.has_archive_password().unwrap(), "did not ask");
+    h.click_last("Remove");
     assert!(!h.app.service.has_archive_password().unwrap());
     h.open("Settings");
     h.click("Light");
