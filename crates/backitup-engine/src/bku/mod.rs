@@ -5,10 +5,12 @@
 
 mod format;
 mod read;
+mod rewrite;
 mod write;
 
 pub use format::KDF_LOG_N;
 pub use read::{Archive, CheckReport, ItemInfo, Restore, RestoreOptions, RestoreReport};
+pub use rewrite::{change_password, rewrite, Rewrite};
 pub use write::{backup, BackupRequest, Outcome};
 
 use format::BlockMeta;
