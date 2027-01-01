@@ -540,8 +540,11 @@ fn cli_reports_errors_and_human_output() {
     assert!(String::from_utf8_lossy(&history.stdout)
         .to_lowercase()
         .contains("success"));
-    let history_empty = human(&["history", "--filter", "failed"]);
-    assert!(String::from_utf8_lossy(&history_empty.stdout).contains("No backup history"));
+    // The backup refused earlier, with nothing selected, is on record.
+    let failed = human(&["history", "--filter", "failed"]);
+    assert!(String::from_utf8_lossy(&failed.stdout)
+        .to_lowercase()
+        .contains("failed"));
     let transfers_empty = human(&["transfers"]);
     assert!(String::from_utf8_lossy(&transfers_empty.stdout).contains("No upload history"));
     let connectors = human(&["connectors", "list"]);
