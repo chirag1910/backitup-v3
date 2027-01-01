@@ -2,7 +2,7 @@ use backitup_connectors::MemoryVault;
 use backitup_core::{ArchiveFormat, CompressionLevel, HookConfig, UploadConfig};
 use backitup_engine::JobControl;
 use backitup_service::{
-    default_archive_name, default_data_dir, normalize_source_path, AppService, Archive, JobEvent,
+    default_archive_name, default_data_dir, normalize_source_path, AppService, Archive, CopyState, JobEvent,
     Restore, RestoreOptions, ServiceError,
 };
 use backitup_store::{HistoryFilter, RunStatus, Store};
@@ -733,4 +733,86 @@ fn every_plan_that_asks_for_a_backup_is_heard() {
     assert!(backup_requested(temp.path()));
     assert_eq!(take_backup_requests(temp.path()), [1, 3, 12]);
     assert!(!backup_requested(temp.path()));
+}
+
+#[test]
+fn plans_do_not_touch_each_others_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let (first, source, output, cloud) = fixture(dir.path());
+    configure_plan(&first, &output);
+    connect_local(&first, &cloud);
+    first.add_source(&source.to_string_lossy()).unwrap();
+    first.set_archive_password("one").unwrap();
+    let mut config = first.load_config().unwrap();
+    config.backup.encrypt = true;
+    first.save_config(&config).unwrap();
+
+    let other_source = dir.path().join("Other");
+    let other_output = dir.path().join("other-out");
+    fs::create_dir_all(&other_source).unwrap();
+    fs::write(other_source.join("theirs.txt"), b"theirs").unwrap();
+    let id = first.create_plan("Second", None).unwrap();
+    let second = first.for_plan(id).unwrap();
+    let mut config = second.load_config().unwrap();
+    // Two plans may not share a backup name.
+    let own_name = config.backup.archive_name.clone();
+    config.backup.archive_name = "Service Test".into();
+    assert!(second.save_config(&config).is_err());
+    config.backup.archive_name = own_name;
+    config.backup.save_location = other_output.clone();
+    config.backup.encrypt = true;
+    config.upload.connector_ids = vec!["local-folder".into()];
+    config.upload.auto_upload = true;
+    second.save_config(&config).unwrap();
+    second.add_source(&other_source.to_string_lossy()).unwrap();
+
+    let run = |plan: &AppService| {
+        let done = plan.run_backup(&mpsc::channel().0, None).unwrap();
+        assert_eq!(done.status, RunStatus::Success, "{:?}", done.error);
+        assert!(done.upload_error.is_none(), "{:?}", done.upload_error);
+    };
+    run(&first);
+    let backup = output.join("Service Test.bku");
+    let copy = cloud.join("Service Test.bku");
+    let held = (fs::read(&backup).unwrap(), fs::read(&copy).unwrap());
+    run(&second);
+    assert!(other_output.join("Second.bku").is_file());
+    assert!(cloud.join("Second.bku").is_file());
+    assert_eq!(fs::read(&backup).unwrap(), held.0);
+    assert_eq!(fs::read(&copy).unwrap(), held.1);
+    // History is one list, and each run says which plan made it.
+    let runs = first.list_backups(9, HistoryFilter::All).unwrap();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs.iter().filter(|run| run.plan_id == id).count(), 1);
+    assert_eq!(first.copy_state("local-folder").unwrap(), CopyState::UpToDate);
+    assert_eq!(second.copy_state("local-folder").unwrap(), CopyState::UpToDate);
+
+    // The second plan's drive is away while the password changes twice.
+    let away = dir.path().join("away");
+    fs::rename(&other_output, &away).unwrap();
+    first.set_archive_password("two").unwrap();
+    first.set_archive_password("three").unwrap();
+    fs::rename(&away, &other_output).unwrap();
+    fs::write(other_source.join("theirs.txt"), b"theirs, changed").unwrap();
+    run(&second);
+    assert!(Archive::open(&other_output.join("Second.bku"), Some("three")).is_ok());
+    assert!(Archive::open(&backup, Some("three")).is_ok());
+
+    // Deleting a plan leaves the other's files, and a new plan of the same
+    // name does not quietly carry on the deleted one's file.
+    let kept = fs::read(&backup).unwrap();
+    first.delete_plan(id).unwrap();
+    assert_eq!(fs::read(&backup).unwrap(), kept);
+    let left = fs::read(other_output.join("Second.bku")).unwrap();
+    let next = first.create_plan("Second", None).unwrap();
+    assert_ne!(next, id);
+    let next = first.for_plan(next).unwrap();
+    let mut config = next.load_config().unwrap();
+    config.backup.save_location = other_output.clone();
+    next.save_config(&config).unwrap();
+    next.add_source(&other_source.to_string_lossy()).unwrap();
+    let refused = next.run_backup(&mpsc::channel().0, None).unwrap();
+    assert_eq!(refused.status, RunStatus::Failed);
+    assert_eq!(fs::read(other_output.join("Second.bku")).unwrap(), left);
+    run(&first);
 }

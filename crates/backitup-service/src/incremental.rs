@@ -17,9 +17,6 @@ pub(crate) const PREVIOUS_PASSWORD_KEY: &str = "archive-password-previous";
 
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
-/// Marks a destination whose history may be replaced.
-const REPLACE: &str = "replace";
-
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Copied {
     id: String,
@@ -218,12 +215,22 @@ impl AppService {
             Err(backitup_engine::EngineError::WrongPassword) => {}
             other => return Ok(other.map(drop)?),
         }
-        let previous = self
+        for previous in self.previous_passwords()? {
+            match bku::change_password(path, &previous, password, bku::KDF_LOG_N) {
+                Err(backitup_engine::EngineError::WrongPassword) => {}
+                other => return Ok(other?),
+            }
+        }
+        Err(backitup_engine::EngineError::WrongPassword.into())
+    }
+
+    /// Passwords used before the current one, the latest first.
+    pub(crate) fn previous_passwords(&self) -> Result<Vec<String>> {
+        Ok(self
             .vault
             .get(PREVIOUS_PASSWORD_KEY)?
-            .ok_or(backitup_engine::EngineError::WrongPassword)?;
-        bku::change_password(path, &previous, password, bku::KDF_LOG_N)?;
-        Ok(())
+            .and_then(|list| serde_json::from_str(&list).ok())
+            .unwrap_or_default())
     }
 
     /// Why the next backup would refuse the file that is in its place.
@@ -318,6 +325,10 @@ impl AppService {
         Ok(format!("copy-{}-{connector}", self.store()?.plan()))
     }
 
+    fn replace_key(&self, connector: &str) -> Result<String> {
+        Ok(format!("replace-{}-{connector}", self.store()?.plan()))
+    }
+
     /// The copy this plan last made at a destination, if it is still set up
     /// the same way.
     pub(crate) fn last_copy(
@@ -346,7 +357,10 @@ impl AppService {
             settings: settings.clone(),
         };
         let text = serde_json::to_string(&copy).map_err(std::io::Error::other)?;
-        self.store()?.set_meta(&self.copy_key(connector)?, &text)?;
+        let store = self.store()?;
+        store.set_meta(&self.copy_key(connector)?, &text)?;
+        // Permission to replace is for one copy only.
+        store.set_meta(&self.replace_key(connector)?, "")?;
         Ok(())
     }
 
@@ -377,7 +391,7 @@ impl AppService {
         name: &str,
     ) -> Result<Option<String>> {
         let store = self.store()?;
-        if store.get_meta(&self.copy_key(connector)?)?.as_deref() == Some(REPLACE) {
+        if store.get_meta(&self.replace_key(connector)?)?.as_deref() == Some("yes") {
             return Ok(None);
         }
         let (id, sequence, _) = Archive::identity(source)?;
@@ -412,8 +426,9 @@ impl AppService {
 
     /// Let the next copy to a destination replace whatever history is there.
     pub fn replace_copy(&self, connector: &str) -> Result<()> {
+        // The record of the old copy stays, so that copy can be removed.
         self.store()?
-            .set_meta(&self.copy_key(connector)?, REPLACE)?;
+            .set_meta(&self.replace_key(connector)?, "yes")?;
         Ok(())
     }
 

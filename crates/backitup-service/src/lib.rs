@@ -465,8 +465,16 @@ impl AppService {
         let previous = self.vault.get(ARCHIVE_PASSWORD_KEY)?;
         self.vault.set(ARCHIVE_PASSWORD_KEY, password)?;
         if let Some(previous) = previous.filter(|old| !old.is_empty() && old != password) {
-            self.vault
-                .set(incremental::PREVIOUS_PASSWORD_KEY, &previous)?;
+            // Every earlier one is kept: a plan whose drive is away may
+            // still have a file locked with any of them.
+            let mut earlier = self.previous_passwords()?;
+            earlier.retain(|old| old != &previous && old != password);
+            earlier.insert(0, previous.clone());
+            earlier.truncate(20);
+            self.vault.set(
+                incremental::PREVIOUS_PASSWORD_KEY,
+                &serde_json::to_string(&earlier).unwrap_or_default(),
+            )?;
             self.change_file_passwords(&previous, password)?;
         }
         Ok(())
