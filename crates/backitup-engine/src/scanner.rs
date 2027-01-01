@@ -1,7 +1,7 @@
 use crate::exclude::ExclusionMatcher;
 use crate::types::{ArchiveEntry, BackupPlan, EntryKind, SkippedEntry};
 use crate::{temp_output_path, EngineError, JobControl};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -58,6 +58,11 @@ fn sanitize_archive_base(source: &Path) -> String {
     }
 }
 
+/// How a path is looked up among the names given before.
+pub(crate) fn name_key(path: &str) -> String {
+    path.trim_end_matches(['\\', '/']).to_lowercase()
+}
+
 fn unique_archive_base(source: &Path, used: &mut HashSet<String>) -> String {
     let base = sanitize_archive_base(source);
     let mut candidate = base.clone();
@@ -99,6 +104,8 @@ fn is_output_artifact(path: &Path, output: &Path, temp: &Path) -> bool {
 
 pub(crate) fn scan_sources(
     plan: &BackupPlan,
+    // What each path was called before, by `name_key`.
+    known: &HashMap<String, String>,
     control: &JobControl,
     on_progress: &mut dyn FnMut(u64, u64, Option<String>),
 ) -> Result<ScanResult, EngineError> {
@@ -109,7 +116,9 @@ pub(crate) fn scan_sources(
     let mut total_files = 0u64;
     let mut total_directories = 0u64;
     let mut total_bytes = 0u64;
-    let mut used_bases = HashSet::new();
+    // A name stays with its path, and is never handed to another one: dates
+    // and versions are matched by it.
+    let mut used_bases: HashSet<String> = known.values().map(|name| name.to_lowercase()).collect();
     let mut seen_sources = HashSet::new();
 
     for source in &plan.sources {
@@ -141,7 +150,10 @@ pub(crate) fn scan_sources(
             });
             continue;
         }
-        let base = unique_archive_base(source, &mut used_bases);
+        let base = match known.get(&name_key(&source.to_string_lossy())) {
+            Some(name) => name.clone(),
+            None => unique_archive_base(source, &mut used_bases),
+        };
         if metadata.is_file() {
             if matcher.matches(source, &base, false)
                 || is_output_artifact(source, &plan.output_path, &temp)

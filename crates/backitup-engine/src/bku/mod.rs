@@ -31,6 +31,9 @@ pub(crate) struct Catalog {
     pub next_id: u64,
     /// When every file was last read again and every block checked.
     pub checked_ms: i64,
+    /// Every chosen path and the name it was given, kept so neither changes.
+    #[serde(default)]
+    pub names: Vec<Root>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

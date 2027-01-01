@@ -189,7 +189,7 @@ fn run_backup_inner(
             reporter.current_file = path;
             reporter.maybe_emit(BackupPhase::Scanning);
         };
-        scan_sources(plan, control_ref, &mut on_scan)?
+        scan_sources(plan, &Default::default(), control_ref, &mut on_scan)?
     };
 
     reporter.files_done = 0;

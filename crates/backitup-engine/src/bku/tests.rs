@@ -830,3 +830,39 @@ fn a_long_random_history_restores_exactly() {
 fn readers_vary(lab: &mut Lab, day: i64) {
     lab.readers = 1 + (day as usize % 6);
 }
+
+#[test]
+fn a_name_stays_with_its_folder_when_another_is_removed() {
+    let lab = Lab::new();
+    let (first, second) = (
+        lab.dir.path().join("one").join("Photos"),
+        lab.dir.path().join("two").join("Photos"),
+    );
+    for (folder, text) in [(&first, b"1"), (&second, b"2")] {
+        fs::create_dir_all(folder).unwrap();
+        fs::write(folder.join("a.txt"), text).unwrap();
+    }
+    let mut plan = lab.plan();
+    plan.sources = vec![first.clone(), second.clone()];
+    lab.try_run(&plan, 0).unwrap();
+    plan.sources = vec![second.clone()];
+    lab.try_run(&plan, 1).unwrap();
+    let shown = |lab: &Lab| {
+        let mut archive = lab.open();
+        let point = lab.latest();
+        let items = archive.items(point).unwrap();
+        items
+            .into_iter()
+            .filter(|item| !item.folder)
+            .map(|item| item.path)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(shown(&lab), ["Photos (2)/a.txt"]);
+    // A new folder of the same name takes neither of the old ones.
+    let third = lab.dir.path().join("three").join("Photos");
+    fs::create_dir_all(&third).unwrap();
+    fs::write(third.join("a.txt"), b"3").unwrap();
+    plan.sources = vec![third, second];
+    lab.try_run(&plan, 2).unwrap();
+    assert_eq!(shown(&lab), ["Photos (3)/a.txt", "Photos (2)/a.txt"]);
+}

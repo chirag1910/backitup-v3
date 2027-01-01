@@ -47,7 +47,7 @@ pub fn measure(
     let mut plan = plan.clone();
     // One unreadable file should not hide the sizes of all the others.
     plan.skip_files_on_error = true;
-    let scan = scan_sources(&plan, control, &mut |files, bytes, _| {
+    let scan = scan_sources(&plan, &Default::default(), control, &mut |files, bytes, _| {
         on_progress(files, bytes)
     })?;
 

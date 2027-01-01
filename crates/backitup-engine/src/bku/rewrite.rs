@@ -125,6 +125,13 @@ pub fn rewrite(
     let mut catalog = Catalog {
         next_id: old.catalog.next_id,
         checked_ms: old.catalog.checked_ms,
+        names: old
+            .catalog
+            .names
+            .iter()
+            .filter(|root| !options.remove.iter().any(|gone| within(&root.path, gone)))
+            .cloned()
+            .collect(),
         ..Default::default()
     };
 

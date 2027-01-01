@@ -3,7 +3,7 @@
 
 use super::format::{self, damaged, hex, sha, Header, Key, Packed, CHUNK, HEADER_LEN};
 use super::{keep, BlockMeta, Catalog, Chunk, Entry, List, Point, Root, DAY_MS};
-use crate::scanner::scan_sources;
+use crate::scanner::{name_key, scan_sources};
 use crate::types::{
     ArchiveEntry, BackupPhase, BackupPlan, BackupProgress, EntryKind, SkippedEntry,
 };
@@ -334,7 +334,15 @@ fn run(
     }
 
     let mut last_emit = Instant::now();
-    let scan = scan_sources(plan, control, &mut |files, bytes, path| {
+    // Names given on earlier dates, including by files written before they
+    // were recorded.
+    let known: HashMap<String, String> = previous
+        .roots
+        .iter()
+        .chain(&opened.catalog.names)
+        .map(|root| (name_key(&root.path), root.name.clone()))
+        .collect();
+    let scan = scan_sources(plan, &known, control, &mut |files, bytes, path| {
         if last_emit.elapsed() >= PROGRESS_INTERVAL {
             report.files_done = files;
             report.bytes_done = bytes;
@@ -532,6 +540,12 @@ fn run(
 
     let catalog = &mut opened.catalog;
     if !unchanged {
+        for root in &list.roots {
+            let key = name_key(&root.path);
+            if !catalog.names.iter().any(|one| name_key(&one.path) == key) {
+                catalog.names.push(root.clone());
+            }
+        }
         let blocks = append_list(
             &mut opened.file,
             &mut opened.end,
