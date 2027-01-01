@@ -144,6 +144,18 @@ impl Harness {
         self.click_nth(label, count.saturating_sub(1));
     }
 
+    /// Click the last thing painted whose text ends this way.
+    fn click_ending(&mut self, end: &str) {
+        let label = self
+            .texts
+            .iter()
+            .rev()
+            .find(|(text, _)| text.ends_with(end))
+            .map(|(text, _)| text.clone())
+            .unwrap_or_else(|| panic!("nothing ends in '{end}'"));
+        self.click_last(&label);
+    }
+
     /// Flip the switch that sits on the same row as `label`.
     fn toggle(&mut self, label: &str) {
         let row = self
@@ -520,7 +532,6 @@ fn backup_then_history_then_restore() {
     h.app.restore_dest_draft = restored.to_string_lossy().to_string();
     h.settle();
     h.click("Restore everything");
-    h.click("Start restore");
     h.finish_job();
     h.done("Restore finished");
     assert_eq!(
@@ -532,11 +543,12 @@ fn backup_then_history_then_restore() {
     let original = h.root.join("files").join("a.txt");
     fs::remove_file(&original).unwrap();
     h.app.restore.original = true;
-    h.click("Select several");
     h.app.restore.ticked.insert("files/a.txt".into());
+    h.app.restore.overwrite = true;
     h.settle();
+    // Anything that could overwrite is asked about first.
     h.click("Restore 1 item");
-    h.click("Start restore");
+    h.click_last("Replace");
     h.finish_job();
     h.done("Restore finished");
     assert_eq!(fs::read(&original).unwrap(), b"first file");
@@ -563,40 +575,44 @@ fn an_earlier_version_of_a_file_can_be_opened_and_restored() {
     h.open("Restore");
     h.click("Open");
     h.finish_opening();
-    assert!(h.sees("Files as of"));
     h.click("Open folder");
-    h.click("Versions");
+    // The versions are read when the list beside the file is first opened.
+    h.click("Latest version");
     h.finish_opening();
-    let versions = h.app.restore.loaded.as_ref().unwrap().history.clone();
-    assert_eq!(versions.unwrap().1.len(), 2);
+    let versions = h
+        .app
+        .restore
+        .loaded
+        .as_ref()
+        .unwrap()
+        .history
+        .clone()
+        .unwrap()
+        .1;
+    assert_eq!(versions.len(), 2);
+    let first = versions[0].point.id;
+    h.click_ending("  ·  10 B");
+    assert_eq!(h.app.restore.chosen.get("files/a.txt"), Some(&first));
 
-    // The oldest is last.
-    h.click_last("Open this");
+    // Open shows the version picked.
+    h.click("Open");
     h.finish_copying();
     let copy = h.app.restore.last_opened.clone().unwrap();
     assert_eq!(fs::read(&copy).unwrap(), b"first file");
     assert!(fs::metadata(&copy).unwrap().permissions().readonly());
 
+    // Restoring what is ticked takes the version picked.
     let restored = h.root.join("restored");
     h.app.restore_dest_draft = restored.to_string_lossy().to_string();
-    h.click_last("Restore this");
-    assert!(h.sees("a.txt, saved"));
-    h.click("Start restore");
+    h.app.restore.ticked.insert("files/a.txt".into());
+    h.settle();
+    h.click("Restore 1 item");
     h.finish_job();
     h.done("Restore finished");
     assert_eq!(
         fs::read(restored.join("files").join("a.txt")).unwrap(),
         b"first file"
     );
-
-    // Back and forth in time.
-    let latest = h.app.restore.loaded.as_ref().unwrap().point;
-    h.click("Older");
-    h.finish_opening();
-    assert_ne!(h.app.restore.loaded.as_ref().unwrap().point, latest);
-    h.click("Newer");
-    h.finish_opening();
-    assert_eq!(h.app.restore.loaded.as_ref().unwrap().point, latest);
 
     for folder in h.app.restore.opened.clone() {
         restore::remove_opened(&folder);

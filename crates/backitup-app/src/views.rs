@@ -771,6 +771,12 @@ impl BackitupApp {
                 ),
                 "Keep fewer",
             ),
+            ConfirmAction::ReplaceFiles { .. } => (
+                "Replace existing files?",
+                "Files that are already there will be overwritten with the ones from the backup."
+                    .to_string(),
+                "Replace",
+            ),
             ConfirmAction::Reencrypt => (
                 "Re-encrypt everything?",
                 "The whole backup is rewritten with a new key. This needs free space about its size."

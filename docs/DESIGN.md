@@ -12,7 +12,7 @@ Each thing is set in exactly one place.
 | Files | Tabs: Included, Excluded, Size |
 | Backup | How a backup is made: Save to, Schedule, History, Protection, Advanced |
 | Destinations | Where copies go after a backup: Folder and Google Drive, each saying how its copy stands, with "Copy automatically" |
-| Restore | The files first; the date above them; restoring in a bar below |
+| Restore | "Everything" (date, place, restore it all), then "Some files" (tick, pick a version, open); the ticked ones are restored from a bar below |
 | Tools | Tabs: Compress (with its format and level), Extract |
 | History | Backups and uploads; a run opens to list its skipped files and says what was deleted to make room |
 | Settings | The app itself: Appearance, General, Updates, Data |

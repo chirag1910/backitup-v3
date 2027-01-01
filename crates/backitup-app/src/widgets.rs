@@ -217,6 +217,25 @@ pub fn input_with_button(
     .inner
 }
 
+/// A list to pick one thing from, as tall as the other controls.
+pub fn drop_down(
+    ui: &mut Ui,
+    id: impl std::hash::Hash,
+    width: f32,
+    shown: &str,
+    add: impl FnOnce(&mut Ui),
+) {
+    ui.scope(|ui| {
+        ui.spacing_mut().interact_size.y = CONTROL;
+        egui::ComboBox::from_id_salt(id)
+            .width(width)
+            .height(280.0)
+            .truncate()
+            .selected_text(RichText::new(shown).font(theme::regular(12.5)))
+            .show_ui(ui, add);
+    });
+}
+
 pub fn toggle_switch(ui: &mut Ui, p: &Palette, on: &mut bool, enabled: bool) -> Response {
     let sense = if enabled {
         Sense::click()

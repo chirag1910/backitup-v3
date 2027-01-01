@@ -117,6 +117,10 @@ enum ConfirmAction {
         dropped: usize,
     },
     Reencrypt,
+    /// Restoring over files that are there.
+    ReplaceFiles {
+        selected: bool,
+    },
     Quit,
 }
 
@@ -2290,6 +2294,7 @@ impl BackitupApp {
                 self.flush_drafts();
                 self.save_attempt = None;
             }
+            ConfirmAction::ReplaceFiles { selected } => self.spawn_restore(selected),
             ConfirmAction::Reencrypt => {
                 let service = self.service.clone();
                 self.spawn_task(ActiveJobKind::Rewrite, move |_, control| {
