@@ -34,6 +34,7 @@ pub struct Outcome {
     pub point: Option<Point>,
     pub total_files: u64,
     pub total_bytes: u64,
+    pub total_directories: u64,
     /// Files whose content had to be read.
     pub read_files: u64,
     pub read_bytes: u64,
@@ -241,7 +242,17 @@ pub fn backup(
     let mut unfinished = Unfinished(None);
     let mut opened = open(&plan.output_path, request, &mut unfinished)?;
     let start = opened.end;
-    let result = run(plan, request, control, progress, &mut opened);
+    let mut last = None;
+    let result = run(
+        plan,
+        request,
+        control,
+        &mut |state| {
+            last = Some(state.clone());
+            progress(state);
+        },
+        &mut opened,
+    );
     match result {
         Ok(mut outcome) => {
             if outcome.point.is_none() && unfinished.0.is_none() {
@@ -251,6 +262,13 @@ pub fn backup(
                 drop(opened);
                 crate::replace_file(&temp, &plan.output_path)?;
                 unfinished.0 = None;
+            }
+            // Only now is the backup in place.
+            if let Some(mut state) = last {
+                state.phase = BackupPhase::Completed;
+                state.current_file = None;
+                state.archive_bytes = outcome.file_bytes;
+                progress(state);
             }
             Ok(outcome)
         }
@@ -497,6 +515,7 @@ fn run(
 
     let files = list.entries.iter().filter(|entry| !entry.d);
     outcome.total_files = files.clone().count() as u64;
+    outcome.total_directories = list.entries.iter().filter(|entry| entry.d).count() as u64;
     outcome.total_bytes = files.fold(0, |total, entry| total.saturating_add(entry.s));
 
     let unchanged = previous_point.is_some() && list == previous && opened.end == start;

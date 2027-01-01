@@ -100,6 +100,40 @@ pub(crate) fn temp_output_path(output: &Path) -> std::path::PathBuf {
 /// On Windows this uses `MoveFileExW` with an extended-length path so long
 /// backup/restore paths work and a failed replacement never truncates the
 /// previous archive.
+/// Installed and free physical memory in bytes, or zeros if unknown.
+#[cfg(windows)]
+pub fn memory() -> (u64, u64) {
+    #[repr(C)]
+    struct Status {
+        length: u32,
+        load: u32,
+        total: u64,
+        free: u64,
+        rest: [u64; 5],
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(status: *mut Status) -> i32;
+    }
+    let mut status = Status {
+        length: std::mem::size_of::<Status>() as u32,
+        load: 0,
+        total: 0,
+        free: 0,
+        rest: [0; 5],
+    };
+    // SAFETY: the structure has the layout and length Windows expects.
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+        return (0, 0);
+    }
+    (status.total, status.free)
+}
+
+#[cfg(not(windows))]
+pub fn memory() -> (u64, u64) {
+    (0, 0)
+}
+
 #[cfg(windows)]
 pub fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
