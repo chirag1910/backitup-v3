@@ -198,7 +198,6 @@ pub struct FinishTransfer {
 }
 
 const HISTORY_KEPT: usize = 2000;
-const SKIPPED_LISTED: usize = 500;
 /// Older runs keep only the count, so the lists don't grow the database.
 const SKIPPED_LISTS_KEPT: usize = 30;
 
@@ -798,9 +797,7 @@ impl Store {
     }
 
     pub fn finish_backup(&self, id: i64, finish: &FinishBackup) -> Result<()> {
-        // The full count is kept, however long the list is.
-        let listed = &finish.skipped[..finish.skipped.len().min(SKIPPED_LISTED)];
-        let skipped = serde_json::to_string(listed)?;
+        let skipped = serde_json::to_string(&finish.skipped)?;
         let changed = self.conn.execute(
             "UPDATE backup_runs SET
                 finished_at = ?2,
@@ -1442,7 +1439,7 @@ mod growth_tests {
                     bytes_processed: 0,
                     archive_bytes: 0,
                     duration_ms: 0,
-                    skipped: vec![skipped; SKIPPED_LISTED + 50],
+                    skipped: vec![skipped; 1200],
                     error: None,
                     preload_hit_files: 0,
                     preload_hit_bytes: 0,
@@ -1462,7 +1459,7 @@ mod growth_tests {
             .list_backups_from(HISTORY_KEPT - 3, 25, HistoryFilter::All)
             .unwrap();
         assert_eq!(last.len(), 3);
-        assert_eq!(all[0].skipped.len(), SKIPPED_LISTED);
-        assert_eq!(all[0].skipped_files_count, SKIPPED_LISTED as u64 + 50);
+        assert_eq!(all[0].skipped.len(), 1200);
+        assert_eq!(all[0].skipped_files_count, 1200);
     }
 }
