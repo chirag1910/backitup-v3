@@ -34,7 +34,7 @@ My backup.bku
 
 ## 3. A backup run
 
-1. Open the file from its newest good footer. Cut off anything after it (left by an interrupted run).
+1. Open the file from its newest good footer. Anything after it (left by an interrupted run, or a damaged newer part) is kept; new data goes after it and tidying drops it.
 2. Check the catalog and that every block it names is inside the file.
 3. Scan the chosen files. A file with the same path, size and modified time as last time is not read; its stored SHA-256 is reused. Others are read and hashed, several at once. Once a month every file is read again, to catch an edit that kept size and time.
 4. Add only chunks the catalog does not already have. Data that does not shrink is stored as it is.
@@ -73,7 +73,7 @@ Optional, off by default. The password is **never stored in the file**.
 | Part | What it is |
 |---|---|
 | Data key | Random. Encrypts every block, list and catalog (XChaCha20-Poly1305). |
-| Key slot | The data key, locked with your password (Argon2id). Two copies in the header. |
+| Key slot | The data key, locked with your password (scrypt). Two copies in the header. |
 | On this PC | The password is kept in Windows' protected storage so automatic backups can run. |
 
 - **Restore:** the app asks for the password.
@@ -99,7 +99,8 @@ Every destination holds one `.bku` file with the same history as the PC. One kee
 
 | Problem | Behaviour |
 |---|---|
-| Run cancelled, crash, power cut | The unfinished part is cut off next time. Earlier points are intact. |
+| Run cancelled | The unfinished part is removed at once. Earlier points are intact. |
+| Crash, power cut | Earlier points are intact. The unfinished part stays until the next tidy. |
 | A damaged block | Name the affected restore points. Repair from a destination copy, or store it again if the file still exists. |
 | Backup file missing | Still back up, to a new file, and warn. See section 7. |
 | Backup file open in another run | Wait for it, as today. |
@@ -379,7 +380,7 @@ Rule for anything not listed: **never delete or replace history when unsure. Sto
 
 | When | Behaviour |
 |---|---|
-| While adding blocks, list or catalog | Cut back to the last good footer |
+| While adding blocks, list or catalog | The last good footer is used; nothing before it was touched |
 | While writing the footer | Same |
 | While changing the password | One key slot is always valid; either old or new password opens it |
 | While tidying | The original stays until the new file is checked |
