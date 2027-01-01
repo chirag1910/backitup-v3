@@ -713,6 +713,34 @@ impl AppService {
         Ok(backitup_engine::measure(&plan, control, on_progress)?)
     }
 
+    /// A backup that could not even start is still a failed backup: it goes in
+    /// History and runs the failure command. Hands back why, for the caller.
+    fn refuse_backup(&self, config: &AppConfig, why: ServiceError) -> ServiceError {
+        let message = why.to_string();
+        let recorded = self.store().and_then(|store| {
+            let now = TimestampMs::now().0;
+            let run = store.begin_backup(now, bku::EXTENSION, &config.backup_path())?;
+            store.finish_backup(
+                run,
+                &FinishBackup {
+                    finished_at: now,
+                    status: RunStatus::Failed,
+                    error: Some(message.clone()),
+                    ..Default::default()
+                },
+            )?;
+            Ok(())
+        });
+        if let Err(err) = recorded {
+            self.log_error("backup", &err.to_string());
+        }
+        self.log_error("backup", &message);
+        if let Err(err) = run_hook(&config.backup.on_failure) {
+            self.log_error("backup", &format!("Backup hook failed: {err}"));
+        }
+        why
+    }
+
     /// Run a backup using an explicit configuration, for CLI one-off overrides.
     /// Sources and exclusions still come from SQLite and the supplied config is
     /// not persisted.
@@ -739,16 +767,22 @@ impl AppService {
         let store = self.store()?;
         let sources = store.list_sources()?;
         if sources.is_empty() {
-            return Err(ServiceError::NoSources);
+            return Err(self.refuse_backup(config, ServiceError::NoSources));
         }
         let exclusions = store.list_exclusions()?;
         let encryption_password = if config.backup.encrypt {
-            Some(self.resolve_archive_password(None)?.ok_or_else(|| {
-                ServiceError::Config(
-                    "Archive encryption is enabled but no archive password is available. Store one with `backitup settings set --archive-password-stdin` or set BACKITUP_ARCHIVE_PASSWORD."
-                        .into(),
-                )
-            })?)
+            match self.resolve_archive_password(None)? {
+                Some(password) => Some(password),
+                None => {
+                    return Err(self.refuse_backup(
+                        config,
+                        ServiceError::Config(
+                            "Archive encryption is enabled but no archive password is available. Store one with `backitup settings set --archive-password-stdin` or set BACKITUP_ARCHIVE_PASSWORD."
+                                .into(),
+                        ),
+                    ));
+                }
+            }
         } else {
             None
         };

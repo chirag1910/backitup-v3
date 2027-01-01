@@ -828,3 +828,15 @@ fn plans_do_not_touch_each_others_files() {
     assert_eq!(fs::read(other_output.join("Second.bku")).unwrap(), left);
     run(&first);
 }
+
+#[test]
+fn a_backup_that_cannot_start_is_still_in_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let (svc, _, output, _) = fixture(dir.path());
+    configure_plan(&svc, &output);
+    assert!(svc.run_backup(&mpsc::channel().0, None).is_err());
+    let runs = svc.list_backups(9, HistoryFilter::All).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].status, RunStatus::Failed);
+    assert!(runs[0].error.is_some());
+}
