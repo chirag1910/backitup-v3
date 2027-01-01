@@ -1665,7 +1665,7 @@ impl BackitupApp {
                     card.row(
                         ui,
                         "Memory to use (GB)",
-                        "Auto is a quarter of this PC's memory. A backup never takes more than half of what is free.",
+                        "Reading ahead rarely needs more than 0.1 GB, so a higher number changes nothing.",
                         112.0,
                         |ui| {
                             ui.spacing_mut().interact_size = Vec2::new(112.0, CONTROL);
