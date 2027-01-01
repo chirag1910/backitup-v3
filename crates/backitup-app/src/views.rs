@@ -954,6 +954,16 @@ impl BackitupApp {
                 "The last backup failed",
                 friendly_backup(run.error.as_deref().unwrap_or("Try again.")),
             ),
+            (Some(run), _)
+                if matches!(run.status, RunStatus::Cancelled | RunStatus::Interrupted) =>
+            {
+                (
+                    Icon::Alert,
+                    p.warning,
+                    "The last backup didn't finish",
+                    format!("Started {}. Back up again.", time_short(run.started_at)),
+                )
+            }
             (_, Some(run)) => (
                 Icon::Check,
                 p.success,
