@@ -38,7 +38,7 @@ fn detect_format(path: &Path) -> Result<ArchiveFormat, EngineError> {
 /// Convert an archive-internal name into a strictly relative, cross-platform
 /// safe path. Rejects traversal, absolute paths, drive letters, NTFS streams,
 /// control characters and reserved Windows device names.
-fn sanitize_archive_path(raw: &str) -> Result<PathBuf, EngineError> {
+pub(crate) fn sanitize_archive_path(raw: &str) -> Result<PathBuf, EngineError> {
     let normalized = raw.replace('\\', "/");
     let trimmed = normalized.trim_end_matches('/');
     if trimmed.is_empty() {
@@ -279,12 +279,12 @@ impl Drop for RestoreTempGuard {
     }
 }
 
-enum FileWriteOutcome {
+pub(crate) enum FileWriteOutcome {
     Extracted,
     SkippedExisting,
 }
 
-fn write_regular_file<R: Read>(
+pub(crate) fn write_regular_file<R: Read>(
     reader: &mut R,
     destination: &Path,
     relative: &Path,

@@ -5,6 +5,7 @@
 //! desktop app, tests or another front end.
 
 mod archive;
+pub mod bku;
 mod control;
 mod exclude;
 mod preload;
@@ -42,6 +43,12 @@ pub enum EngineError {
     UnsupportedArchive(String),
     #[error("archive is damaged or unsupported: {0}")]
     DamagedArchive(String),
+    #[error("a password is needed to open this backup")]
+    PasswordNeeded,
+    #[error("that password is not right")]
+    WrongPassword,
+    #[error("the backup file and the password setting do not match")]
+    EncryptionDiffers { file_encrypted: bool },
 }
 
 impl EngineError {
