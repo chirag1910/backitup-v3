@@ -439,11 +439,10 @@ impl AppService {
     }
 
     pub fn save_config(&self, config: &AppConfig) -> Result<()> {
-        // Invalid settings are refused by the store before anything moves.
-        if config.validate().is_ok() {
-            let old = self.load_config()?.backup_path();
-            self.move_backup_file(&old, &config.backup_path())?;
-        }
+        // Refused settings must not move anything first.
+        self.store()?.check_config(config)?;
+        let old = self.load_config()?.backup_path();
+        self.move_backup_file(&old, &config.backup_path())?;
         Ok(self.store()?.save_config(config)?)
     }
 

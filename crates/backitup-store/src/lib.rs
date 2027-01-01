@@ -489,7 +489,9 @@ impl Store {
         Ok(config)
     }
 
-    pub fn save_config(&self, config: &AppConfig) -> Result<()> {
+    /// Whether `save_config` would accept this, so that nothing is moved or
+    /// renamed on disk for settings that are then refused.
+    pub fn check_config(&self, config: &AppConfig) -> Result<()> {
         config.validate()?;
         // Old backups are found by name, so two plans must not share one.
         for other in self.plans()? {
@@ -510,6 +512,11 @@ impl Store {
                 ))));
             }
         }
+        Ok(())
+    }
+
+    pub fn save_config(&self, config: &AppConfig) -> Result<()> {
+        self.check_config(config)?;
         let parts = PlanParts {
             backup: config.backup.clone(),
             upload: config.upload.clone(),

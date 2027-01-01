@@ -780,6 +780,12 @@ fn plans_do_not_touch_each_others_files() {
     assert!(cloud.join("Second.bku").is_file());
     assert_eq!(fs::read(&backup).unwrap(), held.0);
     assert_eq!(fs::read(&copy).unwrap(), held.1);
+    // A refused name leaves the file where the next backup looks for it.
+    let mut taken = second.load_config().unwrap();
+    taken.backup.archive_name = "Service Test".into();
+    assert!(second.save_config(&taken).is_err());
+    assert!(other_output.join("Second.bku").is_file());
+    assert!(!other_output.join("Service Test.bku").exists());
     // History is one list, and each run says which plan made it.
     let runs = first.list_backups(9, HistoryFilter::All).unwrap();
     assert_eq!(runs.len(), 2);
