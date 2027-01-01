@@ -549,6 +549,15 @@ pub fn card_frame(p: &Palette) -> Frame {
         .inner_margin(Margin::same(16))
 }
 
+/// The rows of a bar fixed under a page: a card's insides without its box.
+pub fn footer(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui, &mut Card)) {
+    Frame::new().inner_margin(Margin::same(16)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 0.0;
+        add(ui, &mut Card { p, empty: true });
+    });
+}
+
 pub fn card(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui, &mut Card)) {
     card_frame(p).show(ui, |ui| {
         ui.set_width(ui.available_width());

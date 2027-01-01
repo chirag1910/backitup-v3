@@ -112,6 +112,12 @@ impl BackitupApp {
         if self.has_restore_bar() {
             room_below = self.restore_bar_height();
             let bar = sheet.shrink(1.0);
+            // The files stop at this line; they do not slide under the bar.
+            ui.painter().hline(
+                bar.x_range(),
+                bar.bottom() - room_below,
+                Stroke::new(1.0_f32, p.border),
+            );
             let width = (bar.width() - PAD * 2.0).min(COLUMN);
             let left = bar.left() + ((bar.width() - width) / 2.0).floor();
             let mut under = ui.new_child(

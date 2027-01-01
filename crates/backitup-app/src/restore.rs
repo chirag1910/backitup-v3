@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::widgets::{
-    button, button_width, card, check_box, input_with_button, page_header, section, segmented,
+    button, button_width, check_box, footer, input_with_button, page_header, section, segmented,
     text_input, toggle_switch, ButtonKind, CONTROL,
 };
 use backitup_engine::EngineError;
@@ -980,10 +980,10 @@ impl BackitupApp {
             .as_ref()
             .is_some_and(|loaded| loaded.own);
         match (self.restore.asking, own, self.restore.original) {
-            (false, _, _) => 82.0,
-            (true, false, _) => 210.0,
-            (true, true, false) => 260.0,
-            (true, true, true) => 184.0,
+            (false, _, _) => 64.0,
+            (true, false, _) => 192.0,
+            (true, true, false) => 242.0,
+            (true, true, true) => 166.0,
         }
     }
 
@@ -1009,7 +1009,7 @@ impl BackitupApp {
         let mut ask = false;
         let mut cancel = false;
         let mut clear = false;
-        card(ui, p, |ui, card| {
+        footer(ui, p, |ui, card| {
             if asking {
                 if own {
                     let hint = "Original place puts each file back where it was.";
