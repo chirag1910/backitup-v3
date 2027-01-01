@@ -133,7 +133,6 @@ Data from the old C# app is not imported.
 - [Build, release and installer](docs/DEVELOPMENT.md)
 - [Testing](docs/TESTING.md)
 - [Adding a destination](docs/ADDING_CONNECTORS.md)
-- [Rust for beginners](docs/RUST_WINDOWS_GUIDE.md)
 - [Changes](CHANGELOG.md)
 
 MIT licence, see [LICENSE](LICENSE). The look follows [RustyFiles](https://github.com/gelenmedya/rustyfiles) but uses none of its code. The Instrument Sans font is under the SIL Open Font License.

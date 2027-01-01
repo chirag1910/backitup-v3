@@ -31,7 +31,7 @@ The window and the command line both call `backitup-service`, so they follow the
 6. Drop expired dates, and rewrite the file when more than a quarter of it is unused.
 7. Run hooks and copy to the destinations.
 
-If anything fails, the earlier dates stay. A failed copy does not fail the backup. The format is described in [INCREMENTAL.md](INCREMENTAL.md).
+If anything fails, the earlier dates stay. A failed copy does not fail the backup. The format is described in `crates/backitup-engine/src/bku/format.rs`.
 
 ## Threads
 
