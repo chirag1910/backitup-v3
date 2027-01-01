@@ -107,37 +107,9 @@ impl BackitupApp {
                 .layout(Layout::top_down(Align::Min)),
         );
         body.set_clip_rect(sheet.shrink(1.0));
-        // A page with a bar under it scrolls in what is left above.
-        let mut room_below = 0.0;
-        if self.has_restore_bar() {
-            room_below = self.restore_bar_height();
-            let bar = sheet.shrink(1.0);
-            // The files stop at this line; they do not slide under the bar.
-            ui.painter().hline(
-                bar.x_range(),
-                bar.bottom() - room_below,
-                Stroke::new(1.0_f32, p.border),
-            );
-            // The scroll area lets drawing spill a few points past itself.
-            let mut clip = body.clip_rect();
-            clip.max.y = bar.bottom() - room_below - 0.5;
-            body.set_clip_rect(clip);
-            let width = (bar.width() - PAD * 2.0).min(COLUMN);
-            let left = bar.left() + ((bar.width() - width) / 2.0).floor();
-            let mut under = ui.new_child(
-                UiBuilder::new()
-                    .max_rect(Rect::from_min_size(
-                        egui::pos2(left, bar.bottom() - room_below),
-                        Vec2::new(width, room_below),
-                    ))
-                    .layout(Layout::top_down(Align::Min)),
-            );
-            self.restore_bar(&mut under, p);
-        }
         ScrollArea::vertical()
             .id_salt(("backitup-scroll", self.page as u8))
             .auto_shrink([false, false])
-            .max_height((sheet.height() - 2.0 - room_below).max(0.0))
             .show(&mut body, |ui| {
                 ui.visuals_mut().widgets.inactive.bg_fill = p.border_strong;
                 ui.visuals_mut().widgets.hovered.bg_fill = p.text_muted;

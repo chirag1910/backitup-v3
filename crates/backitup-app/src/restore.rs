@@ -3,8 +3,8 @@
 
 use super::*;
 use crate::widgets::{
-    button, button_width, check_box, drop_down, footer, input_with_button, page_header, section,
-    segmented, text_input, toggle_switch, ButtonKind, CONTROL,
+    button, button_width, check_box, drop_down, input_with_button, page_header, section, segmented,
+    text_input, toggle_switch, ButtonKind, CONTROL,
 };
 use backitup_engine::EngineError;
 use backitup_service::{
@@ -526,6 +526,7 @@ impl BackitupApp {
         if self.restore.loaded.is_some() {
             self.restore_everything(ui, p);
             self.restore_browse(ui, p);
+            self.restore_ticked(ui, p);
         } else if self.restore.loading.is_some() {
             section(ui, p, "", |ui, card| {
                 card.row(ui, "Reading the backup...", "", 0.0, |_| {});
@@ -971,22 +972,13 @@ impl BackitupApp {
         }
     }
 
-    /// Whether the bar for the ticked files belongs under the page.
-    pub(super) fn has_restore_bar(&self) -> bool {
-        self.page == Page::Restore && self.restore.loaded.is_some() && !self.restore.needs_password
-    }
-
-    pub(super) fn restore_bar_height(&self) -> f32 {
-        64.0
-    }
-
-    /// Kept in view under the files: restoring what is ticked.
-    pub(super) fn restore_bar(&mut self, ui: &mut Ui, p: &Palette) {
+    /// Below the files: restoring what is ticked.
+    fn restore_ticked(&mut self, ui: &mut Ui, p: &Palette) {
         let idle = !self.is_busy() && self.restore.loading.is_none();
         let ticked = self.restore.ticked.len();
         let placed = self.restore_placed();
         let what = if ticked == 0 {
-            "Nothing ticked".to_string()
+            "Tick files or folders above.".to_string()
         } else if !placed {
             "Choose a folder at the top first".to_string()
         } else {
@@ -1004,27 +996,18 @@ impl BackitupApp {
         };
         let mut go = false;
         let mut clear = false;
-        footer(ui, p, |ui, card| {
-            card.block(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    right_panel(ui, CONTROL, Align::Center, |ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        let icon = Some(Icon::Download);
-                        let ready = idle && placed && ticked > 0;
-                        go = button(ui, p, &label, icon, ButtonKind::Primary, ready).clicked();
-                        if ticked > 0 {
-                            let kind = ButtonKind::Quiet;
-                            clear = button(ui, p, "Clear", None, kind, true).clicked();
-                        }
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            let text = RichText::new(&what)
-                                .font(theme::regular(12.5))
-                                .color(p.text_muted);
-                            ui.add(egui::Label::new(text).truncate());
-                        });
-                    });
-                });
+        section(ui, p, "", |ui, card| {
+            let icon = Some(Icon::Download);
+            let mut width = button_width(ui, &label, icon);
+            if ticked > 0 {
+                width += button_width(ui, "Clear", None) + 8.0;
+            }
+            card.row(ui, "Restore what is ticked", &what, width, |ui| {
+                let ready = idle && placed && ticked > 0;
+                go = button(ui, p, &label, icon, ButtonKind::Primary, ready).clicked();
+                if ticked > 0 {
+                    clear = button(ui, p, "Clear", None, ButtonKind::Quiet, true).clicked();
+                }
             });
         });
         if clear {
