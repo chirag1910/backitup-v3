@@ -1050,6 +1050,10 @@ impl BackitupApp {
         if self.is_busy() {
             return;
         }
+        // The plan's own count: it need not be the one on screen.
+        let sources = service
+            .snapshot(HistoryFilter::All, 1)
+            .map(|snapshot| snapshot.sources.len());
         let (event_tx, event_rx) = mpsc::channel::<JobEvent>();
         let (done_tx, done_rx) = mpsc::channel::<WorkerDone>();
         let control = Arc::new(JobControl::new());
@@ -1070,18 +1074,12 @@ impl BackitupApp {
                 self.upload_cancel = None;
                 self.job_hidden = false;
                 self.active_job = Some(ActiveJob::new(ActiveJobKind::Backup));
-                self.send_notification(
-                    "Backup started",
-                    &format!(
-                        "Preparing {} source{} for backup.",
-                        self.snapshot.sources.len(),
-                        if self.snapshot.sources.len() == 1 {
-                            ""
-                        } else {
-                            "s"
-                        }
-                    ),
-                );
+                let what = match sources {
+                    Ok(1) => "Preparing 1 source for backup.".to_string(),
+                    Ok(count) => format!("Preparing {count} sources for backup."),
+                    Err(_) => "Preparing the backup.".to_string(),
+                };
+                self.send_notification("Backup started", &what);
             }
             Err(err) => self.toast(
                 ToastKind::Error,
@@ -2223,7 +2221,9 @@ impl BackitupApp {
                     Ok(_) => {
                         let schedule = self.snapshot.config.schedule.clone();
                         let message = if schedule.enabled {
-                            format!("Daily backup set for {}.", clock(schedule.time_minutes))
+                            let times: Vec<String> =
+                                schedule.times().into_iter().map(clock).collect();
+                            format!("Daily backup set for {}.", times.join(", "))
                         } else {
                             "Daily backup turned off.".to_string()
                         };
