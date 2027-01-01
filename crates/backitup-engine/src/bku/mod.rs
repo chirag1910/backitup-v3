@@ -8,6 +8,9 @@ mod read;
 mod rewrite;
 mod write;
 
+#[cfg(test)]
+mod tests;
+
 pub use format::KDF_LOG_N;
 pub use read::{Archive, CheckReport, ItemInfo, Restore, RestoreOptions, RestoreReport};
 pub use rewrite::{change_password, rewrite, Rewrite};
