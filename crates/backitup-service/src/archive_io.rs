@@ -15,11 +15,78 @@ use tempfile::TempPath;
 
 const BUFFER_SIZE: usize = 1024 * 1024;
 
+/// A record of an unprotected temporary file, so that one left behind by a
+/// killed program is removed at the next start. The record is held open
+/// against every other reader for as long as its owner lives.
+pub(crate) struct Noted {
+    record: Option<(File, PathBuf)>,
+}
+
+impl Noted {
+    /// Best effort: failing to note it must not fail the job.
+    pub(crate) fn new(data_dir: &Path, temporary: &Path) -> Self {
+        let folder = data_dir.join(RECORDS);
+        let open = || -> io::Result<(File, PathBuf)> {
+            std::fs::create_dir_all(&folder)?;
+            let (mut file, path) = tempfile::Builder::new()
+                .make_in(&folder, |path| {
+                    let mut options = std::fs::OpenOptions::new();
+                    options.write(true).create_new(true);
+                    #[cfg(windows)]
+                    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0);
+                    options.open(path)
+                })?
+                .keep()?;
+            file.write_all(temporary.to_string_lossy().as_bytes())?;
+            file.flush()?;
+            Ok((file, path))
+        };
+        Self {
+            record: open().ok(),
+        }
+    }
+}
+
+impl Drop for Noted {
+    fn drop(&mut self) {
+        if let Some((file, path)) = self.record.take() {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+const RECORDS: &str = "unprotected-temporaries";
+
+/// Remove what programs that are gone left behind.
+pub(crate) fn sweep(data_dir: &Path) {
+    let Ok(records) = std::fs::read_dir(data_dir.join(RECORDS)) else {
+        return;
+    };
+    for record in records.flatten() {
+        // Fails while the owner is alive.
+        let Ok(temporary) = std::fs::read_to_string(record.path()) else {
+            continue;
+        };
+        let temporary = PathBuf::from(temporary);
+        if let Some(name) = temporary.file_name() {
+            // Only ever files this program names.
+            let name = name.to_string_lossy();
+            if name.starts_with(".~backitup-plain-") || name.starts_with("backitup-decrypted-") {
+                let _ = std::fs::remove_file(temporary.with_file_name(format!(".~{name}")));
+                let _ = std::fs::remove_file(&temporary);
+            }
+        }
+        let _ = std::fs::remove_file(record.path());
+    }
+}
+
 /// An archive ready to be read by the engine. For an encrypted input this
 /// owns a temporary decrypted copy; dropping it removes that copy.
 pub(crate) struct PreparedArchive {
     pub path: PathBuf,
     _temp: Option<TempPath>,
+    _noted: Option<Noted>,
 }
 
 impl PreparedArchive {
@@ -27,6 +94,7 @@ impl PreparedArchive {
         Self {
             path: path.to_path_buf(),
             _temp: None,
+            _noted: None,
         }
     }
 }
@@ -63,7 +131,11 @@ fn inner_extension(path: &Path) -> Result<&'static str> {
 /// Resolve an archive for inspection/verification/extraction. Plain archives
 /// pass through untouched. Encrypted archives require `password` and are
 /// decrypted to a private temporary file with the original archive extension.
-pub(crate) fn prepare_for_read(path: &Path, password: Option<&str>) -> Result<PreparedArchive> {
+pub(crate) fn prepare_for_read(
+    data_dir: &Path,
+    path: &Path,
+    password: Option<&str>,
+) -> Result<PreparedArchive> {
     if !is_encrypted_archive(path) {
         return Ok(PreparedArchive::original(path));
     }
@@ -97,6 +169,7 @@ pub(crate) fn prepare_for_read(path: &Path, password: Option<&str>) -> Result<Pr
         .prefix("backitup-decrypted-")
         .suffix(&suffix)
         .tempfile()?;
+    let noted = Noted::new(data_dir, temp.path());
     let copy_result = io::copy(&mut reader, &mut temp);
     if let Err(err) = copy_result {
         let _ = temp.close();
@@ -111,6 +184,7 @@ pub(crate) fn prepare_for_read(path: &Path, password: Option<&str>) -> Result<Pr
     Ok(PreparedArchive {
         path: temp_path.to_path_buf(),
         _temp: Some(temp_path),
+        _noted: Some(noted),
     })
 }
 
@@ -167,5 +241,25 @@ impl WorkPath {
 
     pub fn path(&self) -> &Path {
         self.guard.as_ref()
+    }
+}
+
+#[cfg(test)]
+mod leftovers {
+    use super::*;
+
+    #[test]
+    fn only_a_gone_programs_temporaries_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join(".~backitup-plain-x.zip");
+        std::fs::write(&plain, b"secret").unwrap();
+        let noted = Noted::new(dir.path(), &plain);
+        sweep(dir.path());
+        assert!(plain.is_file(), "still in use");
+        // A killed program drops its handle but leaves the record.
+        let (file, _) = { noted }.record.take().unwrap();
+        drop(file);
+        sweep(dir.path());
+        assert!(!plain.exists());
     }
 }

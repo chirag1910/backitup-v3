@@ -301,6 +301,7 @@ impl AppService {
             std::env::current_dir()?.join(raw_dir)
         };
         std::fs::create_dir_all(&absolute)?;
+        archive_io::sweep(&absolute);
         let db_path = absolute.join(DATABASE_FILE);
         let store = Store::open(&db_path)?;
         if let Some(_idle) = run_lock::idle(&absolute) {
@@ -1057,7 +1058,7 @@ impl AppService {
             respect_gitignore: false,
             preload: None,
         };
-        let outcome = run_archive_once(&plan, output, password.as_deref(), &control, events)?;
+        let outcome = run_archive_once(&self.data_dir, &plan, output, password.as_deref(), &control, events)?;
         Ok(outcome)
     }
 
@@ -1355,7 +1356,7 @@ impl AppService {
         password: Option<&str>,
     ) -> Result<archive_io::PreparedArchive> {
         let resolved = self.resolve_archive_password(password)?;
-        archive_io::prepare_for_read(path, resolved.as_deref())
+        archive_io::prepare_for_read(&self.data_dir, path, resolved.as_deref())
     }
 
     /// Apply the daily Windows scheduled task and save the corresponding
@@ -1432,6 +1433,7 @@ fn reject_save_folder(config: &AppConfig, folder: &Path) -> Result<()> {
 
 #[allow(clippy::too_many_arguments)]
 fn run_archive_once(
+    data_dir: &Path,
     plan: &BackupPlan,
     target: &Path,
     password: Option<&str>,
@@ -1454,6 +1456,7 @@ fn run_archive_once(
 
     if let Some(password) = password {
         let plaintext = archive_io::WorkPath::new(parent, plan.format.extension())?;
+        let _noted = archive_io::Noted::new(data_dir, plaintext.path());
         let mut inner_plan = plan.clone();
         inner_plan.output_path = plaintext.path().to_path_buf();
         let mut outcome = engine_run_backup(&inner_plan, Arc::clone(control), &mut progress)?;
