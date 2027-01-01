@@ -1,6 +1,6 @@
 # Changes
 
-## Unreleased
+## 3.6.0
 
 - Each plan now keeps one `.bku` file holding every date. A run adds only what changed, and does nothing when nothing changed.
 - History is kept by days (30 unless you change it). "Versions to keep", "When it's full" and the format and compression settings for backups are gone.

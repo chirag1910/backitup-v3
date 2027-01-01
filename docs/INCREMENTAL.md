@@ -1,6 +1,6 @@
 # The `.bku` backup format
 
-Status: **built on the `incremental` branch, not released.** Section 16 lists what differs from the plan below.
+Status: **released in 3.6.0.** Section 16 lists what differs from the plan below.
 
 Decided: one file per plan, keep history by days, zstd compression, unchanged files judged by size and modified time.
 
