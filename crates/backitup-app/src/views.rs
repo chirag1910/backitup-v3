@@ -118,6 +118,10 @@ impl BackitupApp {
                 bar.bottom() - room_below,
                 Stroke::new(1.0_f32, p.border),
             );
+            // The scroll area lets drawing spill a few points past itself.
+            let mut clip = body.clip_rect();
+            clip.max.y = bar.bottom() - room_below - 0.5;
+            body.set_clip_rect(clip);
             let width = (bar.width() - PAD * 2.0).min(COLUMN);
             let left = bar.left() + ((bar.width() - width) / 2.0).floor();
             let mut under = ui.new_child(
