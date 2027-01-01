@@ -782,7 +782,7 @@ impl BackitupApp {
             ),
             ConfirmAction::ResetSettings => (
                 "Reset settings?",
-                "Settings return to how they started and the daily backup turns off. Your files, history and backups stay."
+                "Options return to how they started and the daily backup turns off. Where backups go, their password, your destinations and your history stay."
                     .to_string(),
                 "Reset",
             ),

@@ -744,7 +744,8 @@ fn password_and_reset() {
     h.click("Reset");
     h.click_last("Reset");
     assert_eq!(h.config().general.theme, ThemePreference::Dark);
-    assert!(!h.config().backup.encrypt);
+    assert!(h.config().backup.encrypt, "reset keeps the protection");
+    assert_eq!(h.config().backup.save_location, h.root.join("out"));
     assert_eq!(h.app.snapshot.sources.len(), 1, "reset keeps sources");
 }
 

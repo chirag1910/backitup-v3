@@ -220,10 +220,10 @@ impl AppService {
         append_error(self.data_dir(), context, message);
     }
 
-    /// Return every setting of every plan to its default. Plans, their names,
-    /// sources, exclusions, connectors, history and the stored archive password
-    /// are kept. Registered daily tasks are removed first, so the settings
-    /// never disagree with Windows.
+    /// Return the options of every plan to their defaults. Where its backups go
+    /// and how they are protected stay: the folder, names, password switch, days
+    /// kept and destinations. Registered daily tasks are removed first, so the
+    /// settings never disagree with Windows.
     pub fn reset_settings(&self) -> Result<()> {
         for plan in self.plans()? {
             let theirs = self.for_plan(plan.id)?;
@@ -235,11 +235,15 @@ impl AppService {
                 theirs.configure_schedule(false, &current.schedule.times(), &exe)?;
             }
             let mut config = AppConfig::default();
-            // Two plans can't share a backup name, so each keeps its own.
+            // Resetting these would move the backup file, take its protection
+            // away, drop history or quietly stop the copies.
+            config.backup.save_location = current.backup.save_location;
             config.backup.archive_name = current.backup.archive_name;
-            config.upload.remote_name = current.upload.remote_name;
-            // A reset must not drop history.
+            config.backup.encrypt = current.backup.encrypt;
             config.backup.keep_days = current.backup.keep_days;
+            config.upload.auto_upload = current.upload.auto_upload;
+            config.upload.connector_ids = current.upload.connector_ids;
+            config.upload.remote_name = current.upload.remote_name;
             theirs.save_config(&config)?;
         }
         Ok(())
