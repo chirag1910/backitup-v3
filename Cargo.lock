@@ -442,7 +442,7 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "backitup-app"
-version = "3.6.0"
+version = "3.6.1"
 dependencies = [
  "backitup-connectors",
  "backitup-core",
@@ -465,7 +465,7 @@ dependencies = [
 
 [[package]]
 name = "backitup-cli"
-version = "3.6.0"
+version = "3.6.1"
 dependencies = [
  "backitup-app",
  "backitup-connectors",
@@ -483,7 +483,7 @@ dependencies = [
 
 [[package]]
 name = "backitup-connectors"
-version = "3.6.0"
+version = "3.6.1"
 dependencies = [
  "backitup-core",
  "base64 0.22.1",
@@ -502,7 +502,7 @@ dependencies = [
 
 [[package]]
 name = "backitup-core"
-version = "3.6.0"
+version = "3.6.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -511,7 +511,7 @@ dependencies = [
 
 [[package]]
 name = "backitup-engine"
-version = "3.6.0"
+version = "3.6.1"
 dependencies = [
  "backitup-core",
  "chacha20poly1305",
@@ -534,7 +534,7 @@ dependencies = [
 
 [[package]]
 name = "backitup-service"
-version = "3.6.0"
+version = "3.6.1"
 dependencies = [
  "age",
  "backitup-connectors",
@@ -554,7 +554,7 @@ dependencies = [
 
 [[package]]
 name = "backitup-shell"
-version = "3.6.0"
+version = "3.6.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -564,7 +564,7 @@ dependencies = [
 
 [[package]]
 name = "backitup-store"
-version = "3.6.0"
+version = "3.6.1"
 dependencies = [
  "backitup-core",
  "rusqlite",

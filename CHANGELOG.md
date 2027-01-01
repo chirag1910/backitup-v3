@@ -1,6 +1,6 @@
 # Changes
 
-## Unreleased
+## 3.6.1
 
 - Restore page: files come first, with the date as one control above them.
 - Open or restore any earlier version of a file.
