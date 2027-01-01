@@ -776,6 +776,27 @@ impl Connector for GoogleDriveConnector {
         self.connect_interactive(settings, progress, &mut |url| open_browser(url))
     }
 
+    fn still_there(
+        &self,
+        settings: &serde_json::Value,
+        remote_id: &str,
+    ) -> Result<bool, ConnectorError> {
+        let parsed = parse_settings(settings)?;
+        let token = self.access_token(&parsed)?;
+        let response = self
+            .http
+            .get(format!("{}/files/{remote_id}", parsed.api_base()))
+            .bearer_auth(token)
+            .query(&[("fields", "trashed")])
+            .timeout(Duration::from_secs(30))
+            .send()?;
+        if response.status().as_u16() == 404 {
+            return Ok(false);
+        }
+        let file: serde_json::Value = ensure_success(response)?.json()?;
+        Ok(file["trashed"].as_bool() != Some(true))
+    }
+
     fn test(&self, settings: &serde_json::Value) -> Result<String, ConnectorError> {
         let parsed = parse_settings(settings)?;
         let token = self.access_token(&parsed)?;

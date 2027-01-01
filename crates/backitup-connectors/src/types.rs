@@ -141,6 +141,15 @@ pub trait Connector: Send + Sync {
     fn account_label(&self) -> Option<String> {
         None
     }
+    /// Whether a copy made earlier is still at the destination. Providers that
+    /// cannot tell say it is.
+    fn still_there(
+        &self,
+        _settings: &serde_json::Value,
+        _remote_id: &str,
+    ) -> Result<bool, ConnectorError> {
+        Ok(true)
+    }
     /// Verify access without changing configuration.
     fn test(&self, settings: &serde_json::Value) -> Result<String, ConnectorError>;
     fn upload(

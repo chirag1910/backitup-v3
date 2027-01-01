@@ -840,3 +840,19 @@ fn a_backup_that_cannot_start_is_still_in_history() {
     assert_eq!(runs[0].status, RunStatus::Failed);
     assert!(runs[0].error.is_some());
 }
+
+#[test]
+fn disconnecting_stops_every_plan_from_copying() {
+    let dir = tempfile::tempdir().unwrap();
+    let (svc, _, output, cloud) = fixture(dir.path());
+    configure_plan(&svc, &output);
+    connect_local(&svc, &cloud);
+    let other = svc.create_plan("Second", Some(1)).unwrap();
+    let second = svc.for_plan(other).unwrap();
+    let mut config = second.load_config().unwrap();
+    config.upload.set_copy("local-folder", true);
+    second.save_config(&config).unwrap();
+    svc.disconnect_connector("local-folder").unwrap();
+    assert!(!svc.load_config().unwrap().upload.copies_to("local-folder"));
+    assert!(!second.load_config().unwrap().upload.copies_to("local-folder"));
+}

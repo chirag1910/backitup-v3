@@ -673,7 +673,37 @@ impl AppService {
         if let Some(record) = record {
             store.save_connector(id, &record.kind, false, &record.settings)?;
         }
+        // Every plan stops, or the others report a failed copy after each run.
+        for plan in self.plans()? {
+            let theirs = self.for_plan(plan.id)?.store()?;
+            let mut config = theirs.load_config()?;
+            if config.upload.copies_to(id) {
+                config.upload.set_copy(id, false);
+                theirs.save_config(&config)?;
+            }
+        }
         Ok(())
+    }
+
+    /// Whether the destination says the copy it was sent is gone. When it
+    /// cannot be asked, the copy is taken to be there.
+    fn copy_was_removed(&self, id: &str) -> bool {
+        let asked = || -> Result<Option<bool>> {
+            let Some(connector) = self.registry.get(id) else {
+                return Ok(None);
+            };
+            let Some(record) = self.store()?.get_connector(id)? else {
+                return Ok(None);
+            };
+            let Some(remote) = self
+                .last_copy(id, &record.settings)?
+                .and_then(|copy| copy.remote_id)
+            else {
+                return Ok(None);
+            };
+            Ok(Some(!connector.still_there(&record.settings, &remote)?))
+        };
+        matches!(asked(), Ok(Some(true)))
     }
 
     /// Run a configured backup, persist its history, invoke hooks and perform
@@ -917,7 +947,9 @@ impl AppService {
                     _ => String::new(),
                 };
                 // Nothing new to send to a destination that has it all.
-                if self.already_copied(connector_id, &config.backup_path())? {
+                if self.already_copied(connector_id, &config.backup_path())?
+                    && !self.copy_was_removed(connector_id)
+                {
                     continue;
                 }
                 match self.run_upload_internal(
