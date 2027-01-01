@@ -23,6 +23,7 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 ChangesEnvironment=no
+ChangesAssociations=yes
 
 [Tasks]
 Name: "contextmenu"; Description: "Add BackItUp to the Explorer context menu"
@@ -38,6 +39,13 @@ Source: "..\crates\backitup-app\assets\fonts\OFL.txt"; DestDir: "{app}"; DestNam
 [Icons]
 Name: "{group}\BackItUp"; Filename: "{app}\backitupw.exe"; Parameters: "ui"; AppUserModelID: "BackItUp"
 Name: "{userdesktop}\BackItUp"; Filename: "{app}\backitupw.exe"; Parameters: "ui"; AppUserModelID: "BackItUp"; Tasks: desktopicon
+
+[Registry]
+; Double-clicking a backup opens it on the Restore page.
+Root: HKCU; Subkey: "Software\Classes\.bku"; ValueType: string; ValueData: "BackItUp.Backup"; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKCU; Subkey: "Software\Classes\BackItUp.Backup"; ValueType: string; ValueData: "BackItUp backup"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\BackItUp.Backup\DefaultIcon"; ValueType: string; ValueData: "{app}\backitup.exe,0"
+Root: HKCU; Subkey: "Software\Classes\BackItUp.Backup\shell\open\command"; ValueType: string; ValueData: """{app}\backitupw.exe"" ui ""%1"""
 
 [Run]
 Filename: "{app}\backitup.exe"; Parameters: "shell install"; Flags: runhidden; Tasks: contextmenu

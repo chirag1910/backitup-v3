@@ -52,7 +52,10 @@ struct Cli {
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Open the desktop window (the default when no command is given)
-    Ui,
+    Ui {
+        /// A backup file to open on the Restore page
+        file: Option<PathBuf>,
+    },
     /// Show data location, active configuration, sources and connector status
     Status,
     /// Run a backup now, optionally overriding settings for this run only
@@ -624,13 +627,26 @@ fn main() -> ExitCode {
             return code;
         }
     }
-    let gui_mode = !cli.auto_backup && matches!(cli.command, None | Some(Commands::Ui));
+    let gui_mode = !cli.auto_backup && matches!(cli.command, None | Some(Commands::Ui { .. }));
     if gui_mode {
         let raw_dir = cli
             .data_dir
             .clone()
             .unwrap_or_else(backitup_service::default_data_dir);
         let data_dir = std::path::absolute(&raw_dir).unwrap_or(raw_dir);
+        // Read by the window, whether it is this one or one already open.
+        if let Some(Commands::Ui { file: Some(file) }) = &cli.command {
+            let file = std::path::absolute(file).unwrap_or_else(|_| file.clone());
+            let asked = fs::create_dir_all(&data_dir).and_then(|()| {
+                fs::write(
+                    data_dir.join("open-request"),
+                    file.to_string_lossy().as_bytes(),
+                )
+            });
+            if let Err(err) = asked {
+                eprintln!("error: could not open {}: {err}", file.display());
+            }
+        }
         match gui_instance::acquire(&data_dir) {
             Ok(gui_instance::Acquire::AlreadyRunning) => {
                 if let Err(err) = gui_instance::request_show(&data_dir) {
@@ -773,7 +789,7 @@ fn run(mut cli: Cli) -> CliResult<u8> {
     }
     let command = cli.command.take().unwrap_or(Commands::Status);
     match command {
-        Commands::Ui => Err(Box::new(ServiceError::InvalidInput(
+        Commands::Ui { .. } => Err(Box::new(ServiceError::InvalidInput(
             "the desktop window is handled by the top-level launcher".into(),
         ))),
         Commands::Status => cmd_status(&service, &cli),
