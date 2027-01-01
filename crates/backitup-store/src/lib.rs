@@ -758,6 +758,14 @@ impl Store {
     /// Mark runs left in the running state by a crash or forced exit.
     pub fn recover_interrupted_runs(&self) -> Result<usize> {
         let now = TimestampMs::now().0;
+        self.conn.execute(
+            "UPDATE transfers
+             SET status = 'interrupted',
+                 finished_at = COALESCE(finished_at, ?1),
+                 error = COALESCE(error, 'The app closed before this copy finished.')
+             WHERE status = 'running'",
+            params![now],
+        )?;
         Ok(self.conn.execute(
             "UPDATE backup_runs
              SET status = 'interrupted',
