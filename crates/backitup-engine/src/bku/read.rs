@@ -74,6 +74,11 @@ pub struct Archive {
     path: PathBuf,
 }
 
+/// Unpacked blocks kept while restoring. Files were read several at a time,
+/// so neighbours in a list are spread over many blocks; keeping only one
+/// would unpack the same block again for almost every file.
+const BLOCKS_KEPT: usize = 32;
+
 /// The contents of one file, unpacked a block at a time.
 struct Content<'a> {
     file: &'a mut File,
@@ -82,8 +87,8 @@ struct Content<'a> {
     key: Option<&'a Key>,
     id: &'a format::FileId,
     wanted: std::slice::Iter<'a, String>,
-    /// The last block unpacked, which neighbouring files often share.
-    block: &'a mut Option<(u32, Vec<u8>)>,
+    /// Blocks unpacked lately, the one in use last.
+    blocks: &'a mut Vec<(u32, Vec<u8>)>,
     /// Range of the current chunk still to hand out.
     left: std::ops::Range<usize>,
 }
@@ -97,21 +102,23 @@ impl Content<'_> {
             .chunks
             .get(hash.as_str())
             .ok_or_else(|| damaged("part of this file is no longer in the backup"))?;
-        if self
-            .block
-            .as_ref()
-            .is_none_or(|(index, _)| *index != chunk.b)
-        {
+        if let Some(at) = self.blocks.iter().position(|(index, _)| *index == chunk.b) {
+            let found = self.blocks.remove(at);
+            self.blocks.push(found);
+        } else {
             let meta = self
                 .catalog
                 .blocks
                 .get(chunk.b as usize)
                 .ok_or_else(|| damaged("a block is missing"))?;
             let raw = format::read_block(self.file, meta, self.key, self.id)?;
-            *self.block = Some((chunk.b, raw));
+            if self.blocks.len() >= BLOCKS_KEPT {
+                self.blocks.remove(0);
+            }
+            self.blocks.push((chunk.b, raw));
         }
         let (start, length) = (chunk.o as usize, chunk.n as usize);
-        let data = self.block.as_ref().map_or(&[][..], |(_, data)| data);
+        let data = self.blocks.last().map_or(&[][..], |(_, data)| data);
         let end = start.saturating_add(length);
         if length > MAX_BLOCK || end > data.len() || hex(&sha(&data[start..end])) != *hash {
             return Err(damaged("part of this file does not match its check value"));
@@ -128,7 +135,7 @@ impl Read for Content<'_> {
                 return Ok(0);
             }
         }
-        let data = &self.block.as_ref().expect("a chunk is loaded").1[self.left.clone()];
+        let data = &self.blocks.last().expect("a chunk is loaded").1[self.left.clone()];
         let count = data.len().min(output.len());
         output[..count].copy_from_slice(&data[..count]);
         self.left.start += count;
@@ -290,7 +297,7 @@ impl Archive {
         let mut last_emit = started - PROGRESS_INTERVAL;
         let mut report = RestoreReport::default();
         let chunks = self.catalog.chunk_map();
-        let mut block = None;
+        let mut blocks = Vec::new();
         let mut buffer = vec![0u8; 1 << 20];
         let mut used = HashSet::new();
         if let Restore::Folder(folder) = &options.to {
@@ -349,7 +356,7 @@ impl Archive {
                 key: self.key.as_ref(),
                 id: &self.header.id,
                 wanted: entry.c.iter(),
-                block: &mut block,
+                blocks: &mut blocks,
                 left: 0..0,
             };
             let modified = (entry.m > 0).then(|| UNIX_EPOCH + Duration::from_nanos(entry.m as u64));
