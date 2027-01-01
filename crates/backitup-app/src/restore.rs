@@ -104,6 +104,21 @@ fn when(ms: i64) -> String {
     local(ms).format("%a %d %b %Y, %H:%M").to_string()
 }
 
+/// The date of a backup, to the second when another shares its minute.
+fn dated(ms: i64, points: &[Point]) -> String {
+    let minute = when(ms);
+    if points
+        .iter()
+        .filter(|point| when(point.time_ms) == minute)
+        .count()
+        > 1
+    {
+        local(ms).format("%a %d %b %Y, %H:%M:%S").to_string()
+    } else {
+        minute
+    }
+}
+
 /// Documents, pictures and the like. Anything else might run when opened, and
 /// nothing in a backup is ever run.
 fn safe_to_open(path: &Path) -> bool {
@@ -679,7 +694,8 @@ impl BackitupApp {
             .iter()
             .find(|point| point.time_ms > now.time_ms)
             .map(|point| point.id);
-        let title = format!("Files as of {}", when(now.time_ms));
+        let title = format!("Files as of {}", dated(now.time_ms, &loaded.points));
+        let all = loaded.points.clone();
         let total = format!(
             "{}  ·  {}  ·  {}",
             if latest {
@@ -722,7 +738,8 @@ impl BackitupApp {
                 return;
             }
             if !folder.is_empty() {
-                let hint = format!("Every backup, or only those where {folder} changed.");
+                let hint =
+                    format!("Every backup, or only those where \u{201c}{folder}\u{201d} changed.");
                 card.row(ui, "Dates to show", &hint, 240.0, |ui| {
                     segmented(ui, p, &["Every date", "Changes here"], &mut view, true);
                 });
@@ -734,7 +751,7 @@ impl BackitupApp {
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         for point in shown.iter().rev() {
-                            let label = when(point.time_ms);
+                            let label = dated(point.time_ms, &all);
                             if point_row(ui, p, &label, point, point.id == selected) {
                                 choose = Some(point.id);
                             }
@@ -770,6 +787,7 @@ impl BackitupApp {
         let looking = self.restore.looking.clone();
         let history = loaded.history.clone();
         let point = loaded.point;
+        let all = loaded.points.clone();
         let busy = self.restore.opening_file.is_some();
         let mut enter = None;
         let mut open = None;
@@ -892,7 +910,7 @@ impl BackitupApp {
                     for version in versions.iter().rev() {
                         let line = format!(
                             "Saved {}  ·  {}",
-                            when(version.point.time_ms),
+                            dated(version.point.time_ms, &all),
                             format_bytes(version.size)
                         );
                         ui.horizontal(|ui| {
@@ -954,10 +972,10 @@ impl BackitupApp {
             .as_ref()
             .is_some_and(|loaded| loaded.own);
         match (self.restore.asking, own, self.restore.original) {
-            (false, _, _) => 64.0,
-            (true, false, _) => 196.0,
-            (true, true, false) => 244.0,
-            (true, true, true) => 168.0,
+            (false, _, _) => 82.0,
+            (true, false, _) => 210.0,
+            (true, true, false) => 260.0,
+            (true, true, true) => 184.0,
         }
     }
 
@@ -972,7 +990,8 @@ impl BackitupApp {
         let only = self.restore.only.as_ref().map(|(id, path)| {
             let name = path.rsplit('/').next().unwrap_or_default();
             let saved = loaded.points.iter().find(|point| point.id == *id);
-            let saved = saved.map_or_else(String::new, |point| when(point.time_ms));
+            let saved =
+                saved.map_or_else(String::new, |point| dated(point.time_ms, &loaded.points));
             format!("{name}, saved {saved}")
         });
         let asking = self.restore.asking;

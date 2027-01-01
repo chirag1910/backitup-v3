@@ -1,5 +1,11 @@
 # Changes
 
+## Unreleased
+
+- Restore page: files come first, with the date as one control above them.
+- Open or restore any earlier version of a file.
+- Tick boxes replace the switches, and the Restore button stays in view.
+
 ## 3.6.0
 
 - Each plan now keeps one `.bku` file holding every date. A run adds only what changed, and does nothing when nothing changed.

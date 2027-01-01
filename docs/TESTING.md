@@ -28,7 +28,7 @@ Temporary folders and an in-memory password store: your data, Credential Manager
 | Files | Included and Excluded tabs, add and remove all, both confirmations. Size tab: totals, looking inside a folder |
 | Backup | Choices save on their own, a bad value is refused, changes made elsewhere are kept, password, days |
 | Destinations | Folder copy: refuse the backup folder, connect, check, copy, disconnect, reconnect. Google Drive shows no technical fields |
-| Restore | Open a plan's backup, check it, restore everything and one file to its original place, delete from all dates |
+| Restore | Open a plan's backup, check it, restore everything and one file to its original place, open and restore an earlier version, Older and Newer, delete from all dates |
 | Tools | Format and level, compress list, extract |
 | History | Both tabs, All / Succeeded / Failed, the skipped-file list, what was deleted for room, Clear history |
 | Settings | Theme, window style, notifications, reset |
