@@ -1,5 +1,13 @@
 # Changes
 
+## 3.6.3
+
+- The Restore page is laid out in two parts: restore everything (date, place, and whether to replace files), then pick some files below.
+- Each file has a list of its versions. **Open** and **Restore selected** use the one picked, and one restore can mix versions from different dates.
+- Restoring asks first only when it could replace existing files.
+- Removed **Delete from all dates**.
+- Removed the preloading memory setting and `--preload-gb`. The amount is chosen automatically.
+
 ## 3.6.2
 
 - Fixed: **Add folder** and **Add files** on the Size tab added to Excluded instead of the backup.
