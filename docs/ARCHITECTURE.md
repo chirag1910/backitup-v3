@@ -8,7 +8,7 @@ Each folder in `crates/` is a Rust package. They only depend downwards.
 | --- | --- |
 | `backitup-core` | Settings types and naming rules. |
 | `backitup-store` | SQLite database. |
-| `backitup-engine` | Finding files, preloading, writing and reading archives. No UI, no database. |
+| `backitup-engine` | Finding files, the `.bku` backup format, and ZIP and TAR.ZST archives. No UI, no database. |
 | `backitup-connectors` | Upload destinations and secret storage. |
 | `backitup-service` | Ties the above together: jobs, history, hooks, schedule, updates. |
 | `backitup-shell` | Explorer right-click menu. |
@@ -25,13 +25,13 @@ The window and the command line both call `backitup-service`, so they follow the
 
 1. Load the plan's settings and sources; record a "running" row in history.
 2. Walk the folders, applying exclusions and, if enabled, `.gitignore`.
-3. Optionally read small files into a limited memory cache.
-4. Write the archive to a hidden temporary file next to the target.
-5. Encrypt it if asked.
-6. Swap it into place in one step.
-7. Remove snapshots beyond the number to keep, run hooks, upload.
+3. Check that the `.bku` in place is this plan's own and not older than the last one written.
+4. Read only files whose size or time changed, several at once, and add only content not already stored.
+5. Add the new file list, contents page and footer to the end. A first run writes a temporary file and swaps it in.
+6. Drop expired dates, and rewrite the file when more than a quarter of it is unused.
+7. Run hooks and copy to the destinations.
 
-If anything fails, the previous archive stays. A failed upload does not fail the backup.
+If anything fails, the earlier dates stay. A failed copy does not fail the backup. The format is described in [INCREMENTAL.md](INCREMENTAL.md).
 
 ## Threads
 

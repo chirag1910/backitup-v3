@@ -4,17 +4,17 @@ A backup app for Windows, written in Rust. It is one program, `backitup.exe`, th
 
 ## What it does
 
-- Backs up files and folders to ZIP or TAR.ZST, with optional encryption.
+- Keeps each plan's backup in one `.bku` file, with optional encryption. A run adds only what changed.
 - Skips what you exclude, and can also skip what `.gitignore` ignores.
-- Keeps the last N backups, each with the date and time in its name.
+- Restores any file or folder as it was on any day you still keep (30 days unless you change it).
 - Has several backup plans, each with its own files, destinations and schedule.
-- Reads small files into memory first to run faster (optional).
+- Reads several files at once, within a memory limit you can set.
 - Copies backups to a local folder, a network drive or Google Drive.
 - Runs every day, at one or more times, through Windows Task Scheduler.
 - Compresses and decompresses any files on demand, also from the Explorer right-click menu.
 - Shows a tray icon and Windows notifications.
 
-A failed or cancelled backup never damages the previous one.
+A failed or cancelled backup never damages the earlier dates.
 
 ## Install
 
@@ -28,7 +28,7 @@ The installer is not code-signed, so Windows SmartScreen may warn you the first 
 
 ## Use the app
 
-Open BackItUp from the Start menu. Add files on **Files**, choose where to save on **Backup**, then press **Back up now**. While a backup or another job runs, a tray icon shows it, and closing the window leaves the job running.
+Open BackItUp from the Start menu. Add files on **Files**, choose where to save on **Backup**, then press **Back up now**. To get files back, use **Restore**, or double-click a `.bku` file. While a backup or another job runs, a tray icon shows it, and closing the window leaves the job running.
 
 For another set of files with its own schedule, add a plan on **Home**. **How to use** in the sidebar walks through the screens.
 
@@ -37,7 +37,7 @@ For another set of files with its own schedule, add a plan on **Home**. **How to
 ```powershell
 backitup sources add "D:\Projects" "D:\Photos"
 backitup excludes add "node_modules" "**/*.tmp"
-backitup settings set --output-dir "D:\Backups" --compression normal
+backitup settings set --output-dir "D:\Backups"
 backitup backup
 ```
 
@@ -48,8 +48,10 @@ backitup backup
 | See the current setup | `status` |
 | Back up now | `backup` |
 | Compress selected items | `compress --output D:\out D:\folder file.txt` |
-| Decompress or restore | `restore <archive> <folder>` (add `--overwrite` to replace files) |
-| Check an archive | `inspect <archive>`, `verify <archive>` |
+| Dates you can restore | `points` |
+| Restore | `restore <file.bku> <folder>` (add `--date 2026-12-31`, `--path Photos/trip`, `--overwrite`) |
+| Decompress | `restore <archive> <folder>` |
+| Check a backup or archive | `inspect <file>`, `verify <file>` |
 | History | `history`, `transfers --filter failed` |
 | Errors | `logs` |
 | Daily backup | `schedule apply --time 02:30,18:00`, `schedule apply --disable` |
@@ -63,15 +65,14 @@ Add `--json` for output that scripts can read.
 ### Common settings
 
 ```powershell
-backitup settings set --format tar-zst --compression high
-backitup settings set --keep 5 --on-disk-full delete-oldest
+backitup settings set --keep-days 90
 backitup settings set --gitignore true
 backitup settings set --preload true --preload-gb 2
 backitup settings set --archive-password-stdin    # then type the password
 backitup settings set --encrypt true
 ```
 
-If you lose the archive password, encrypted backups cannot be opened.
+If you lose the password, an encrypted backup cannot be opened.
 
 ### Exclusions
 
@@ -88,9 +89,15 @@ Patterns work like `.gitignore` lines, ignoring upper and lower case:
 
 Links and junctions are never followed.
 
-When a drive or destination is full, **Delete oldest** removes old backups to make room. The newest earlier one always stays, and History says what was deleted.
+### What is kept
+
+Every run from the last 30 days (`--keep-days`, 1 to 365), and the last one before that. The latest is always kept. A file you delete or exclude stays in the older dates until they expire.
+
+Nothing is deleted to make room. When a drive or destination is full, the run or copy stops and says so, and what was there stays.
 
 ## Destinations
+
+Each destination holds a whole copy of the `.bku` file. A copy with different or newer history is never replaced without asking (`upload --replace`).
 
 Local or network folder:
 

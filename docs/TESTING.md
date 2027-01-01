@@ -12,8 +12,8 @@ Temporary folders and an in-memory password store: your data, Credential Manager
 
 | Layer | What it proves |
 | --- | --- |
-| Engine | ZIP and TAR.ZST round trips, RAM preload, long Unicode paths, `.gitignore`, skip on error, cancel, unsafe archives |
-| Service | Backup, auto-upload, history, hooks, encryption, snapshots, interrupted runs, connectors, schedule input |
+| Engine | `.bku` runs, restores, expiry, interruption, damage and hostile files; ZIP and TAR.ZST round trips, RAM preload, long Unicode paths, `.gitignore`, skip on error, cancel, unsafe archives |
+| Service | Backup, auto-upload, history, hooks, encryption, refusing a foreign backup file, interrupted runs, connectors, schedule input |
 | Connectors | Local folder, and Google Drive and OneDrive against fake servers |
 | Command line | Every command, including errors |
 | Window (`ui_tests.rs`) | Drives the real window code with synthetic clicks, listed below |
@@ -26,9 +26,10 @@ Temporary folders and an in-memory password store: your data, Credential Manager
 | Sidebar | Opens every page; narrows to icons and returns |
 | Home | Back up now |
 | Files | Included and Excluded tabs, add and remove all, both confirmations. Size tab: totals, looking inside a folder |
-| Backup | Choices save on their own, a bad value is refused, changes made elsewhere are kept, password |
-| Destinations | Folder copy: refuse the backup folder, connect, check, copy, disconnect, reconnect, choose what happens when full. Google Drive shows no technical fields |
-| Tools | Use latest backup, check, restore, compress list, extract |
+| Backup | Choices save on their own, a bad value is refused, changes made elsewhere are kept, password, days |
+| Destinations | Folder copy: refuse the backup folder, connect, check, copy, disconnect, reconnect. Google Drive shows no technical fields |
+| Restore | Open a plan's backup, check it, restore everything and one file to its original place, delete from all dates |
+| Tools | Format and level, compress list, extract |
 | History | Both tabs, All / Succeeded / Failed, the skipped-file list, what was deleted for room, Clear history |
 | Settings | Theme, window style, notifications, reset |
 | Progress window | Same size while running and when finished, for backup and extract |
@@ -69,10 +70,15 @@ On Windows 11 the entries are under "Show more options".
 - [ ] Uninstalling removes the entries.
 
 ### Google Drive
-- [ ] Connect, upload, check the file in Drive, see the copy in History, disconnect.
+- [ ] Connect, back up, check the `.bku` in Drive, change a file, back up again, check there is still one file, download it and restore from it, disconnect.
 
 ### OneDrive (only once it is switched on)
-- [ ] Connect, upload a backup over 10 MB, check it in Apps/BackItUp, run again with 2 versions kept, disconnect.
+- [ ] Connect, upload a backup over 10 MB, check it in Apps/BackItUp, run again, check only one copy is there, disconnect.
+
+### Backup files
+- [ ] Double-clicking a `.bku` opens it on the Restore page, with the app closed and already open.
+- [ ] Pull a USB drive in the middle of a backup; the earlier dates still restore.
+- [ ] Fill the destination; the old copy stays and the app says how much room is needed.
 
 ### Installer
 - [ ] Install over the previous version and fresh, start from the Start menu, see a notification, uninstall.

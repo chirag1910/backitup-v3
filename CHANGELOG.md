@@ -1,5 +1,17 @@
 # Changes
 
+## Unreleased
+
+- Each plan now keeps one `.bku` file holding every date. A run adds only what changed, and does nothing when nothing changed.
+- History is kept by days (30 unless you change it). "Versions to keep", "When it's full" and the format and compression settings for backups are gone.
+- New **Restore** page: pick a backup and a date, browse or search, and restore to a folder or the original place. Double-clicking a `.bku` opens it.
+- Remove something from every date, for a file that should never have been kept.
+- Passwords can be changed without rewriting the backup, and the whole backup can be re-encrypted.
+- Destinations hold a copy of the same file, say whether they are up to date, and never replace different history without asking.
+- Nothing is deleted to make room any more.
+- Your old ZIP and TAR.ZST backups are not touched and can still be restored. The first run makes a full `.bku`, so it needs room for one.
+- Older versions of BackItUp cannot read `.bku` files.
+
 ## 3.5.2
 
 - Fixed: making room on Google Drive could delete far more copies than needed. It now deletes only what is missing, once, and waits for the space to show.

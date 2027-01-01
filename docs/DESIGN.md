@@ -10,9 +10,10 @@ Each thing is set in exactly one place.
 | --- | --- |
 | Home | Is my data safe, "Back up now", the last few runs |
 | Files | Tabs: Included, Excluded, Size |
-| Backup | How a backup is made: Save to, Schedule, Archive, Protection, Advanced |
-| Destinations | Where copies go after a backup: Folder and Google Drive, each with the same options (copy automatically, versions to keep, when full) |
-| Tools | Tabs: Restore, Compress, Extract |
+| Backup | How a backup is made: Save to, Schedule, History, Protection, Advanced |
+| Destinations | Where copies go after a backup: Folder and Google Drive, each saying how its copy stands, with "Copy automatically" |
+| Restore | Backup, date (Days or Versions), files, where to |
+| Tools | Tabs: Compress (with its format and level), Extract |
 | History | Backups and uploads; a run opens to list its skipped files and says what was deleted to make room |
 | Settings | The app itself: Appearance, General, Updates, Data |
 

@@ -1,6 +1,6 @@
-# New backup format: proposed behaviour
+# The `.bku` backup format
 
-Status: **agreed; being built on the `incremental` branch.**
+Status: **built on the `incremental` branch, not released.** Section 16 lists what differs from the plan below.
 
 Decided: one file per plan, keep history by days, zstd compression, unchanged files judged by size and modified time.
 
@@ -424,3 +424,13 @@ Not protected: someone who can delete files on this PC and in every destination.
 - **Damaged input:** thousands of randomly altered files must never crash, write outside the chosen folder, or report success for wrong data.
 - **Random histories:** add, change, move and delete files for hundreds of runs, and compare each restore with a saved copy.
 - **Real world:** your own data, a real Google Drive, a USB drive pulled mid-run, a full disk.
+
+## 16. Not built yet, or built differently
+
+- **Getting a copy back from Google Drive** inside the app. Download the `.bku` in the browser and open it. The "different history" warning therefore offers only "Replace it".
+- A folder on a FAT32 drive is not warned about in advance; the copy fails if the file passes 4 GB.
+- Restore offers "keep" or "replace" for existing files, not "keep both".
+- A destination says up to date or behind, without the last copy time or space used.
+- Home shows no separate warning cards for damage, no room or different history; they appear on the run, the Backup page and the destination.
+- Changing the password does not ask for the current one, which this PC already stores.
+- "Delete from all dates" is on the Restore page, for any ticked item.
