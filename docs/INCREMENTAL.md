@@ -425,9 +425,9 @@ Not protected: someone who can delete files on this PC and in every destination.
 - **Random histories:** add, change, move and delete files for hundreds of runs, and compare each restore with a saved copy.
 - **Real world:** your own data, a real Google Drive, a USB drive pulled mid-run, a full disk.
 
-## 16. Not built yet, or built differently
+## 16. Not built, or built differently
 
-- **Getting a copy back from Google Drive** inside the app. Download the `.bku` in the browser and open it. The "different history" warning therefore offers only "Replace it".
+- Getting a copy back from Google Drive inside the app is not planned. Download the `.bku` in the browser and open it. The "different history" warning therefore offers only "Replace it".
 - A folder on a FAT32 drive is not warned about in advance; the copy fails if the file passes 4 GB.
 - Restore offers "keep" or "replace" for existing files, not "keep both".
 - A destination says up to date or behind, without the last copy time or space used.

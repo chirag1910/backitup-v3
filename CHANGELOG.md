@@ -11,6 +11,8 @@
 - Nothing is deleted to make room any more.
 - Your old ZIP and TAR.ZST backups are not touched and can still be restored. The first run makes a full `.bku`, so it needs room for one.
 - Older versions of BackItUp cannot read `.bku` files.
+- One password is shared by all plans; changing it changes every plan's backup.
+- Fixed: a copy cut off by closing the app stayed "running" in History.
 
 ## 3.5.2
 
