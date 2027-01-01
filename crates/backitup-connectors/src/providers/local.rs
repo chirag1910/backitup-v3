@@ -1,6 +1,4 @@
-use crate::providers::util::{
-    atomic_replace, copies_to_remove, expired_versions, validate_remote_name,
-};
+use crate::providers::util::{atomic_replace, validate_remote_name};
 use crate::types::{
     AuthEvent, CancelFlag, Connector, ConnectorDescriptor, ConnectorIcon, ConnectorStatus,
     TransferProgress, UploadReceipt, UploadRequest,
@@ -129,57 +127,6 @@ impl Connector for LocalFolderConnector {
 
     fn test(&self, settings: &serde_json::Value) -> Result<String, ConnectorError> {
         Self::run_test(settings)
-    }
-
-    fn prune(
-        &self,
-        settings: &serde_json::Value,
-        base: &str,
-        current: &str,
-        keep: u32,
-    ) -> Result<(), ConnectorError> {
-        let folder = normalized_destination(&parse_settings(settings)?)?;
-        let mut files = Vec::new();
-        for entry in fs::read_dir(folder)? {
-            let entry = entry?;
-            if entry.file_type()?.is_file() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                files.push((name, entry.path()));
-            }
-        }
-        for path in expired_versions(files, base, current, keep) {
-            fs::remove_file(path)?;
-        }
-        Ok(())
-    }
-
-    fn make_room(
-        &self,
-        settings: &serde_json::Value,
-        base: &str,
-        current: &str,
-        needed: u64,
-        free: Option<i64>,
-        removed: &mut dyn FnMut(&str),
-    ) -> Result<bool, ConnectorError> {
-        let folder = normalized_destination(&parse_settings(settings)?)?;
-        let mut files = Vec::new();
-        for entry in fs::read_dir(folder)? {
-            let entry = entry?;
-            let metadata = entry.metadata()?;
-            if metadata.is_file() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                files.push((name, metadata.len(), entry.path()));
-            }
-        }
-        let Some(picked) = copies_to_remove(files, base, current, needed, free) else {
-            return Ok(false);
-        };
-        for (name, path) in picked {
-            fs::remove_file(path)?;
-            removed(&name);
-        }
-        Ok(true)
     }
 
     fn upload(
@@ -331,6 +278,7 @@ mod tests {
             source: source.to_path_buf(),
             remote_name: remote.into(),
             settings,
+            replaces: None,
         }
     }
 

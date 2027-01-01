@@ -115,10 +115,8 @@ fn cli_is_a_complete_backup_control_surface() {
             &output.to_string_lossy(),
             "--name",
             "CLI Backup",
-            "--format",
-            "tar-zst",
-            "--compression",
-            "fast",
+            "--keep-days",
+            "7",
             "--preload",
             "true",
             "--preload-gb",
@@ -129,8 +127,6 @@ fn cli_is_a_complete_backup_control_surface() {
             "true",
             "--upload-connector",
             "local-folder",
-            "--remote-name",
-            "CLI Cloud",
             "--backup-time",
             "03:15",
             "--backup-success-hook",
@@ -144,10 +140,9 @@ fn cli_is_a_complete_backup_control_surface() {
     assert_eq!(config["backup"]["archive_name"], "CLI Backup");
     assert_eq!(config["backup"]["allow_file_preload"], true);
     assert_eq!(config["backup"]["preload_cache_gb"], 0.25);
-    assert_eq!(config["backup"]["compression"], "fast");
+    assert_eq!(config["backup"]["keep_days"], 7);
     assert_eq!(config["schedule"]["time_minutes"], 195);
     assert_eq!(config["upload"]["connector_ids"][0], "local-folder");
-    assert_eq!(config["upload"]["remote_name"], "CLI Cloud");
 
     let connected = run_json(&data_args(
         root,
@@ -167,52 +162,38 @@ fn cli_is_a_complete_backup_control_surface() {
     let backup = run_json(&data_args(root, &["backup"]));
     assert_eq!(backup["status"], "success");
     assert_eq!(backup["outcome"]["backed_up_files"], 2);
-    assert_eq!(backup["outcome"]["preload"]["hit_files"], 2);
     assert_eq!(backup["transfers"][0]["status"], "success");
     assert!(backup["upload_error"].is_null());
-    let archive = dated(&output, "CLI Backup", "tar.zst");
+    let archive = output.join("CLI Backup.bku");
     assert!(archive.is_file());
-    assert!(dated(&cloud, "CLI Cloud", "tar.zst").is_file());
-    assert_eq!(backup["outcome"]["format"], "TarZst");
+    assert!(cloud.join("CLI Backup.bku").is_file());
 
-    // One-off overrides are not persisted and do not auto-upload.
+    // A separate file is not persisted and does not auto-upload.
     let override_backup = run_json(&data_args(
         root,
         &[
             "backup",
-            "--format",
-            "zip",
-            "--compression",
-            "high",
             "--preload-gb",
             "0.5",
             "--output-dir",
             &override_output.to_string_lossy(),
             "--name",
             "Override",
-            "--no-upload",
         ],
     ));
     assert_eq!(override_backup["status"], "success");
-    assert_eq!(override_backup["outcome"]["format"], "Zip");
     assert!(override_backup["transfers"][0].is_null());
-    let override_archive = dated(&override_output, "Override", "zip");
-    assert!(override_archive.is_file());
+    assert!(override_output.join("Override.bku").is_file());
     let unchanged = run_json(&data_args(root, &["settings", "show"]));
-    assert_eq!(unchanged["backup"]["format"], "tar-zst");
     assert_eq!(unchanged["backup"]["preload_cache_gb"], 0.25);
     assert_eq!(unchanged["upload"]["auto_upload"], true);
 
-    let info = run_json(&data_args(
-        root,
-        &["inspect", &override_archive.to_string_lossy()],
-    ));
-    assert_eq!(info["format"], "ZIP");
-    assert_eq!(info["files"], 2);
+    let points = run_json(&data_args(root, &["points"]));
+    assert_eq!(points.as_array().unwrap().len(), 1);
+    assert_eq!(points[0]["files"], 2);
     let verified = run_json(&data_args(root, &["verify", &archive.to_string_lossy()]));
     assert_eq!(verified["valid"], true);
-    assert_eq!(verified["files"], 2);
-    assert!(verified["warnings"].as_array().unwrap().is_empty());
+    assert_eq!(verified["points"], 1);
     let extracted = run_json(&data_args(
         root,
         &[
@@ -221,7 +202,7 @@ fn cli_is_a_complete_backup_control_surface() {
             &restore.to_string_lossy(),
         ],
     ));
-    assert_eq!(extracted["files_extracted"], 2);
+    assert_eq!(extracted["restored"], 2);
     assert!(restore.join("Source").join("hello.txt").is_file());
     // Existing files are preserved unless --overwrite is passed.
     fs::write(restore.join("Source").join("hello.txt"), b"local change").unwrap();
@@ -238,6 +219,37 @@ fn cli_is_a_complete_backup_control_surface() {
         fs::read(restore.join("Source").join("hello.txt")).unwrap(),
         b"local change"
     );
+    // One file, by its path, as it was today.
+    let one = root.join("one");
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let only = run_json(&data_args(
+        root,
+        &[
+            "restore",
+            &archive.to_string_lossy(),
+            &one.to_string_lossy(),
+            "--path",
+            "Source/hello.txt",
+            "--date",
+            &today,
+        ],
+    ));
+    assert_eq!(only["restored"], 1);
+    assert_eq!(
+        fs::read(one.join("Source").join("hello.txt")).unwrap(),
+        b"Hello from the CLI"
+    );
+    let err = expect_failure(&data_args(
+        root,
+        &[
+            "restore",
+            &archive.to_string_lossy(),
+            &one.to_string_lossy(),
+            "--date",
+            "2001-01-01",
+        ],
+    ));
+    assert!(err.contains("nothing from that date"), "{err}");
     let overwritten = run_json(&data_args(
         root,
         &[
@@ -247,7 +259,7 @@ fn cli_is_a_complete_backup_control_surface() {
             "--overwrite",
         ],
     ));
-    assert_eq!(overwritten["files_extracted"], 2);
+    assert_eq!(overwritten["restored"], 2);
     assert_eq!(
         fs::read(restore.join("Source").join("hello.txt")).unwrap(),
         b"Hello from the CLI"
@@ -292,15 +304,12 @@ fn cli_is_a_complete_backup_control_surface() {
     assert_eq!(shown["record"]["kind"], "local-folder");
     let tested = run_json(&data_args(root, &["connectors", "test", "local-folder"]));
     assert_eq!(tested["ok"], true);
-    // Manual upload of the latest archive (the override .zip) uses an honest .zip extension.
+    // Copying by hand sends the plan's backup file.
+    fs::remove_file(cloud.join("CLI Backup.bku")).unwrap();
     let manual = run_json(&data_args(root, &["upload", "--connector", "local-folder"]));
     assert_eq!(manual["status"], "success");
-    let name = manual["transfer"]["remote_name"].as_str().unwrap();
-    assert!(
-        name.starts_with("CLI Cloud 20") && name.ends_with(".zip"),
-        "{name}"
-    );
-    assert!(cloud.join(name).is_file());
+    assert_eq!(manual["transfer"]["remote_name"], "CLI Backup.bku");
+    assert!(cloud.join("CLI Backup.bku").is_file());
     // Disabled connectors reject uploads.
     let disabled = run_json(&data_args(root, &["connectors", "disable", "local-folder"]));
     assert_eq!(disabled["enabled"], false);
@@ -321,8 +330,6 @@ fn cli_is_a_complete_backup_control_surface() {
         &["settings", "import", &export_file.to_string_lossy()],
     ));
     assert_eq!(imported["backup"]["archive_name"], "CLI Backup");
-    let show = run_json(&data_args(root, &["settings", "show"]));
-    assert_eq!(show["upload"]["remote_name"], "CLI Cloud");
     // Theme and hook-only edits preserve other values.
     let changed = run_json(&data_args(
         root,
@@ -500,10 +507,6 @@ fn cli_reports_errors_and_human_output() {
         &root.join("out").to_string_lossy(),
         "--name",
         "Human Backup",
-        "--compression",
-        "normal",
-        "--format",
-        "zip",
         "--preload",
         "true",
     ]);
@@ -519,20 +522,20 @@ fn cli_reports_errors_and_human_output() {
     );
     let stdout = String::from_utf8_lossy(&backup.stdout);
     assert!(stdout.contains("Backup completed successfully"));
-    assert!(stdout.contains("Archive size"));
-    let archive = dated(&root.join("out"), "Human Backup", "zip");
+    assert!(stdout.contains("Backup file"));
+    let archive = root.join("out").join("Human Backup.bku");
     let verify = human(&["verify", &archive.to_string_lossy()]);
     assert!(verify.status.success());
-    assert!(String::from_utf8_lossy(&verify.stdout).contains("Archive verified successfully"));
+    assert!(String::from_utf8_lossy(&verify.stdout).contains("Backup checked"));
     let inspect = human(&["inspect", &archive.to_string_lossy()]);
-    assert!(String::from_utf8_lossy(&inspect.stdout).contains("Archive:"));
+    assert!(String::from_utf8_lossy(&inspect.stdout).contains("DATE"));
     let restore = human(&[
         "restore",
         &archive.to_string_lossy(),
         &root.join("restore-human").to_string_lossy(),
     ]);
     assert!(restore.status.success());
-    assert!(String::from_utf8_lossy(&restore.stdout).contains("Restore completed"));
+    assert!(String::from_utf8_lossy(&restore.stdout).contains("Restored 1 files"));
     let history = human(&["history", "--filter", "all"]);
     assert!(String::from_utf8_lossy(&history.stdout)
         .to_lowercase()
@@ -598,20 +601,4 @@ fn settings_import_can_be_json_without_pretty_output_and_bad_schedule_is_rejecte
     assert_eq!(imported["backup"]["archive_name"], "Imported");
     let shown = run_json(&data_args(root, &["settings", "show"]));
     assert_eq!(shown["backup"]["archive_name"], "Imported");
-}
-
-/// The newest "`stem` date-time.`ext`" file in `dir`.
-fn dated(dir: &std::path::Path, stem: &str, ext: &str) -> std::path::PathBuf {
-    let mut found: Vec<_> = std::fs::read_dir(dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| {
-            let name = path.file_name().unwrap().to_string_lossy();
-            name.starts_with(&format!("{stem} 20")) && name.ends_with(&format!(".{ext}"))
-        })
-        .collect();
-    found.sort();
-    found
-        .pop()
-        .unwrap_or_else(|| dir.join(format!("{stem} (missing).{ext}")))
 }

@@ -5,6 +5,7 @@
 
 mod archive_io;
 pub mod error;
+mod incremental;
 pub mod maintenance;
 mod run_lock;
 pub mod schedule;
@@ -41,10 +42,14 @@ pub fn with_archive_suffix(
     text.push(suffix);
     text.into()
 }
+pub use backitup_engine::bku::{
+    Archive, CheckReport, ItemInfo, Point, Restore, RestoreOptions, RestoreReport,
+};
 pub use backitup_engine::{preview_exclusion, tidy_exclusion, ExclusionPreview};
 pub use backitup_engine::{SizeFolder, SizeItem, SizeReport};
 pub use backitup_store::Plan;
 pub use error::{Result, ServiceError};
+pub use incremental::{preload_bytes, CopyState};
 
 /// The plan that was there before there could be several. A scheduled task
 /// that names no plan means this one.
@@ -109,20 +114,17 @@ use backitup_connectors::{
     AuthEvent, CancelFlag, ConnectorError, ConnectorRegistry, ConnectorStatus, KeyringVault,
     MemoryVault, SecretVault, TransferProgress, UploadReceipt, UploadRequest,
 };
-use backitup_core::{
-    AppConfig, DiskFullPolicy, HookConfig, TimestampMs, DATABASE_FILE, DEFAULT_ARCHIVE_NAME,
-};
+use backitup_core::{AppConfig, HookConfig, TimestampMs, DATABASE_FILE, DEFAULT_ARCHIVE_NAME};
 use backitup_engine::{
-    extract_archive as engine_extract, inspect_archive as engine_inspect,
+    bku, extract_archive as engine_extract, inspect_archive as engine_inspect,
     run_backup as engine_run_backup, verify_archive as engine_verify, ArchiveInfo, BackupOutcome,
     BackupPhase, BackupPlan, BackupProgress, EngineError, ExtractOutcome, ExtractProgress,
-    JobControl, PreloadConfig, VerifyProgress, VerifyReport,
+    JobControl, PreloadStats, VerifyProgress, VerifyReport,
 };
 use backitup_store::{
-    BackupRun, ConnectorRecord, FinishBackup, FinishTransfer, Freed, HistoryFilter, RunStatus,
+    BackupRun, ConnectorRecord, FinishBackup, FinishTransfer, HistoryFilter, RunStatus,
     SkippedPath, Store, TransferRecord,
 };
-use chrono::{DateTime, Local};
 use serde::Serialize;
 use std::collections::HashSet;
 use std::fs;
@@ -437,6 +439,11 @@ impl AppService {
     }
 
     pub fn save_config(&self, config: &AppConfig) -> Result<()> {
+        // Invalid settings are refused by the store before anything moves.
+        if config.validate().is_ok() {
+            let old = self.load_config()?.backup_path();
+            self.move_backup_file(&old, &config.backup_path())?;
+        }
         Ok(self.store()?.save_config(config)?)
     }
 
@@ -455,7 +462,13 @@ impl AppService {
                 "archive password cannot be empty".into(),
             ));
         }
+        let previous = self.vault.get(ARCHIVE_PASSWORD_KEY)?;
         self.vault.set(ARCHIVE_PASSWORD_KEY, password)?;
+        if let Some(previous) = previous.filter(|old| !old.is_empty() && old != password) {
+            self.vault
+                .set(incremental::PREVIOUS_PASSWORD_KEY, &previous)?;
+            self.change_file_passwords(&previous, password)?;
+        }
         Ok(())
     }
 
@@ -683,7 +696,7 @@ impl AppService {
                 .map(PathBuf::from)
                 .collect(),
             exclusions: store.list_exclusions()?,
-            output_path: next_snapshot_path(&config, &Local::now()),
+            output_path: config.backup_path(),
             format: config.backup.format,
             compression: config.backup.compression,
             skip_files_on_error: true,
@@ -732,17 +745,8 @@ impl AppService {
         } else {
             None
         };
-        let archive_path = next_snapshot_path(config, &Local::now());
-        let snapshot_candidates = if config.backup.on_disk_full == DiskFullPolicy::DeleteOldest {
-            spare_for_room(&store, config, &archive_path)?
-        } else {
-            Vec::new()
-        };
-        let run_id = store.begin_backup(
-            TimestampMs::now().0,
-            &config.archive_extension(),
-            &archive_path,
-        )?;
+        let archive_path = config.backup_path();
+        let run_id = store.begin_backup(TimestampMs::now().0, bku::EXTENSION, &archive_path)?;
         let plan = BackupPlan {
             sources: sources.into_iter().map(PathBuf::from).collect(),
             exclusions,
@@ -751,40 +755,25 @@ impl AppService {
             compression: config.backup.compression,
             skip_files_on_error: config.backup.skip_files_on_error,
             respect_gitignore: config.backup.respect_gitignore,
-            preload: config
-                .backup
-                .allow_file_preload
-                .then(|| PreloadConfig::from_gb(config.backup.preload_cache_gb)),
+            preload: incremental::preload(config),
         };
         remove_stale_partials(&config.backup.save_location, &config.backup.archive_name);
         let started = Instant::now();
         let mut warnings = Vec::new();
-        let result = run_archive_with_policy(
+        let result = self.write_backup(
             config,
             &plan,
-            &archive_path,
             encryption_password.as_deref(),
-            &snapshot_candidates,
             &control,
             events,
             &mut warnings,
         );
-        // Those that were there and are gone now made room for this one.
-        for gone in snapshot_candidates.iter().filter(|path| !path.exists()) {
-            if let Some(name) = gone.file_name() {
-                if let Err(err) = store.note_freed(Freed::Backup, run_id, &name.to_string_lossy()) {
-                    self.log_error("backup", &err.to_string());
-                }
-            }
-        }
         let mut hook_errors = Vec::new();
         let mut outcome_opt = None;
         let status;
         let mut error = None;
         let finish = match result {
-            Ok(mut outcome) => {
-                // Include encryption time and any disk-full retry in the
-                // duration reported to history/UI.
+            Ok((mut outcome, changed)) => {
                 outcome.duration = started.elapsed();
                 status = RunStatus::Success;
                 let skipped = outcome
@@ -802,7 +791,8 @@ impl AppService {
                     backed_up_files: outcome.backed_up_files,
                     bytes_total: outcome.bytes_total,
                     bytes_processed: outcome.bytes_processed,
-                    archive_bytes: outcome.archive_bytes,
+                    // Zero marks a run that found nothing to add.
+                    archive_bytes: if changed { outcome.archive_bytes } else { 0 },
                     duration_ms: outcome.duration.as_millis() as u64,
                     error: None,
                     skipped,
@@ -813,7 +803,7 @@ impl AppService {
                 finish
             }
             Err(err) => {
-                status = if err.is_cancelled() {
+                status = if matches!(&err, ServiceError::Engine(err) if err.is_cancelled()) {
                     RunStatus::Cancelled
                 } else {
                     RunStatus::Failed
@@ -834,16 +824,6 @@ impl AppService {
                 "backup",
                 finish.error.as_deref().unwrap_or("The backup failed."),
             );
-        }
-        if status == RunStatus::Success {
-            let current = outcome_opt
-                .as_ref()
-                .map(|outcome| outcome.archive_path.as_path());
-            if let Err(err) = prune_snapshots(&store, config, current, events, &mut warnings) {
-                let message = format!("Could not apply snapshot retention: {err}");
-                let _ = events.send(JobEvent::Info(message.clone()));
-                warnings.push(message);
-            }
         }
         let hook = if status == RunStatus::Success {
             &config.backup.on_success
@@ -894,6 +874,10 @@ impl AppService {
                     }
                     _ => String::new(),
                 };
+                // Nothing new to send to a destination that has it all.
+                if self.already_copied(connector_id, &config.backup_path())? {
+                    continue;
+                }
                 match self.run_upload_internal(
                     connector_id.clone(),
                     Some(run_id),
@@ -935,6 +919,53 @@ impl AppService {
             warnings,
             outcome: outcome_opt,
         })
+    }
+
+    /// Add to the plan's backup file, then tidy it. Returns what happened and
+    /// whether there is a new restore point.
+    fn write_backup(
+        &self,
+        config: &AppConfig,
+        plan: &BackupPlan,
+        password: Option<&str>,
+        control: &Arc<JobControl>,
+        events: &Sender<JobEvent>,
+        warnings: &mut Vec<String>,
+    ) -> Result<(BackupOutcome, bool)> {
+        warnings.extend(self.prepare_backup_file(config, password, control)?);
+        let request = bku::BackupRequest {
+            keep_days: config.backup.keep_days,
+            now_ms: TimestampMs::now().0,
+            password,
+            log_n: bku::KDF_LOG_N,
+        };
+        let outcome = bku::backup(plan, &request, control, &mut |progress| {
+            let _ = events.send(JobEvent::Backup(progress));
+        })?;
+        self.remember(&plan.output_path)?;
+        warnings.extend(outcome.warnings);
+        let mut file_bytes = outcome.file_bytes;
+        if outcome.point.is_some() {
+            warnings.extend(self.tidy(&plan.output_path, password, control));
+            file_bytes = fs::metadata(&plan.output_path)?.len();
+        }
+        let changed = outcome.point.is_some();
+        Ok((
+            BackupOutcome {
+                archive_path: plan.output_path.clone(),
+                format: plan.format,
+                total_files: outcome.total_files,
+                backed_up_files: outcome.read_files,
+                total_directories: outcome.total_directories,
+                bytes_total: outcome.total_bytes,
+                bytes_processed: outcome.read_bytes,
+                archive_bytes: file_bytes,
+                duration: Duration::ZERO,
+                skipped: outcome.skipped,
+                preload: PreloadStats::default(),
+            },
+            changed,
+        ))
     }
 
     /// Create a one-off archive from arbitrary files/folders for the
@@ -1008,29 +1039,19 @@ impl AppService {
                 )
             })?;
         let store = self.store()?;
-        let mut source = None;
-        let mut backup_run_id = None;
-        // The history is shared, and only this plan's files are its to copy.
+        let source = config.backup_path();
+        if !source.is_file() {
+            return Err(ServiceError::NotFound(
+                "There is no backup yet. Run a backup first.".into(),
+            ));
+        }
+        // The history is shared between plans.
         let plan = store.plan();
-        let runs = store.list_backups(2000, HistoryFilter::Success)?;
-        for run in runs.into_iter().filter(|run| run.plan_id == plan) {
-            if let Some(path) = run.archive_path.as_deref() {
-                let path = PathBuf::from(path);
-                if path.is_file() {
-                    source = Some(path);
-                    backup_run_id = Some(run.id);
-                    break;
-                }
-            }
-        }
-        if source.is_none() {
-            source = latest_local_archive(&config);
-        }
-        let source = source.ok_or_else(|| {
-            ServiceError::NotFound(
-                "No completed backup archive was found. Run a backup first.".into(),
-            )
-        })?;
+        let backup_run_id = store
+            .list_backups(2000, HistoryFilter::Success)?
+            .into_iter()
+            .find(|run| run.plan_id == plan)
+            .map(|run| run.id);
         self.run_upload_internal(
             connector_id,
             backup_run_id,
@@ -1098,10 +1119,11 @@ impl AppService {
                 ));
             }
         }
-        let keep = config
-            .upload
-            .keep_for(&connector_id, config.backup.keep_snapshots);
-        let remote_name = remote_file_name_for_source(config, &source)?;
+        // A copy goes by the backup's own name.
+        let remote_name = file_name_of(&source);
+        let conflict =
+            self.copy_conflict(&connector_id, &record.settings, &source, &remote_name)?;
+        let last = self.last_copy(&connector_id, &record.settings)?;
         let transfer_id = store.begin_transfer(
             backup_run_id,
             &connector_id,
@@ -1121,67 +1143,26 @@ impl AppService {
             source: source.clone(),
             remote_name,
             settings: record.settings.clone(),
+            replaces: last.and_then(|copy| copy.remote_id),
         };
         let started = Instant::now();
-        let base = backitup_core::strip_archive_extensions(config.upload.remote_name.trim());
-        let policy = config
-            .upload
-            .full_policy(&connector_id, config.backup.on_disk_full);
-        // Deleting happens once. Until a copy gets through, don't delete again:
-        // the space may only be slow to show.
-        let blocked = policy == DiskFullPolicy::DeleteOldest
-            && deleted_without_success(&store.list_transfers(50)?, &connector_id);
-        let mut result = upload_making_room(
-            if blocked {
-                DiskFullPolicy::Fail
-            } else {
-                policy
+        let result = match conflict {
+            Some(message) => Err(ConnectorError::Config(message)),
+            None => connector.upload(&request, &cancel, Arc::clone(&progress)),
+        };
+        let result = result.map_err(|err| match err {
+            ConnectorError::Full { message, free } => ConnectorError::Full {
+                message: format!(
+                    "{message} Nothing was deleted to make room; the copy needs {} MB free.",
+                    metadata.len().div_ceil(1 << 20)
+                ),
+                free,
             },
-            || connector.upload(&request, &cancel, Arc::clone(&progress)),
-            |free| {
-                connector.make_room(
-                    &record.settings,
-                    &base,
-                    &request.remote_name,
-                    metadata.len(),
-                    free,
-                    &mut |name| {
-                        // The copy goes on even if the note can't be written.
-                        if let Err(err) = store.note_freed(Freed::Copy, transfer_id, name) {
-                            self.log_error("upload", &err.to_string());
-                        }
-                        let message = format!("Removed an old copy to make room: {name}");
-                        let _ = events.send(JobEvent::Info(message));
-                    },
-                )
-            },
-            |delay| {
-                let message = "Waiting for the freed space to show\u{2026}".to_string();
-                let _ = events.send(JobEvent::Info(message));
-                let until = Instant::now() + delay;
-                while Instant::now() < until {
-                    cancel.checkpoint()?;
-                    std::thread::sleep(Duration::from_millis(200));
-                }
-                cancel.checkpoint()
-            },
-        );
-        if blocked {
-            if let Err(ConnectorError::Full { message, .. }) = &mut result {
-                message.push_str(
-                    " Nothing was deleted: copies were already removed and none has got through since.",
-                );
-            }
-        }
+            other => other,
+        });
         let mut hook_errors = Vec::new();
-        // Also when one is kept, to clear what a higher number left behind.
-        if result.is_ok() {
-            if let Err(err) = connector.prune(&record.settings, &base, &request.remote_name, keep) {
-                let message = format!("Could not remove old copies: {err}");
-                let _ = events.send(JobEvent::Info(message.clone()));
-                self.log_error("upload", &message);
-                hook_errors.push(message);
-            }
+        if let Ok(receipt) = &result {
+            self.note_copy(&connector_id, &record.settings, &source, receipt)?;
         }
         let (run_status, error, receipt) = match result {
             Ok(receipt) => (RunStatus::Success, None, Some(receipt)),
@@ -1370,6 +1351,13 @@ impl AppService {
     }
 }
 
+/// The last part of a path, as text.
+pub(crate) fn file_name_of(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
 fn descriptor_is_folder(id: &str) -> bool {
     id == "local-folder"
 }
@@ -1399,138 +1387,6 @@ fn reject_save_folder(config: &AppConfig, folder: &Path) -> Result<()> {
         ));
     }
     Ok(())
-}
-
-fn next_snapshot_path(config: &AppConfig, now: &DateTime<Local>) -> PathBuf {
-    let stem = config.archive_stem();
-    let extension = config.archive_extension();
-    let stamp = now.format("%Y%m%d-%H%M%S");
-    let mut suffix = 1u32;
-    loop {
-        let candidate = if suffix == 1 {
-            config
-                .backup
-                .save_location
-                .join(format!("{stem} {stamp}.{extension}"))
-        } else {
-            config
-                .backup
-                .save_location
-                .join(format!("{stem} {stamp}-{suffix}.{extension}"))
-        };
-        if !candidate.exists() {
-            return candidate;
-        }
-        suffix = suffix.saturating_add(1);
-    }
-}
-
-fn path_key(path: &Path) -> String {
-    path.to_string_lossy().to_ascii_lowercase()
-}
-
-/// True for a timestamped snapshot produced by this app for the same archive
-/// base in the currently configured save folder. We never treat arbitrary
-/// third-party `.zip` files as ours to delete.
-fn is_managed_snapshot(config: &AppConfig, path: &Path) -> bool {
-    if path.parent() != Some(config.backup.save_location.as_path()) {
-        return false;
-    }
-    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-        return false;
-    };
-    // The undated name is what older versions wrote when one backup was kept.
-    backitup_core::version_stamp(name, &config.archive_stem()).is_some()
-        || config
-            .archive_path()
-            .file_name()
-            .and_then(|fixed| fixed.to_str())
-            .is_some_and(|fixed| fixed.eq_ignore_ascii_case(name))
-}
-
-/// Existing managed snapshots for the current archive base, oldest first.
-/// `exclude` prevents deletion of the file currently being produced/kept.
-fn snapshot_history_oldest_first(
-    store: &Store,
-    config: &AppConfig,
-    exclude: Option<&Path>,
-) -> Result<Vec<PathBuf>> {
-    let excluded = exclude.map(path_key);
-    let mut seen = HashSet::new();
-    let mut snapshots = Vec::new();
-    for path in store.archive_paths()? {
-        if !path.is_file() || !is_managed_snapshot(config, &path) {
-            continue;
-        }
-        let key = path_key(&path);
-        if excluded.as_deref() == Some(key.as_str()) || !seen.insert(key) {
-            continue;
-        }
-        snapshots.push(path);
-    }
-    snapshots.reverse();
-    Ok(snapshots)
-}
-
-/// Backups that may be deleted when the drive is full, oldest first. The newest
-/// one stays: if other files fill the drive, it must not end up with none.
-fn spare_for_room(store: &Store, config: &AppConfig, current: &Path) -> Result<Vec<PathBuf>> {
-    let mut snapshots = snapshot_history_oldest_first(store, config, Some(current))?;
-    snapshots.pop();
-    Ok(snapshots)
-}
-
-fn emit_info(events: &Sender<JobEvent>, message: String) {
-    let _ = events.send(JobEvent::Info(message));
-}
-
-fn prune_snapshots(
-    store: &Store,
-    config: &AppConfig,
-    current: Option<&Path>,
-    events: &Sender<JobEvent>,
-    warnings: &mut Vec<String>,
-) -> Result<()> {
-    let keep_older =
-        (config.backup.keep_snapshots as usize).saturating_sub(usize::from(current.is_some()));
-    let mut snapshots = snapshot_history_oldest_first(store, config, current)?;
-    while snapshots.len() > keep_older {
-        let oldest = snapshots.remove(0);
-        match fs::remove_file(&oldest) {
-            Ok(()) => emit_info(
-                events,
-                format!("Retention removed old snapshot: {}", oldest.display()),
-            ),
-            Err(err) => {
-                let message = format!("Could not remove old snapshot {}: {err}", oldest.display());
-                emit_info(events, message.clone());
-                warnings.push(message);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// The newest backup file in the save folder.
-pub fn latest_local_archive(config: &AppConfig) -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    let fixed = config.archive_path();
-    if fixed.is_file() {
-        candidates.push(fixed);
-    }
-    if let Ok(entries) = fs::read_dir(&config.backup.save_location) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() && is_managed_snapshot(config, &path) {
-                candidates.push(path);
-            }
-        }
-    }
-    candidates.into_iter().max_by_key(|path| {
-        fs::metadata(path)
-            .and_then(|metadata| metadata.modified())
-            .ok()
-    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1573,7 +1429,6 @@ fn run_archive_once(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 /// Delete half-written backups left by a job that was killed. Only old ones:
 /// a recent one may belong to a backup that is running right now.
 fn remove_stale_partials(folder: &Path, archive_name: &str) {
@@ -1585,7 +1440,7 @@ fn remove_stale_partials(folder: &Path, archive_name: &str) {
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         let ours = name.starts_with(&prefix)
-            && [".zip", ".zst", ".age"]
+            && [".bku", ".zip", ".zst", ".age"]
                 .iter()
                 .any(|end| name.ends_with(end));
         let old = entry
@@ -1596,116 +1451,6 @@ fn remove_stale_partials(folder: &Path, archive_name: &str) {
             .is_some_and(|age| age > STALE);
         if ours && old {
             let _ = std::fs::remove_file(entry.path());
-        }
-    }
-}
-
-fn run_archive_with_policy(
-    config: &AppConfig,
-    plan: &BackupPlan,
-    target: &Path,
-    password: Option<&str>,
-    candidates: &[PathBuf],
-    control: &Arc<JobControl>,
-    events: &Sender<JobEvent>,
-    warnings: &mut Vec<String>,
-) -> std::result::Result<BackupOutcome, EngineError> {
-    let mut candidates: std::collections::VecDeque<PathBuf> = candidates.iter().cloned().collect();
-    run_with_disk_full_policy(
-        config.backup.on_disk_full,
-        &mut candidates,
-        || run_archive_once(plan, target, password, control, events),
-        events,
-        warnings,
-    )
-}
-
-/// How long to wait, in turn, for freed space to show.
-const ROOM_WAITS: [u64; 4] = [5, 15, 30, 60];
-
-/// Whether copies were deleted for room at `connector` and none has got through
-/// since. `transfers` is newest first.
-fn deleted_without_success(transfers: &[TransferRecord], connector: &str) -> bool {
-    transfers
-        .iter()
-        .filter(|one| one.connector_id == connector)
-        .take_while(|one| one.status != RunStatus::Success)
-        .any(|one| !one.freed.is_empty())
-}
-
-/// Copy, and where the destination is full and `policy` allows, make room once
-/// and try again, waiting between tries. Nothing is deleted a second time: a
-/// service can take a while to count freed space, and reads as still full.
-fn upload_making_room<T>(
-    policy: DiskFullPolicy,
-    mut upload: impl FnMut() -> std::result::Result<T, ConnectorError>,
-    make_room: impl FnOnce(Option<i64>) -> std::result::Result<bool, ConnectorError>,
-    mut wait: impl FnMut(Duration) -> std::result::Result<(), ConnectorError>,
-) -> std::result::Result<T, ConnectorError> {
-    let (message, free) = match upload() {
-        Err(ConnectorError::Full { message, free }) if policy == DiskFullPolicy::DeleteOldest => {
-            (message, free)
-        }
-        other => return other,
-    };
-    let why = match make_room(free) {
-        Ok(true) => {
-            for seconds in ROOM_WAITS {
-                wait(Duration::from_secs(seconds))?;
-                match upload() {
-                    Err(ConnectorError::Full { .. }) => {}
-                    other => return other,
-                }
-            }
-            "It still reads as full. Freed space can take a while to show, so try again later."
-                .to_string()
-        }
-        Ok(false) => "Deleting old copies wouldn't make enough room.".to_string(),
-        Err(err) => format!("An old copy couldn't be deleted: {err}"),
-    };
-    let message = format!("{message} {why}");
-    Err(ConnectorError::Full { message, free })
-}
-
-/// Retry an archive-producing attempt after a storage-full error by deleting
-/// the oldest managed snapshot one at a time. The retry loop is generic over
-/// the attempt so its policy can be tested deterministically without filling
-/// a real disk.
-fn run_with_disk_full_policy<T>(
-    policy: DiskFullPolicy,
-    candidates: &mut std::collections::VecDeque<PathBuf>,
-    mut attempt: impl FnMut() -> std::result::Result<T, EngineError>,
-    events: &Sender<JobEvent>,
-    warnings: &mut Vec<String>,
-) -> std::result::Result<T, EngineError> {
-    loop {
-        match attempt() {
-            Ok(outcome) => return Ok(outcome),
-            Err(err) if err.is_storage_full() && policy == DiskFullPolicy::DeleteOldest => {
-                let Some(oldest) = candidates.pop_front() else {
-                    return Err(err);
-                };
-                match fs::remove_file(&oldest) {
-                    Ok(()) => {
-                        let message = format!(
-                            "Storage full; removed the oldest snapshot {} and retrying.",
-                            oldest.display()
-                        );
-                        emit_info(events, message.clone());
-                        warnings.push(message);
-                    }
-                    Err(remove_error) => {
-                        let message = format!(
-                            "Storage full, and the oldest snapshot {} could not be removed: {remove_error}",
-                            oldest.display()
-                        );
-                        emit_info(events, message.clone());
-                        warnings.push(message);
-                        return Err(err);
-                    }
-                }
-            }
-            Err(err) => return Err(err),
         }
     }
 }
@@ -1773,6 +1518,11 @@ fn adopt_earlier_data(earlier: &Path, data_dir: &Path) {
     let _ = std::fs::remove_file(&part);
 }
 
+/// Default archive name re-exported for front ends that build config drafts.
+pub fn default_archive_name() -> &'static str {
+    DEFAULT_ARCHIVE_NAME
+}
+
 /// Resolve a user supplied source path, require that it exists, and strip the
 /// Windows verbatim prefix for clean display in SQLite and the UI.
 pub fn normalize_source_path(raw: &str) -> Result<String> {
@@ -1818,52 +1568,6 @@ pub fn windowless_exe(current: PathBuf) -> PathBuf {
     }
 }
 
-/// Choose the remote archive extension from the actual file being uploaded.
-/// Automatic uploads use the configured format, while a one-off CLI override
-/// (for example `backup --format zip`) can leave a differently shaped latest
-/// archive; the remote copy must still have an honest extension.
-fn remote_file_name_for_source(config: &AppConfig, source: &Path) -> Result<String> {
-    config.validate()?;
-    let base = backitup_core::strip_archive_extensions(config.upload.remote_name.trim());
-    let file_name = source
-        .file_name()
-        .map(|name| name.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    let (inner, encrypted) = match file_name.strip_suffix(".age") {
-        Some(inner) => (inner, true),
-        None => (file_name.as_str(), false),
-    };
-    let extension = if inner.ends_with(".tar.zst") {
-        "tar.zst"
-    } else if inner.ends_with(".tar.zstd") {
-        "tar.zstd"
-    } else if inner.ends_with(".zip") {
-        "zip"
-    } else {
-        config.backup.format.extension()
-    };
-    // Kept versions need their own names, or each copy overwrites the last.
-    // Every copy is dated. A file without a date gets the time it was written.
-    let version = source
-        .file_name()
-        .and_then(|name| name.to_str())
-        .and_then(|name| backitup_core::version_stamp(name, &config.archive_stem()))
-        .or_else(|| {
-            let written = fs::metadata(source).ok()?.modified().ok()?;
-            let local: DateTime<Local> = written.into();
-            Some(local.format("%Y%m%d-%H%M%S").to_string())
-        });
-    let base = match version {
-        Some(stamp) => format!("{base} {stamp}"),
-        None => base,
-    };
-    Ok(if encrypted {
-        format!("{base}.{extension}.age")
-    } else {
-        format!("{base}.{extension}")
-    })
-}
-
 fn run_hook(hook: &HookConfig) -> std::result::Result<(), String> {
     if !hook.is_configured() {
         return Ok(());
@@ -1887,250 +1591,6 @@ fn run_hook(hook: &HookConfig) -> std::result::Result<(), String> {
         .spawn()
         .map(|_child| ())
         .map_err(|err| format!("could not start {program}: {err}"))
-}
-
-/// Default archive name re-exported for front ends that build config drafts.
-pub fn default_archive_name() -> &'static str {
-    DEFAULT_ARCHIVE_NAME
-}
-
-#[cfg(test)]
-mod retention_tests {
-    #[test]
-    fn a_destination_slow_to_free_space_is_cleared_only_once() {
-        use super::{upload_making_room, ConnectorError, DiskFullPolicy};
-        // `refused`: how many tries read as full before one gets through.
-        let run = |policy, refused: u32, enough: bool| {
-            let (mut tried, mut cleared, mut waited) = (0, 0, 0);
-            let result = upload_making_room(
-                policy,
-                || {
-                    tried += 1;
-                    if tried > refused {
-                        return Ok(());
-                    }
-                    Err(ConnectorError::Full {
-                        message: "Full.".into(),
-                        free: None,
-                    })
-                },
-                |_| {
-                    cleared += 1;
-                    Ok(enough)
-                },
-                |delay| {
-                    waited += delay.as_secs();
-                    Ok(())
-                },
-            );
-            (result.map_err(|err| err.to_string()), cleared, waited)
-        };
-        let delete = DiskFullPolicy::DeleteOldest;
-        assert_eq!(run(delete, 3, true), (Ok(()), 1, 50));
-        let (result, cleared, waited) = run(delete, 99, true);
-        assert_eq!((cleared, waited), (1, 110));
-        assert!(result.unwrap_err().contains("try again later"));
-        let (result, cleared, waited) = run(delete, 99, false);
-        assert_eq!((cleared, waited), (1, 0));
-        assert!(result.unwrap_err().contains("enough room"));
-        assert_eq!(
-            run(DiskFullPolicy::Fail, 1, true),
-            (Err("Full.".into()), 0, 0)
-        );
-    }
-
-    #[test]
-    fn nothing_more_is_deleted_until_a_copy_gets_through() {
-        let store = Store::open_in_memory().unwrap();
-        let copy = |status, freed: bool| {
-            let path = Path::new("a.zip");
-            let id = store
-                .begin_transfer(None, "google-drive", path, "a.zip", 1)
-                .unwrap();
-            if freed {
-                store.note_freed(Freed::Copy, id, "old.zip").unwrap();
-            }
-            let finish = FinishTransfer {
-                status,
-                ..Default::default()
-            };
-            store.finish_transfer(id, &finish).unwrap();
-        };
-        let blocked = || {
-            let all = store.list_transfers(50).unwrap();
-            deleted_without_success(&all, "google-drive")
-        };
-        copy(RunStatus::Failed, false);
-        assert!(!blocked());
-        copy(RunStatus::Failed, true);
-        copy(RunStatus::Failed, false);
-        assert!(blocked());
-        assert!(!deleted_without_success(
-            &store.list_transfers(50).unwrap(),
-            "local-folder"
-        ));
-        copy(RunStatus::Success, false);
-        assert!(!blocked());
-    }
-
-    use super::*;
-    use std::collections::VecDeque;
-
-    #[test]
-    fn making_room_on_the_drive_never_takes_the_newest_backup() {
-        let root = std::env::temp_dir().join(format!("backitup-spare-{}", std::process::id()));
-        fs::create_dir_all(&root).unwrap();
-        let store = Store::open_in_memory().unwrap();
-        let mut config = AppConfig::default();
-        config.backup.save_location = root.clone();
-        let names = ["20261201-090000", "20261202-090000", "20261203-090000"];
-        let paths = names.map(|stamp| {
-            let name = format!("{} {stamp}.zip", config.backup.archive_name);
-            let path = root.join(name);
-            fs::write(&path, b"x").unwrap();
-            path
-        });
-        for (at, path) in paths.iter().enumerate() {
-            let id = store.begin_backup(at as i64 + 1, "zip", path).unwrap();
-            let finish = FinishBackup {
-                status: RunStatus::Success,
-                ..Default::default()
-            };
-            store.finish_backup(id, &finish).unwrap();
-        }
-        let spare = spare_for_room(&store, &config, &root.join("next.zip")).unwrap();
-        assert_eq!(spare, paths[..2]);
-        fs::remove_dir_all(&root).unwrap();
-    }
-    use std::sync::mpsc;
-
-    #[test]
-    fn copies_are_named_after_their_backup() {
-        let mut config = AppConfig::default();
-        config.upload.remote_name = "Cloud".into();
-        let source = config
-            .backup
-            .save_location
-            .join(format!("{} 20261228-142910.zip", config.archive_stem()));
-        let name = |config: &AppConfig| remote_file_name_for_source(config, &source).unwrap();
-        config.backup.keep_snapshots = 3;
-        assert_eq!(name(&config), "Cloud 20261228-142910.zip");
-    }
-
-    fn storage_full() -> EngineError {
-        EngineError::Io(std::io::Error::new(
-            std::io::ErrorKind::StorageFull,
-            "simulated full disk",
-        ))
-    }
-
-    #[test]
-    fn delete_oldest_retries_only_after_a_real_storage_full_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let oldest = dir.path().join("oldest.zip");
-        let next = dir.path().join("next.zip");
-        fs::write(&oldest, b"oldest").unwrap();
-        fs::write(&next, b"next").unwrap();
-        let mut candidates = VecDeque::from([oldest.clone(), next.clone()]);
-        let (tx, rx) = mpsc::channel();
-        let mut warnings = Vec::new();
-        let mut attempts = 0;
-        let result = run_with_disk_full_policy(
-            DiskFullPolicy::DeleteOldest,
-            &mut candidates,
-            || {
-                attempts += 1;
-                if attempts == 1 {
-                    Err(storage_full())
-                } else {
-                    Ok("written")
-                }
-            },
-            &tx,
-            &mut warnings,
-        );
-        assert_eq!(result.unwrap(), "written");
-        assert_eq!(attempts, 2);
-        assert!(!oldest.exists());
-        assert!(next.exists());
-        assert_eq!(warnings.len(), 1);
-        assert!(matches!(rx.try_recv().unwrap(), JobEvent::Info(_)));
-    }
-
-    #[test]
-    fn fail_policy_never_deletes_and_an_empty_candidate_list_still_fails() {
-        for (policy, with_candidate) in [
-            (DiskFullPolicy::Fail, true),
-            (DiskFullPolicy::Fail, false),
-            (DiskFullPolicy::DeleteOldest, false),
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            let candidate = dir.path().join("old.zip");
-            fs::write(&candidate, b"old").unwrap();
-            let mut candidates = if with_candidate {
-                VecDeque::from([candidate.clone()])
-            } else {
-                VecDeque::new()
-            };
-            let (tx, _rx) = mpsc::channel();
-            let mut warnings = Vec::new();
-            let mut attempts = 0;
-            let result: std::result::Result<&str, EngineError> = run_with_disk_full_policy(
-                policy,
-                &mut candidates,
-                || {
-                    attempts += 1;
-                    Err(storage_full())
-                },
-                &tx,
-                &mut warnings,
-            );
-            assert!(result.is_err());
-            assert_eq!(attempts, 1);
-            assert!(candidate.exists());
-            assert!(warnings.is_empty());
-        }
-    }
-
-    #[test]
-    fn snapshot_name_matching_is_strict_and_format_independent() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut config = AppConfig::default();
-        config.backup.save_location = dir.path().to_path_buf();
-        config.backup.archive_name = "Nightly backup".into();
-        for name in [
-            "Nightly backup 20261227-170102.zip",
-            "Nightly backup 20261227-170102-2.tar.zst",
-            "Nightly backup 20261227-170102.zip.age",
-        ] {
-            assert!(
-                is_managed_snapshot(&config, &dir.path().join(name)),
-                "{name}"
-            );
-        }
-        // What older versions wrote when one backup was kept.
-        assert!(is_managed_snapshot(
-            &config,
-            &dir.path().join("Nightly backup.zip")
-        ));
-        for name in [
-            "Nightly backup notes.zip",
-            "Nightly backup notes 20261227-170102.zip",
-            "Other 20261227-170102.zip",
-            "Nightly backup bad-timestamp.zip",
-            "Nightly backup 20261227-170102.txt",
-        ] {
-            assert!(
-                !is_managed_snapshot(&config, &dir.path().join(name)),
-                "{name}"
-            );
-        }
-        let outside = dir
-            .path()
-            .join("elsewhere")
-            .join("Nightly backup 20261227-170102.zip");
-        assert!(!is_managed_snapshot(&config, &outside));
-    }
 }
 
 #[cfg(test)]

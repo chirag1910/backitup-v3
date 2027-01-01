@@ -130,6 +130,7 @@ impl BackitupApp {
                             Page::Files => self.page_files(ui, p),
                             Page::Backup => self.page_backup(ui, p),
                             Page::Destinations => self.page_destinations(ui, p),
+                            Page::Restore => self.page_restore(ui, p),
                             Page::Tools => self.page_tools(ui, p, ctx),
                             Page::History => self.page_history(ui, p),
                             Page::Settings => self.page_settings(ui, p, ctx),
@@ -285,6 +286,7 @@ impl BackitupApp {
             Page::Files,
             Page::Backup,
             Page::Destinations,
+            Page::Restore,
             Page::Tools,
             Page::History,
         ];
@@ -729,8 +731,31 @@ impl BackitupApp {
             ),
             ConfirmAction::DeletePlan { name, .. } => (
                 "Delete plan?",
-                format!("{name} and its schedule are removed. Its backup files and history stay."),
+                format!("{name} and its schedule are removed. History stays."),
                 "Delete plan",
+            ),
+            ConfirmAction::ShortenHistory { days, dropped } => (
+                "Keep fewer days?",
+                format!(
+                    "At the next backup, {} older than {} will be removed for good.",
+                    plural(*dropped, "date"),
+                    plural(*days as usize, "day")
+                ),
+                "Keep fewer",
+            ),
+            ConfirmAction::DeleteEverywhere { paths } => (
+                "Delete from all dates?",
+                format!(
+                    "{} will be removed from every date in this backup. Your files on this PC are not touched. Copies elsewhere change at their next copy.",
+                    plural(paths.len(), "item")
+                ),
+                "Delete",
+            ),
+            ConfirmAction::Reencrypt => (
+                "Re-encrypt everything?",
+                "The whole backup is rewritten with a new key. This needs free space about its size."
+                    .to_string(),
+                "Re-encrypt",
             ),
             ConfirmAction::Quit => (
                 "Quit while working?",
@@ -771,7 +796,16 @@ impl BackitupApp {
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::same(24))
                     .shadow(p.shadow)
-                    .show(ui, |ui| answer = confirm_body(ui, p, title, &message, yes));
+                    .show(ui, |ui| {
+                        if matches!(action, ConfirmAction::DeletePlan { .. }) {
+                            ui.horizontal(|ui| {
+                                toggle_switch(ui, p, &mut self.delete_backup_too, true);
+                                ui.label("Also delete its backup file");
+                            });
+                            ui.add_space(12.0);
+                        }
+                        answer = confirm_body(ui, p, title, &message, yes)
+                    });
             });
         if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
             answer = answer.or(Some(false));
@@ -1027,18 +1061,18 @@ impl BackitupApp {
 
         self.plans_section(ui, p);
 
-        let mut show = None;
+        let mut restore = None;
         let names = self.snapshot.plans.clone();
         if !self.snapshot.backups.is_empty() {
             section(ui, p, "Recent", |ui, card| {
                 for run in self.snapshot.backups.iter().take(3) {
                     let plan = plans::label(&names, run.plan_id);
-                    run_item(ui, p, card, run, plan, &mut self.skipped_open, &mut show);
+                    run_item(ui, p, card, run, plan, &mut self.skipped_open, &mut restore);
                 }
             });
         }
-        if let Some(path) = show {
-            self.show_reporting(&path);
+        if let Some((path, time)) = restore {
+            self.restore_from(path, restore::At::Time(time));
         }
         if let Some(page) = goto {
             self.page = page;
@@ -1383,10 +1417,20 @@ impl BackitupApp {
         let mut choose = false;
         let mut open = false;
         let name_hint = format!(
-            "Date and time are added, like {} 20261231-101500.{}",
-            backitup_core::strip_archive_extensions(self.backup_draft.archive_name.trim()),
-            extension_for(self.backup_draft.format, self.backup_draft.encrypt)
+            "One file, {}.bku, holds every date.",
+            backitup_core::strip_archive_extensions(self.backup_draft.archive_name.trim())
         );
+        let conflict = self.backup_conflict.clone();
+        let mut adopt = false;
+        if let Some(problem) = &conflict {
+            section(ui, p, "", |ui, card| {
+                let width = button_width(ui, "Continue it", None);
+                card.row(ui, "The next backup will stop", problem, width, |ui| {
+                    let kind = ButtonKind::Secondary;
+                    adopt = button(ui, p, "Continue it", None, kind, idle).clicked();
+                });
+            });
+        }
         section(ui, p, "Save to", |ui, card| {
             card.field(ui, "Folder", "Where backup files are saved.", |ui| {
                 choose = input_with_button(
@@ -1412,8 +1456,8 @@ impl BackitupApp {
                 );
             });
             let width = button_width(ui, "Open folder", Some(Icon::External));
-            let detail = "Each backup is a new file.";
-            card.row(ui, "Backup files", detail, width, |ui| {
+            let detail = "Each backup adds only what changed.";
+            card.row(ui, "Backup file", detail, width, |ui| {
                 let second = ButtonKind::Secondary;
                 open = button(ui, p, "Open folder", Some(Icon::External), second, true).clicked();
             });
@@ -1440,79 +1484,30 @@ impl BackitupApp {
             });
         });
 
-        section(ui, p, "Archive", |ui, card| {
-            card.row(
-                ui,
-                "Format",
-                "ZIP opens anywhere. TAR.ZST is smaller.",
-                176.0,
-                |ui| {
-                    let mut format = usize::from(self.backup_draft.format == ArchiveFormat::TarZst);
-                    if segmented(ui, p, &["ZIP", "TAR.ZST"], &mut format, true) {
-                        self.backup_draft.format =
-                            [ArchiveFormat::Zip, ArchiveFormat::TarZst][format];
-                    }
-                },
-            );
-            card.row(
-                ui,
-                "Compression",
-                "Higher is smaller and slower.",
-                264.0,
-                |ui| {
-                    let levels = [
-                        CompressionLevel::None,
-                        CompressionLevel::Fast,
-                        CompressionLevel::Normal,
-                        CompressionLevel::High,
-                    ];
-                    let mut level = levels
-                        .iter()
-                        .position(|item| *item == self.backup_draft.compression)
-                        .unwrap_or(0);
-                    if segmented(ui, p, &["None", "Fast", "Normal", "High"], &mut level, true) {
-                        self.backup_draft.compression = levels[level];
-                    }
-                },
-            );
-            card.row(
-                ui,
-                "Versions to keep",
-                "Older backups are removed after a new one. Destinations can keep a different number.",
-                88.0,
-                |ui| {
-                    ui.spacing_mut().interact_size = Vec2::new(88.0, CONTROL);
-                    ui.add(
-                        egui::DragValue::new(&mut self.backup_draft.keep_snapshots)
-                            .range(1..=MAX_KEEP_SNAPSHOTS),
-                    );
-                },
-            );
-            card.row(
-                ui,
-                "When the drive is full",
-                "Delete oldest removes old backups to make room. The newest stays.",
-                264.0,
-                |ui| {
-                    let mut policy =
-                        usize::from(self.backup_draft.on_disk_full == DiskFullPolicy::DeleteOldest);
-                    if segmented(ui, p, &["Stop", "Delete oldest"], &mut policy, true) {
-                        self.backup_draft.on_disk_full =
-                            [DiskFullPolicy::Fail, DiskFullPolicy::DeleteOldest][policy];
-                    }
-                },
-            );
+        section(ui, p, "History", |ui, card| {
+            let hint = "Every backup from these days can be restored, and the last one before them.";
+            card.row(ui, "Keep history for (days)", hint, 88.0, |ui| {
+                ui.spacing_mut().interact_size = Vec2::new(88.0, CONTROL);
+                ui.add(
+                    egui::DragValue::new(&mut self.backup_draft.keep_days)
+                        .range(1..=MAX_KEEP_DAYS),
+                );
+            });
         });
 
         let has_password = self.snapshot.archive_password_set;
         let mut store = false;
         let mut forget = false;
+        let mut copy_now = false;
+        let mut reencrypt = false;
+        let has_file = matches!(self.service.backup_file(), Ok(Some(_)));
+        let destination = self.copy_states.first().map(|(id, _)| id.clone());
         section(ui, p, "Protection", |ui, card| {
             let needed = self.backup_draft.encrypt && !has_password;
             let hint = if needed {
                 "Save a password below before the next backup."
             } else {
-                "Without the password, a backup cannot be opened."
+                "Without the password, a backup cannot be opened. Turning this on or off applies at the next backup."
             };
             card.row(ui, "Protect with a password", hint, 40.0, |ui| {
                 toggle_switch(ui, p, &mut self.backup_draft.encrypt, true);
@@ -1550,6 +1545,34 @@ impl BackitupApp {
                     },
                 );
             }
+            if has_password && self.password_changed {
+                let width = if destination.is_some() {
+                    button_width(ui, "Copy now", Some(Icon::Upload))
+                } else {
+                    0.0
+                };
+                card.row(
+                    ui,
+                    "The new password applies on this PC now",
+                    "Other copies get it at their next backup and open with the old one until then.",
+                    width,
+                    |ui| {
+                        if destination.is_some() {
+                            let kind = ButtonKind::Secondary;
+                            copy_now =
+                                button(ui, p, "Copy now", Some(Icon::Upload), kind, idle).clicked();
+                        }
+                    },
+                );
+            }
+            if has_password && self.backup_draft.encrypt && has_file {
+                let width = button_width(ui, "Re-encrypt", None);
+                let hint = "Use this if a password got out. Rewrites the whole backup.";
+                card.row(ui, "Re-encrypt everything", hint, width, |ui| {
+                    let kind = ButtonKind::Secondary;
+                    reencrypt = button(ui, p, "Re-encrypt", None, kind, idle).clicked();
+                });
+            }
             if has_password {
                 let width = button_width(ui, "Remove", None);
                 card.row(
@@ -1586,17 +1609,27 @@ impl BackitupApp {
                     },
                 );
                 if self.backup_draft.allow_file_preload {
+                    let installed = backitup_engine::memory().0 as f64 / f64::from(1u32 << 30);
+                    let automatic = format!("Auto ({:.1})", installed / 4.0);
+                    let most = (installed * 0.75).max(1.0);
                     card.row(
                         ui,
                         "Memory to use (GB)",
-                        "The most that preloading may use.",
-                        88.0,
+                        "Auto is a quarter of this PC's memory. A backup never takes more than half of what is free.",
+                        112.0,
                         |ui| {
-                            ui.spacing_mut().interact_size = Vec2::new(88.0, CONTROL);
+                            ui.spacing_mut().interact_size = Vec2::new(112.0, CONTROL);
                             ui.add(
                                 egui::DragValue::new(&mut self.backup_draft.preload_cache_gb)
-                                    .range(0.25..=16.0)
-                                    .speed(0.25),
+                                    .range(0.0..=most)
+                                    .speed(0.25)
+                                    .custom_formatter(move |value, _| {
+                                        if value <= 0.0 {
+                                            automatic.clone()
+                                        } else {
+                                            format!("{value:.2}")
+                                        }
+                                    }),
                             );
                         },
                     );
@@ -1641,14 +1674,31 @@ impl BackitupApp {
         if schedule_changed {
             self.apply_schedule_draft();
         }
+        if adopt {
+            match self.service.adopt_backup_file() {
+                Ok(()) => {
+                    self.check_backup_files();
+                    self.toast(ToastKind::Success, "This plan will continue that file.");
+                }
+                Err(err) => self.toast(ToastKind::Error, err.to_string()),
+            }
+        }
+        if reencrypt {
+            self.confirm = Some(ConfirmAction::Reencrypt);
+        }
+        if copy_now {
+            self.spawn_upload(destination);
+        }
         if store {
             match self
                 .service
                 .set_archive_password(&self.archive_password_draft)
             {
                 Ok(()) => {
+                    self.password_changed = has_password;
                     self.archive_password_draft.clear();
                     self.snapshot.archive_password_set = true;
+                    self.check_backup_files();
                     self.toast(ToastKind::Success, "Password saved.");
                 }
                 Err(err) => self.toast(
@@ -1688,11 +1738,8 @@ impl BackitupApp {
         let drive = views.iter().find(|view| view.descriptor.id == DRIVE);
         let onedrive = views.iter().find(|view| view.descriptor.id == ONEDRIVE);
         let local_on = self.connected(LOCAL);
-        // What a destination does unless it has a choice of its own.
-        let inherited = (
-            self.backup_draft.keep_snapshots,
-            self.backup_draft.on_disk_full,
-        );
+        let states = self.copy_states.clone();
+        let mut replace = None;
 
         let mut connect_folder = false;
         let mut choose = false;
@@ -1743,7 +1790,8 @@ impl BackitupApp {
                     &mut copy_to,
                     &mut disconnect,
                 );
-                copy_options(ui, p, card, &mut self.upload_draft, LOCAL, inherited, idle);
+                copy_status(ui, p, card, &states, LOCAL, idle, &mut replace);
+                copy_options(ui, p, card, &mut self.upload_draft, LOCAL, idle);
                 let note = "Reads the copy back to make sure it matches.";
                 card.row(ui, "Check each copy", note, 40.0, |ui| {
                     if toggle_switch(ui, p, &mut self.local_verify_draft, idle).changed() {
@@ -1770,7 +1818,8 @@ impl BackitupApp {
                     &mut copy_to,
                     &mut disconnect,
                 );
-                copy_options(ui, p, card, &mut self.upload_draft, DRIVE, inherited, idle);
+                copy_status(ui, p, card, &states, DRIVE, idle, &mut replace);
+                copy_options(ui, p, card, &mut self.upload_draft, DRIVE, idle);
             } else if self.cloud_ready(DRIVE) {
                 let width = button_width(ui, "Connect", Some(Icon::External));
                 card.row(
@@ -1818,15 +1867,8 @@ impl BackitupApp {
                     &mut copy_to,
                     &mut disconnect,
                 );
-                copy_options(
-                    ui,
-                    p,
-                    card,
-                    &mut self.upload_draft,
-                    ONEDRIVE,
-                    inherited,
-                    idle,
-                );
+                copy_status(ui, p, card, &states, ONEDRIVE, idle, &mut replace);
+                copy_options(ui, p, card, &mut self.upload_draft, ONEDRIVE, idle);
             } else if self.cloud_ready(ONEDRIVE) {
                 let width = button_width(ui, "Connect", Some(Icon::External));
                 card.row(
@@ -1857,22 +1899,6 @@ impl BackitupApp {
         advanced(ui, p, &mut self.copy_advanced);
         if self.copy_advanced {
             section(ui, p, "", |ui, card| {
-                card.field(
-                    ui,
-                    "Name of the copy",
-                    "Date and time are added after it.",
-                    |ui| {
-                        let width = ui.available_width();
-                        text_input(
-                            ui,
-                            p,
-                            &mut self.upload_draft.remote_name,
-                            backitup_core::DEFAULT_ARCHIVE_NAME,
-                            width,
-                            false,
-                        );
-                    },
-                );
                 card.field(
                     ui,
                     "Run after a successful copy",
@@ -1944,6 +1970,12 @@ impl BackitupApp {
         if let Some(id) = copy_to {
             self.spawn_upload(Some(id.to_string()));
         }
+        if let Some(id) = replace {
+            match self.service.replace_copy(id) {
+                Ok(()) => self.spawn_upload(Some(id.to_string())),
+                Err(err) => self.toast(ToastKind::Error, err.to_string()),
+            }
+        }
         if let Some(id) = disconnect {
             self.confirm = Some(ConfirmAction::Disconnect {
                 id: id.to_string(),
@@ -2002,63 +2034,23 @@ impl BackitupApp {
     // ---- Tools ----
 
     fn page_tools(&mut self, ui: &mut Ui, p: &Palette, ctx: &Context) {
-        let idle = !self.is_busy();
-        let restoring = self.tool_tab == 0;
-        let mut latest = false;
-        page_header(ui, p, "Tools", |ui| {
-            if restoring {
-                let second = ButtonKind::Secondary;
-                latest =
-                    button(ui, p, "Use latest backup", Some(Icon::Clock), second, idle).clicked();
-            }
-        });
+        page_header(ui, p, "Tools", |_| {});
         ui.add_space(8.0);
-        tabs(
-            ui,
-            p,
-            &["Restore", "Compress", "Extract"],
-            &mut self.tool_tab,
-        );
+        tabs(ui, p, &["Compress", "Extract"], &mut self.tool_tab);
         match self.tool_tab {
-            0 => self.tool_restore(ui, p),
-            1 => self.tool_compress(ui, p, ctx),
+            0 => self.tool_compress(ui, p, ctx),
             _ => self.tool_extract(ui, p),
         }
-        if latest {
-            self.use_latest_backup();
-        }
     }
 
-    #[cfg(test)]
-    pub(super) fn use_latest_backup_for_test(&mut self) {
-        self.use_latest_backup();
-    }
-
-    fn use_latest_backup(&mut self) {
-        let found = self
-            .snapshot
-            .backups
-            .iter()
-            .filter(|run| run.status == RunStatus::Success)
-            .filter_map(|run| run.archive_path.as_deref().map(PathBuf::from))
-            .find(|path| path.is_file())
-            .or_else(|| backitup_service::latest_local_archive(&self.snapshot.config));
-        match found {
-            Some(path) => self.choose_archive(path),
-            None => self.toast(
-                ToastKind::Warning,
-                "No backup file yet. Run a backup first.",
-            ),
-        }
-    }
-
-    fn choose_archive(&mut self, path: PathBuf) {
+    pub(super) fn choose_archive(&mut self, path: PathBuf) {
         self.archive_path_draft = path.to_string_lossy().to_string();
         self.archive_result = None;
         self.inspect_current_archive();
     }
 
-    fn tool_restore(&mut self, ui: &mut Ui, p: &Palette) {
+    /// Restoring an older ZIP or TAR.ZST backup.
+    pub(super) fn tool_restore(&mut self, ui: &mut Ui, p: &Palette) {
         let idle = !self.is_busy();
         let mut choose = false;
         let mut inspect = false;
@@ -2236,6 +2228,35 @@ impl BackitupApp {
         }
     }
 
+    /// How the Compress tool, and Compress in Explorer, make archives.
+    fn compress_options(&mut self, ui: &mut Ui, p: &Palette) {
+        section(ui, p, "", |ui, card| {
+            let hint = "ZIP opens anywhere. TAR.ZST is smaller.";
+            card.row(ui, "Format", hint, 176.0, |ui| {
+                let mut format = usize::from(self.backup_draft.format == ArchiveFormat::TarZst);
+                if segmented(ui, p, &["ZIP", "TAR.ZST"], &mut format, true) {
+                    self.backup_draft.format = [ArchiveFormat::Zip, ArchiveFormat::TarZst][format];
+                }
+            });
+            let hint = "Higher is smaller and slower.";
+            card.row(ui, "Compression", hint, 264.0, |ui| {
+                let levels = [
+                    CompressionLevel::None,
+                    CompressionLevel::Fast,
+                    CompressionLevel::Normal,
+                    CompressionLevel::High,
+                ];
+                let mut level = levels
+                    .iter()
+                    .position(|item| *item == self.backup_draft.compression)
+                    .unwrap_or(0);
+                if segmented(ui, p, &["None", "Fast", "Normal", "High"], &mut level, true) {
+                    self.backup_draft.compression = levels[level];
+                }
+            });
+        });
+    }
+
     fn tool_compress(&mut self, ui: &mut Ui, p: &Palette, ctx: &Context) {
         let idle = !self.is_busy();
         let mut files = false;
@@ -2243,6 +2264,7 @@ impl BackitupApp {
         let mut clear = false;
         let mut go = false;
         let mut remove = None;
+        self.compress_options(ui, p);
         section(ui, p, "", |ui, card| {
             card.block(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -2423,7 +2445,7 @@ impl BackitupApp {
         if was != (self.activity_tab, self.history_filter) {
             self.load_history(0);
         }
-        let mut show = None;
+        let mut restore = None;
         section(ui, p, "", |ui, card| {
             let (empty, title) = match self.activity_tab {
                 ActivityTab::Backups => (self.history.backups.is_empty(), "No backups to show"),
@@ -2446,7 +2468,7 @@ impl BackitupApp {
                 ActivityTab::Backups => {
                     for run in &self.history.backups {
                         let plan = plans::label(&names, run.plan_id);
-                        run_item(ui, p, card, run, plan, &mut self.skipped_open, &mut show);
+                        run_item(ui, p, card, run, plan, &mut self.skipped_open, &mut restore);
                     }
                 }
                 ActivityTab::Uploads => {
@@ -2512,8 +2534,8 @@ impl BackitupApp {
                 self.load_history(page);
             }
         }
-        if let Some(path) = show {
-            self.show_reporting(&path);
+        if let Some((path, time)) = restore {
+            self.restore_from(path, restore::At::Time(time));
         }
     }
 
@@ -2806,7 +2828,7 @@ fn destination_actions(
     copy: &mut Option<&'static str>,
     disconnect: &mut Option<&'static str>,
 ) {
-    let width = button_width(ui, "Copy latest now", Some(Icon::Upload))
+    let width = button_width(ui, "Copy now", Some(Icon::Upload))
         + button_width(ui, "Disconnect", None)
         + 8.0;
     card.item(
@@ -2821,11 +2843,43 @@ fn destination_actions(
                 *disconnect = Some(id);
             }
             let second = ButtonKind::Secondary;
-            if button(ui, p, "Copy latest now", Some(Icon::Upload), second, idle).clicked() {
+            if button(ui, p, "Copy now", Some(Icon::Upload), second, idle).clicked() {
                 *copy = Some(id);
             }
         },
     );
+}
+
+/// How the copy there compares with the backup here.
+fn copy_status(
+    ui: &mut Ui,
+    p: &Palette,
+    card: &mut Card,
+    states: &[(String, backitup_service::CopyState)],
+    id: &'static str,
+    idle: bool,
+    replace: &mut Option<&'static str>,
+) {
+    use backitup_service::CopyState;
+    match states.iter().find(|(known, _)| known == id).map(|(_, state)| state) {
+        Some(CopyState::Conflict(why)) => {
+            let width = button_width(ui, "Replace it", None);
+            card.row(ui, "Not copied", why, width, |ui| {
+                if button(ui, p, "Replace it", None, ButtonKind::Danger, idle).clicked() {
+                    *replace = Some(id);
+                }
+            });
+        }
+        Some(state) => {
+            let (title, hint) = match state {
+                CopyState::UpToDate => ("Up to date", "It has the latest backup."),
+                CopyState::Behind => ("Behind", "The latest backup is not there yet."),
+                _ => ("Nothing there yet", "The first copy sends the whole backup."),
+            };
+            card.row(ui, title, hint, 0.0, |_| {});
+        }
+        None => {}
+    }
 }
 
 /// What each destination can be told, the same for all of them.
@@ -2835,7 +2889,6 @@ fn copy_options(
     card: &mut Card,
     upload: &mut UploadConfig,
     id: &str,
-    (backups, full): (u32, DiskFullPolicy),
     idle: bool,
 ) {
     let mut on = upload.copies_to(id);
@@ -2850,42 +2903,6 @@ fn copy_options(
             }
         },
     );
-    let note = "Extra copies are removed after the next copy.";
-    card.row(ui, "Versions to keep here", note, 264.0, |ui| {
-        let mut choice = usize::from(upload.keep.contains_key(id));
-        let same = format!("Same as backup ({backups})");
-        if segmented(ui, p, &[&same, "Custom"], &mut choice, idle) {
-            if choice == 1 {
-                upload.keep.insert(id.to_string(), backups);
-            } else {
-                upload.keep.remove(id);
-            }
-        }
-    });
-    if let Some(keep) = upload.keep.get_mut(id) {
-        card.row(
-            ui,
-            "Number to keep",
-            "How many copies stay here.",
-            88.0,
-            |ui| {
-                ui.spacing_mut().interact_size = Vec2::new(88.0, CONTROL);
-                ui.add_enabled(
-                    idle,
-                    egui::DragValue::new(keep).range(1..=MAX_KEEP_SNAPSHOTS),
-                );
-            },
-        );
-    }
-    let note = "Delete oldest removes old copies to make room. The newest stays.";
-    card.row(ui, "When it's full", note, 264.0, |ui| {
-        let now = upload.full_policy(id, full);
-        let mut choice = usize::from(now == DiskFullPolicy::DeleteOldest);
-        if segmented(ui, p, &["Stop", "Delete oldest"], &mut choice, idle) {
-            let chosen = [DiskFullPolicy::Fail, DiskFullPolicy::DeleteOldest][choice];
-            upload.on_full.insert(id.to_string(), chosen);
-        }
-    });
 }
 
 fn picked_items(
@@ -2947,7 +2964,7 @@ fn run_item(
     run: &backitup_store::BackupRun,
     plan: Option<String>,
     open: &mut Option<i64>,
-    show: &mut Option<PathBuf>,
+    restore: &mut Option<(PathBuf, i64)>,
 ) {
     let (color, icon, word) = run_state(p, run.status);
     let file = run
@@ -2959,8 +2976,8 @@ fn run_item(
         RunStatus::Success => {
             let mut detail = format!(
                 "{}  ·  {}  ·  {}",
-                plural(run.backed_up_files as usize, "file"),
-                format_bytes(run.archive_bytes),
+                plural(run.total_files as usize, "file"),
+                size_or_unchanged(run.archive_bytes),
                 format_duration(Duration::from_millis(run.duration_ms))
             );
             // With a list to open, the button carries the count instead.
@@ -2987,7 +3004,7 @@ fn run_item(
     let skipped = (!run.skipped.is_empty()).then(|| format!("{} skipped", run.skipped_files_count));
     let expanded = skipped.is_some() && *open == Some(run.id);
     let mut width = if file.is_some() {
-        button_width(ui, "Show", None)
+        button_width(ui, "Restore", None)
     } else {
         0.0
     };
@@ -3003,8 +3020,10 @@ fn run_item(
         width,
         |ui| {
             if let Some(file) = file {
-                if button(ui, p, "Show", None, ButtonKind::Quiet, true).clicked() {
-                    *show = Some(file);
+                if button(ui, p, "Restore", None, ButtonKind::Quiet, true).clicked() {
+                    // The date this run made, or stood at.
+                    let done = run.started_at + run.duration_ms as i64 + 1000;
+                    *restore = Some((file, done));
                 }
             }
             if let Some(label) = &skipped {
@@ -3345,6 +3364,7 @@ fn describe_job(job: &ActiveJob) -> Option<Running> {
         ActiveJobKind::Compress => "Compressing".into(),
         ActiveJobKind::Extract => "Extracting".into(),
         ActiveJobKind::Verify => "Checking the backup".into(),
+        ActiveJobKind::Rewrite => "Rewriting the backup".into(),
         ActiveJobKind::Upload { connector_id } => {
             format!("Copying to {}", connector_name(connector_id))
         }

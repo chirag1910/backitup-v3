@@ -359,6 +359,8 @@ fn drive_upload_refreshes_token_creates_folder_uploads_and_then_updates() {
         source: source.clone(),
         remote_name: "Cloud Backup.zip".into(),
         settings: settings.clone(),
+
+        replaces: None,
     };
     let phases: Arc<Mutex<Vec<(String, u64, u64)>>> = Arc::new(Mutex::new(Vec::new()));
     let phases_for_progress = Arc::clone(&phases);
@@ -441,11 +443,15 @@ fn drive_upload_refreshes_token_creates_folder_uploads_and_then_updates() {
     );
     assert_eq!(put_session.body.len(), first_payload.len());
 
-    // Second upload updates the same app-managed file instead of duplicating it.
+    // The next upload is a new file; the one it replaces goes once it is whole.
     let second_payload = vec![7u8; 90_000];
     fs::write(&source, &second_payload).unwrap();
+    let again = UploadRequest {
+        replaces: Some("file-0".into()),
+        ..request.clone()
+    };
     let receipt = connector
-        .upload(&request, &CancelFlag::new(), Arc::new(|_| {}))
+        .upload(&again, &CancelFlag::new(), Arc::new(|_| {}))
         .unwrap();
     assert_eq!(receipt.bytes_sent, second_payload.len() as u64);
     {
@@ -455,26 +461,16 @@ fn drive_upload_refreshes_token_creates_folder_uploads_and_then_updates() {
             guard.folder_creates, 1,
             "existing BackItUp folder should be reused"
         );
-        assert_eq!(guard.resumable_creates, 1);
-        assert_eq!(guard.resumable_updates, 1);
-        assert_eq!(guard.upload_bytes, second_payload.len());
+        assert_eq!(guard.resumable_creates, 2);
+        assert_eq!(guard.resumable_updates, 0);
     }
-    let all_requests = server.requests();
-    let update_initiate = all_requests
+    let requests = server.requests();
+    let last_put = requests.iter().rposition(|r| r.method == "PUT").unwrap();
+    let removed = requests
         .iter()
-        .find(|r| r.method == "PATCH" && r.path() == "/upload/drive/v3/files/file-1")
-        .unwrap();
-    assert_eq!(
-        update_initiate.query("uploadType").as_deref(),
-        Some("resumable")
-    );
-    let metadata: Value = serde_json::from_slice(&update_initiate.body).unwrap();
-    assert_eq!(metadata, json!({"name": "Cloud Backup.zip"}));
-    let put_update = all_requests
-        .iter()
-        .find(|r| r.method == "PUT" && r.path() == "/session/update")
-        .unwrap();
-    assert_eq!(put_update.body.len(), second_payload.len());
+        .position(|r| r.method == "DELETE" && r.path() == "/drive/v3/files/file-0")
+        .expect("the replaced file is deleted");
+    assert!(removed > last_put, "deleted only after the upload");
 
     let message = connector.test(&settings).unwrap();
     assert_eq!(message, "Connected to Google Drive as backup@example.com");
@@ -522,6 +518,8 @@ fn drive_upload_reports_remote_errors_and_validates_inputs() {
         source: source.clone(),
         remote_name: "backup.zip".into(),
         settings: settings.clone(),
+
+        replaces: None,
     };
     let err = connector
         .upload(&request, &CancelFlag::new(), Arc::new(|_| {}))
@@ -567,6 +565,7 @@ fn drive_upload_reports_remote_errors_and_validates_inputs() {
                 source: "does-not-exist.zip".into(),
                 remote_name: "backup.zip".into(),
                 settings: json!({"client_id": "cid"}),
+                replaces: None,
             },
             &CancelFlag::new(),
             Arc::new(|_| {}),
@@ -901,54 +900,7 @@ fn token_and_refresh_edge_cases_cover_rotation_and_empty_optional_fields() {
 }
 
 #[test]
-fn drive_prune_deletes_only_the_oldest_dated_copies() {
-    let server = MockServer::start(|request| {
-        if request.method == "POST" && request.path() == "/token" {
-            return MockResponse::json(200, json!({"access_token": "a", "expires_in": 3600}));
-        }
-        if request.method == "DELETE" {
-            return MockResponse::text(204, "");
-        }
-        let q = request.query("q").unwrap_or_default();
-        if q.contains("mimeType") {
-            return MockResponse::json(200, json!({"files": [{"id": "folder-1"}]}));
-        }
-        if request.query("pageToken").is_none() {
-            return MockResponse::json(
-                200,
-                json!({"nextPageToken": "2", "files": [
-                    {"id": "new", "name": "Cloud 20261228-090000.zip"},
-                    {"id": "old", "name": "Cloud 20261226-090000.zip"}
-                ]}),
-            );
-        }
-        MockResponse::json(
-            200,
-            json!({"files": [
-                {"id": "mid", "name": "Cloud 20261227-090000.zip"},
-                {"id": "plain", "name": "Cloud.zip"}
-            ]}),
-        )
-    });
-    let vault = Arc::new(MemoryVault::new());
-    let connector = GoogleDriveConnector::new(vault).unwrap();
-    connector.save_secret(&connected_secret()).unwrap();
-    let settings = serde_json::to_value(settings_for(&server.base)).unwrap();
-    connector
-        .prune(&settings, "Cloud", "Cloud 20261228-090000.zip", 2)
-        .unwrap();
-    let deleted: Vec<String> = server
-        .requests()
-        .iter()
-        .filter(|request| request.method == "DELETE")
-        .map(|request| request.path().to_string())
-        .collect();
-    // The undated copy from an older version counts as the oldest.
-    assert_eq!(deleted, ["/drive/v3/files/old", "/drive/v3/files/plain"]);
-}
-
-#[test]
-fn a_full_drive_is_recognised_and_makes_room_only_when_that_helps() {
+fn a_full_drive_is_recognised_and_nothing_is_deleted() {
     let server = MockServer::start(|request| {
         if request.method == "POST" && request.path() == "/token" {
             return MockResponse::json(200, json!({"access_token": "a", "expires_in": 3600}));
@@ -995,29 +947,12 @@ fn a_full_drive_is_recognised_and_makes_room_only_when_that_helps() {
         source,
         remote_name: "Cloud 20261229-090000.zip".into(),
         settings: settings.clone(),
+
+        replaces: None,
     };
     let err = connector
         .upload(&request, &CancelFlag::new(), Arc::new(|_| {}))
         .unwrap_err();
     assert!(matches!(err, ConnectorError::Full { .. }), "{err}");
-
-    let make_room = |needed| {
-        let mut removed = Vec::new();
-        let worth = connector
-            .make_room(
-                &settings,
-                "Cloud",
-                &request.remote_name,
-                needed,
-                None,
-                &mut |name| removed.push(name.to_string()),
-            )
-            .unwrap();
-        (worth, removed)
-    };
-    // Only the older one can go: 40 - 5 = 35 bytes of room.
-    assert_eq!(make_room(36), (false, vec![]));
     assert!(server.requests().iter().all(|one| one.method != "DELETE"));
-    let old = "Cloud 20261226-090000.zip".to_string();
-    assert_eq!(make_room(35), (true, vec![old]));
 }

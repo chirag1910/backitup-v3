@@ -26,9 +26,9 @@ pub(super) const STEPS: [(Page, &str, &str); 5] = [
         "A green tick means your files are safe.",
     ),
     (
-        Page::Tools,
+        Page::Restore,
         "Getting files back",
-        "Here you can open a backup and put the files in any folder.",
+        "Open your backup, pick a date and the files, and choose where they go.",
     ),
 ];
 

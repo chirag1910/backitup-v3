@@ -209,6 +209,7 @@ mod tests {
             source: "backup.zip".into(),
             remote_name: "backup.zip".into(),
             settings: serde_json::json!({}),
+            replaces: None,
         };
         connector
             .upload(&request, &CancelFlag::new(), Arc::new(|_| {}))

@@ -198,16 +198,16 @@ impl Harness {
         self.click_at(item.center());
     }
 
-    /// Wait for a backup's contents to be listed.
-    fn finish_reading(&mut self) {
-        for _ in 0..500 {
+    /// Wait for the Restore page to open a backup.
+    fn finish_opening(&mut self) {
+        for _ in 0..1000 {
             self.settle();
-            if self.app.inspecting.is_none() {
+            if !self.app.restore.opening() {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        panic!("the backup was never read");
+        panic!("the backup was never opened");
     }
 
     fn finish_job(&mut self) {
@@ -291,11 +291,12 @@ impl Harness {
     }
 }
 
-const PAGES: [&str; 7] = [
+const PAGES: [&str; 8] = [
     "Home",
     "Files",
     "Backup",
     "Destinations",
+    "Restore",
     "Tools",
     "History",
     "Settings",
@@ -316,20 +317,23 @@ fn every_page_lays_out_in_every_state() {
             h.app.sidebar_collapsed = collapsed;
             h.app.backup_advanced = true;
             h.app.copy_advanced = true;
-            h.app.use_latest_backup_for_test();
+            let file = h.app.service.backup_file().unwrap().unwrap();
+            h.app.restore_from(file, restore::At::Latest);
+            h.finish_opening();
             h.app.toasts.clear();
             for page in [
                 Page::Home,
                 Page::Files,
                 Page::Backup,
                 Page::Destinations,
+                Page::Restore,
                 Page::Tools,
                 Page::History,
                 Page::Settings,
             ] {
                 let tabs = match page {
                     Page::Files => 2,
-                    Page::Tools => 3,
+                    Page::Tools => 2,
                     _ => 1,
                 };
                 for tab in 0..tabs {
@@ -387,9 +391,6 @@ fn theme_window_style_and_notifications_are_saved() {
 fn backup_choices_save_on_their_own() {
     let mut h = Harness::new();
     h.open("Backup");
-    h.click("TAR.ZST");
-    h.click("High");
-    h.click("Delete oldest");
     h.click("Advanced");
     h.toggle("Preloading");
     h.toggle("Skip files that can't be read");
@@ -397,14 +398,18 @@ fn backup_choices_save_on_their_own() {
     let before = h.time_text();
     h.type_into(&before, "21:30, 09:00");
     let config = h.config();
-    assert_eq!(config.backup.format, ArchiveFormat::TarZst);
-    assert_eq!(config.backup.compression, CompressionLevel::High);
-    assert!(config.backup.allow_file_preload);
+    assert!(!config.backup.allow_file_preload);
     assert!(config.backup.skip_files_on_error);
-    assert_eq!(config.backup.on_disk_full, DiskFullPolicy::DeleteOldest);
     assert_eq!(config.backup.archive_name, "Renamed");
     assert_eq!(config.schedule.times(), [9 * 60, 21 * 60 + 30]);
     assert!(!config.schedule.enabled);
+
+    h.open("Tools");
+    h.click("TAR.ZST");
+    h.click("High");
+    let config = h.config();
+    assert_eq!(config.backup.format, ArchiveFormat::TarZst);
+    assert_eq!(config.backup.compression, CompressionLevel::High);
 
     h.open("Files");
     h.click("Excluded (0)");
@@ -474,11 +479,16 @@ fn backup_then_history_then_restore() {
     h.finish_job();
     h.done("Backup finished");
     assert!(h.sees("Your files are backed up"));
-    let archive = dated(&h.root.join("out"), "BackItUp Backup", "zip");
-    assert!(archive.is_file());
+    let file = h.root.join("out").join("BackItUp Backup.bku");
+    assert!(file.is_file());
 
+    // A run with nothing new says so.
+    h.click("Back up now");
+    h.finish_job();
+    h.done("Backup finished");
     h.open("History");
     assert!(!h.sees("No backups to show"));
+    assert!(h.sees("No changes"));
     h.click("Failed");
     assert!(h.sees("No backups to show"));
     h.click("Succeeded");
@@ -487,18 +497,17 @@ fn backup_then_history_then_restore() {
     h.click("Copies");
     assert!(h.sees("No copies to show"));
 
-    h.open("Tools");
-    h.click("Use latest backup");
-    assert_eq!(h.app.archive_path_draft, archive.to_string_lossy());
-    h.finish_reading();
-    assert!(h.app.archive_info.is_some());
-    h.click("Check for damage");
+    h.open("Restore");
+    h.click("Open");
+    h.finish_opening();
+    assert!(h.sees("Restore everything"));
+    h.click("Check backup");
     h.finish_job();
     h.done("No damage found");
     let restored = h.root.join("restored");
     h.app.restore_dest_draft = restored.to_string_lossy().to_string();
     h.settle();
-    h.click("Restore files");
+    h.click("Restore everything");
     h.finish_job();
     h.done("Restore finished");
     assert_eq!(
@@ -506,11 +515,40 @@ fn backup_then_history_then_restore() {
         b"first file"
     );
 
+    // Back where it was, and only what was chosen.
+    let original = h.root.join("files").join("a.txt");
+    fs::remove_file(&original).unwrap();
+    h.app.restore.original = true;
+    h.app.restore.ticked.insert("files/a.txt".into());
+    h.settle();
+    h.click("Restore 1 item");
+    h.finish_job();
+    h.done("Restore finished");
+    assert_eq!(fs::read(&original).unwrap(), b"first file");
+
+    h.click("Delete from all dates");
+    h.click_last("Delete");
+    h.finish_job();
+    h.done("Backup rewritten");
+    h.finish_opening();
+    let loaded = h.app.restore.loaded.as_ref().unwrap();
+    assert!(!loaded.items.iter().any(|item| item.path == "files/a.txt"));
+
     h.open("History");
     h.click("Backups");
     h.click("Clear history");
     h.click_last("Clear history");
     assert!(h.app.snapshot.backups.is_empty());
+}
+
+#[test]
+fn fewer_days_are_asked_about_when_dates_would_go() {
+    let mut h = Harness::new();
+    h.open("Backup");
+    h.app.backup_draft.keep_days = 5;
+    h.settle();
+    // Nothing would be dropped yet, so it just saves.
+    assert_eq!(h.config().backup.keep_days, 5);
 }
 
 #[test]
@@ -562,25 +600,16 @@ fn second_copy_folder_connects_copies_and_disconnects() {
     h.type_into(hint, &same);
     h.finish_job();
     assert!(h.sees("other than the one"), "same folder was accepted");
-    assert!(!h.sees("Copy latest now"));
+    assert!(!h.sees("Copy now"));
     h.app.toasts.clear();
 
     h.type_into(&same, &second.to_string_lossy());
     h.finish_job();
-    assert!(h.sees("Copy latest now"), "folder was not saved");
+    assert!(h.sees("Copy now"), "folder was not saved");
     h.toggle("Check each copy");
     h.finish_job();
     h.toggle("Copy automatically");
     assert!(h.config().upload.copies_to("local-folder"));
-    let full = |h: &Harness| {
-        let config = h.config();
-        config
-            .upload
-            .full_policy("local-folder", config.backup.on_disk_full)
-    };
-    assert_eq!(full(&h), backitup_core::DiskFullPolicy::Fail);
-    h.click("Delete oldest");
-    assert_eq!(full(&h), backitup_core::DiskFullPolicy::DeleteOldest);
     // The "connected" message sits in the corner; look at the page itself.
     h.app.toasts.clear();
     h.run(Vec::new());
@@ -590,12 +619,12 @@ fn second_copy_folder_connects_copies_and_disconnects() {
     h.click("Back up now");
     h.finish_job();
     h.done("Backup finished");
-    let copy = dated(&second, "BackItUp Backup", "zip");
+    let copy = second.join("BackItUp Backup.bku");
     assert!(copy.is_file(), "the backup was not copied");
 
     fs::remove_file(&copy).unwrap();
     h.open("Destinations");
-    h.click("Copy latest now");
+    h.click("Copy now");
     h.finish_job();
     h.done("Copy finished");
     assert!(copy.is_file());
@@ -606,16 +635,16 @@ fn second_copy_folder_connects_copies_and_disconnects() {
     h.open("Destinations");
     h.click("Disconnect");
     h.click_last("Disconnect");
-    assert!(!h.sees("Copy latest now"));
+    assert!(!h.sees("Copy now"));
     assert!(!h.config().upload.auto_upload);
 
     let value = second.to_string_lossy().to_string();
     h.type_into(&value, &value);
     h.finish_job();
-    assert!(h.sees("Copy latest now"), "could not connect again");
+    assert!(h.sees("Copy now"), "could not connect again");
     fs::remove_file(&copy).unwrap();
     h.app.toasts.clear();
-    h.click("Copy latest now");
+    h.click("Copy now");
     h.finish_job();
     assert!(copy.is_file(), "still switched off after connecting again");
 }
@@ -685,10 +714,24 @@ fn the_progress_screen_keeps_one_size() {
     h.done("Backup finished");
 
     // Extracting from Explorer needs no file dialog, unlike compressing.
+    let archive = h.root.join("out").join("made.zip");
+    let (events, _keep) = mpsc::channel();
+    h.app
+        .service
+        .quick_archive(
+            &[h.root.join("files")],
+            &archive,
+            ArchiveFormat::Zip,
+            CompressionLevel::Fast,
+            false,
+            &events,
+            Arc::new(JobControl::new()),
+        )
+        .unwrap();
     h.app.shell_queue.push_back(backitup_shell::ShellRequest {
         id: "1".into(),
         action: backitup_shell::ShellAction::Decompress,
-        paths: vec![dated(&h.root.join("out"), "BackItUp Backup", "zip")],
+        paths: vec![archive],
         created_at_ms: 0,
     });
     h.run(Vec::new());
@@ -870,69 +913,6 @@ fn the_size_tab_lists_the_largest_first_and_leaves_things_out() {
     assert!(h.sees("heavy"), "did not look inside");
     h.assert_layout("Size, inside a folder");
     assert!(h.sees("Back"));
-}
-
-#[test]
-fn a_destination_can_keep_its_own_number_of_copies() {
-    let mut h = Harness::new();
-    h.add_files_source();
-    let second = h.root.join("second");
-    fs::create_dir_all(&second).unwrap();
-    h.app.local_dir_draft = second.to_string_lossy().into();
-    h.app.connect_folder();
-    h.finish_job();
-    h.app.toasts.clear();
-    h.open("Destinations");
-    assert!(h.sees("Same as backup (1)"));
-    assert!(!h.sees("Number to keep"));
-    h.click("Custom");
-    assert!(h.sees("Number to keep"));
-    h.assert_layout("Destinations with a custom count");
-    h.app.upload_draft.keep.insert("local-folder".into(), 3);
-    h.app.upload_draft.set_copy("local-folder", true);
-    h.settle();
-    assert_eq!(h.config().upload.keep.get("local-folder"), Some(&3));
-
-    // One backup is kept, three copies of it at the destination.
-    for round in 0..4 {
-        fs::write(h.root.join("files").join("a.txt"), format!("{round}")).unwrap();
-        h.app.spawn_backup();
-        h.finish_job();
-        std::thread::sleep(Duration::from_millis(1100));
-    }
-    let count = |dir: &Path| {
-        fs::read_dir(dir)
-            .unwrap()
-            .filter_map(|entry| entry.ok())
-            .filter(|entry| entry.path().extension().is_some_and(|e| e == "zip"))
-            .count()
-    };
-    assert_eq!(count(&h.root.join("out")), 1);
-    assert_eq!(count(&second), 3);
-
-    h.click("Same as backup (1)");
-    assert!(h.config().upload.keep.is_empty());
-
-    // Lowered to one: the next copy removes the extras.
-    h.app.spawn_backup();
-    h.finish_job();
-    assert_eq!(count(&second), 1);
-}
-
-/// The newest "`stem` date-time.`ext`" file in `dir`.
-fn dated(dir: &std::path::Path, stem: &str, ext: &str) -> std::path::PathBuf {
-    let mut found: Vec<_> = std::fs::read_dir(dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| {
-            let name = path.file_name().unwrap().to_string_lossy();
-            name.starts_with(&format!("{stem} 20")) && name.ends_with(&format!(".{ext}"))
-        })
-        .collect();
-    found.sort();
-    found
-        .pop()
-        .unwrap_or_else(|| dir.join(format!("{stem} (missing).{ext}")))
 }
 
 #[test]

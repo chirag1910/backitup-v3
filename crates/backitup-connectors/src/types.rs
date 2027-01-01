@@ -39,6 +39,9 @@ pub struct UploadRequest {
     pub remote_name: String,
     /// Non-secret settings. Secrets live in the OS credential vault.
     pub settings: serde_json::Value,
+    /// The file this one takes the place of, as a receipt named it. Where
+    /// copies are files of their own, it is removed once this one is there.
+    pub replaces: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -146,33 +149,6 @@ pub trait Connector: Send + Sync {
         cancel: &CancelFlag,
         progress: Arc<dyn Fn(TransferProgress) + Send + Sync>,
     ) -> Result<UploadReceipt, ConnectorError>;
-    /// Delete the oldest dated copies of `base` so at most `keep` remain,
-    /// never touching `current` or files that are not dated copies of it.
-    fn prune(
-        &self,
-        _settings: &serde_json::Value,
-        _base: &str,
-        _current: &str,
-        _keep: u32,
-    ) -> Result<(), ConnectorError> {
-        Ok(())
-    }
-    /// Make room for `needed` bytes when only `free` were available, by deleting
-    /// the oldest dated copies of `base`: all that is needed in one go, and no
-    /// more. The newest older copy always stays, and nothing is deleted if
-    /// deleting every other would not be enough. `removed` is told each name.
-    /// Returns whether it is worth trying the copy again.
-    fn make_room(
-        &self,
-        _settings: &serde_json::Value,
-        _base: &str,
-        _current: &str,
-        _needed: u64,
-        _free: Option<i64>,
-        _removed: &mut dyn FnMut(&str),
-    ) -> Result<bool, ConnectorError> {
-        Ok(false)
-    }
     /// Remove cached credentials. Non-secret configuration is left intact.
     fn disconnect(&self, settings: &serde_json::Value) -> Result<(), ConnectorError>;
 }

@@ -2,8 +2,8 @@ use backitup_connectors::MemoryVault;
 use backitup_core::{ArchiveFormat, CompressionLevel, HookConfig, UploadConfig};
 use backitup_engine::JobControl;
 use backitup_service::{
-    default_archive_name, default_data_dir, normalize_source_path, AppService, JobEvent,
-    ServiceError,
+    default_archive_name, default_data_dir, normalize_source_path, AppService, Archive, JobEvent,
+    Restore, RestoreOptions, ServiceError,
 };
 use backitup_store::{HistoryFilter, RunStatus, Store};
 use serde_json::json;
@@ -100,19 +100,13 @@ fn full_backup_auto_upload_history_and_restore_workflow() {
     let outcome = result.outcome.as_ref().unwrap();
     assert_eq!(outcome.total_files, 2);
     assert_eq!(outcome.backed_up_files, 2);
-    assert_eq!(outcome.preload.hit_files, 2);
-    assert_eq!(
-        outcome.archive_path,
-        dated(&output, "Service Test", "tar.zst")
-    );
+    let backup = output.join("Service Test.bku");
+    assert_eq!(outcome.archive_path, backup);
+    let copy = cloud.join("Cloud Copy.bku");
     let transfer = &result.transfers[0];
     assert_eq!(transfer.status, RunStatus::Success);
     assert_eq!(transfer.connector_id, "local-folder");
-    assert!(dated(&cloud, "Cloud Copy", "tar.zst").is_file());
-    assert_eq!(
-        fs::read(dated(&cloud, "Cloud Copy", "tar.zst")).unwrap(),
-        fs::read(dated(&output, "Service Test", "tar.zst")).unwrap()
-    );
+    assert_eq!(fs::read(&copy).unwrap(), fs::read(&backup).unwrap());
     let collected = events(&rx);
     assert!(collected
         .iter()
@@ -124,7 +118,6 @@ fn full_backup_auto_upload_history_and_restore_workflow() {
         event,
         JobEvent::BackupFinished {
             status: RunStatus::Success,
-            preload_hit_files: 2,
             ..
         }
     )));
@@ -141,7 +134,6 @@ fn full_backup_auto_upload_history_and_restore_workflow() {
     assert_eq!(snapshot.exclusions, vec!["*.tmp"]);
     assert_eq!(snapshot.backups.len(), 1);
     assert_eq!(snapshot.backups[0].status, RunStatus::Success);
-    assert_eq!(snapshot.backups[0].preload_hit_files, 2);
     assert_eq!(snapshot.transfers.len(), 1);
     assert_eq!(snapshot.transfers[0].bytes_sent, outcome.archive_bytes);
     assert_eq!(snapshot.transfers[0].backup_run_id, Some(result.run_id));
@@ -168,43 +160,98 @@ fn full_backup_auto_upload_history_and_restore_workflow() {
     assert_eq!(snapshot.data_dir, root.join("data"));
     assert!(snapshot.db_path.is_file());
 
-    let info = svc
-        .inspect_archive(dated(&output, "Service Test", "tar.zst"))
-        .unwrap();
-    assert_eq!(info.files, 2);
-    assert!(info.total_uncompressed_bytes > 4000);
-    let (tx, rx) = mpsc::channel();
-    let report = svc
-        .verify_archive(
-            dated(&output, "Service Test", "tar.zst"),
-            &tx,
-            Arc::new(JobControl::new()),
-        )
-        .unwrap();
-    drop(tx);
-    assert_eq!(report.bytes_checked, info.total_uncompressed_bytes);
-    assert!(events(&rx)
-        .iter()
-        .any(|event| matches!(event, JobEvent::Verify(_))));
-
     let restore = root.join("restored");
-    let (tx, rx) = mpsc::channel();
-    let extracted = svc
-        .extract_archive(
-            dated(&output, "Service Test", "tar.zst"),
-            &restore,
-            false,
-            &tx,
-            Arc::new(JobControl::new()),
+    let mut archive = svc.open_backup(&backup, None).unwrap();
+    let point = archive.points()[0].id;
+    let report = archive
+        .restore(
+            &RestoreOptions {
+                point,
+                paths: Vec::new(),
+                to: Restore::Folder(restore.clone()),
+                overwrite: false,
+            },
+            &JobControl::new(),
+            &mut |_| {},
         )
         .unwrap();
-    drop(tx);
-    assert_eq!(extracted.files_extracted, 2);
-    assert!(events(&rx)
-        .iter()
-        .any(|event| matches!(event, JobEvent::Extract(_))));
+    assert_eq!(report.restored, 2);
     assert!(restore.join("Source").join("small.txt").is_file());
     assert!(!restore.join("Source").join("skip.tmp").exists());
+
+    // Nothing changed: no new date, nothing copied again.
+    let before = fs::read(&backup).unwrap();
+    let again = svc.run_backup(&mpsc::channel().0, None).unwrap();
+    assert_eq!(again.status, RunStatus::Success);
+    assert!(again.transfers.is_empty());
+    assert_eq!(fs::read(&backup).unwrap(), before);
+    assert_eq!(svc.open_backup(&backup, None).unwrap().points().len(), 1);
+    assert_eq!(
+        svc.list_backups(1, HistoryFilter::All).unwrap()[0].archive_bytes,
+        0
+    );
+    // A copy that went missing is made again.
+    fs::remove_file(&copy).unwrap();
+    let again = svc.run_backup(&mpsc::channel().0, None).unwrap();
+    assert_eq!(again.transfers.len(), 1);
+    assert!(copy.is_file());
+}
+
+#[test]
+fn a_file_this_plan_did_not_make_is_never_written_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let (svc, source, output, cloud) = fixture(dir.path());
+    configure_plan(&svc, &output);
+    connect_local(&svc, &cloud);
+    svc.add_source(&source.to_string_lossy()).unwrap();
+    let run = || svc.run_backup(&mpsc::channel().0, None).unwrap();
+    assert_eq!(run().status, RunStatus::Success);
+    let backup = output.join("Service Test.bku");
+    let copy = cloud.join("Cloud Copy.bku");
+    let first = fs::read(&backup).unwrap();
+
+    // An older copy of the file is put back: ask first.
+    fs::write(source.join("small.txt"), b"changed").unwrap();
+    assert_eq!(run().status, RunStatus::Success);
+    let second = fs::read(&backup).unwrap();
+    fs::write(&backup, &first).unwrap();
+    let refused = run();
+    assert_eq!(refused.status, RunStatus::Failed);
+    assert!(refused.error.unwrap().contains("older"));
+    assert_eq!(fs::read(&backup).unwrap(), first);
+    fs::write(&backup, &second).unwrap();
+
+    // The file goes missing: a new one is started, and the copy with the
+    // history is left alone until replacing it is asked for.
+    fs::remove_file(&backup).unwrap();
+    let held = fs::read(&copy).unwrap();
+    let started = run();
+    assert_eq!(started.status, RunStatus::Success);
+    assert_eq!(started.warnings.len(), 1);
+    assert!(started.upload_error.unwrap().contains("earlier backup"));
+    assert_eq!(fs::read(&copy).unwrap(), held);
+    svc.replace_copy("local-folder").unwrap();
+    assert!(run().upload_error.is_none());
+    assert_eq!(fs::read(&copy).unwrap(), fs::read(&backup).unwrap());
+
+    // Another file in its place is refused until it is taken on.
+    let mine = fs::read(&backup).unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let (theirs, theirs_source, theirs_out, _) = fixture(other.path());
+    configure_plan(&theirs, &theirs_out);
+    let mut config = theirs.load_config().unwrap();
+    config.upload.auto_upload = false;
+    theirs.save_config(&config).unwrap();
+    theirs.add_source(&theirs_source.to_string_lossy()).unwrap();
+    theirs.run_backup(&mpsc::channel().0, None).unwrap();
+    fs::copy(theirs_out.join("Service Test.bku"), &backup).unwrap();
+    assert!(!svc.is_own_backup(&backup).unwrap());
+    let refused = run();
+    assert_eq!(refused.status, RunStatus::Failed);
+    assert_ne!(fs::read(&backup).unwrap(), mine);
+    svc.adopt_backup_file().unwrap();
+    assert!(svc.is_own_backup(&backup).unwrap());
+    assert_eq!(run().status, RunStatus::Success);
 }
 
 #[test]
@@ -500,7 +547,7 @@ fn configuration_sources_exclusions_and_history_helpers() {
         Err(ServiceError::Store(_))
     ));
     config.backup.archive_name = "Good name".into();
-    config.backup.preload_cache_gb = 0.0;
+    config.backup.preload_cache_gb = -1.0;
     assert!(svc.save_config(&config).is_err());
     assert!(normalize_source_path("").is_err());
     assert_eq!(default_archive_name(), "BackItUp Backup");
@@ -608,196 +655,39 @@ fn registry_can_be_injected_and_empty_registry_has_no_connectors() {
 }
 
 #[test]
-fn encrypted_archive_round_trip_requires_the_right_password() {
+fn passwords_can_be_turned_on_changed_and_turned_off() {
     let dir = tempfile::tempdir().unwrap();
     let (svc, source, output, _cloud) = fixture(dir.path());
     configure_plan(&svc, &output);
     let mut config = svc.load_config().unwrap();
-    config.backup.archive_name = "Encrypted Test".into();
-    config.backup.format = ArchiveFormat::Zip;
-    config.backup.compression = CompressionLevel::None;
-    config.backup.allow_file_preload = false;
+    config.upload.auto_upload = false;
+    svc.save_config(&config).unwrap();
+    svc.add_source(&source.to_string_lossy()).unwrap();
+    let backup = output.join("Service Test.bku");
+    let run = || svc.run_backup(&mpsc::channel().0, None).unwrap();
+    assert_eq!(run().status, RunStatus::Success);
+    assert!(Archive::open(&backup, None).is_ok());
+
     config.backup.encrypt = true;
-    config.upload.auto_upload = false;
     svc.save_config(&config).unwrap();
-    svc.add_source(&source.to_string_lossy()).unwrap();
-    svc.add_exclusion("*.tmp").unwrap();
-    svc.set_archive_password("correct horse battery staple")
-        .unwrap();
-    assert!(
-        svc.snapshot(HistoryFilter::All, 1)
-            .unwrap()
-            .archive_password_set
-    );
+    assert!(matches!(
+        svc.run_backup(&mpsc::channel().0, None),
+        Err(ServiceError::Config(_))
+    ));
+    svc.set_archive_password("first").unwrap();
+    assert_eq!(run().status, RunStatus::Success);
+    assert!(Archive::open(&backup, None).is_err());
+    assert!(Archive::open(&backup, Some("first")).is_ok());
 
-    let (tx, _rx) = mpsc::channel();
-    let result = svc.run_backup(&tx, None).unwrap();
-    assert_eq!(result.status, RunStatus::Success);
-    assert!(result.warnings.is_empty());
-    let outcome = result.outcome.as_ref().unwrap();
-    let name = outcome.archive_path.file_name().unwrap().to_string_lossy();
-    assert!(
-        name.starts_with("Encrypted Test 20") && name.ends_with(".zip.age"),
-        "{name}"
-    );
-    let archive = outcome.archive_path.clone();
-    assert!(archive.is_file());
-    let ciphertext = fs::read(&archive).unwrap();
-    assert!(
-        ciphertext.starts_with(b"age-encryption.org/v1"),
-        "not an age container"
-    );
-    assert!(
-        !ciphertext.starts_with(b"PK"),
-        "archive leaked as plaintext ZIP"
-    );
-    assert_eq!(outcome.archive_bytes, ciphertext.len() as u64);
-    let entries: Vec<_> = fs::read_dir(&output)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
-        .collect();
-    assert_eq!(entries.len(), 1);
-    assert_eq!(
-        output.join(&entries[0]),
-        dated(&output, "Encrypted Test", "zip.age")
-    );
-    assert!(!dir.path().join("plain.zip").exists());
+    svc.set_archive_password("second").unwrap();
+    assert!(Archive::open(&backup, Some("first")).is_err());
+    assert!(Archive::open(&backup, Some("second")).is_ok());
+    assert_eq!(run().status, RunStatus::Success);
 
-    let encrypted_size = ciphertext.len() as u64;
-    let info = svc
-        .inspect_archive_with_password(&archive, Some("correct horse battery staple"))
-        .unwrap();
-    assert_eq!(info.format, "ZIP");
-    assert_eq!(info.files, 2);
-    assert_eq!(info.archive_bytes, encrypted_size);
-    let wrong = svc
-        .inspect_archive_with_password(&archive, Some("wrong password"))
-        .unwrap_err();
-    assert!(
-        matches!(wrong, ServiceError::InvalidInput(message) if message.contains("incorrect") || message.contains("damaged"))
-    );
-
-    let (tx, _rx) = mpsc::channel();
-    let report = svc
-        .verify_archive_with_password(
-            &archive,
-            Some("correct horse battery staple"),
-            &tx,
-            Arc::new(JobControl::new()),
-        )
-        .unwrap();
-    assert_eq!(report.info.archive_bytes, encrypted_size);
-    assert!(report.warnings.is_empty());
-
-    let restored = dir.path().join("encrypted-restore");
-    let (tx, _rx) = mpsc::channel();
-    let extracted = svc
-        .extract_archive_with_password(
-            &archive,
-            &restored,
-            false,
-            Some("correct horse battery staple"),
-            &tx,
-            Arc::new(JobControl::new()),
-        )
-        .unwrap();
-    assert_eq!(extracted.files_extracted, 2);
-    assert_eq!(
-        fs::read(restored.join("Source").join("small.txt")).unwrap(),
-        b"small file"
-    );
-    assert!(!restored.join("Source").join("skip.tmp").exists());
-
-    // Without the vault entry or explicit password, the encrypted archive
-    // cannot silently be treated as a normal ZIP.
-    let empty_vault =
-        AppService::with_vault(dir.path().join("data"), Arc::new(MemoryVault::new())).unwrap();
-    let missing = empty_vault
-        .inspect_archive_with_password(&archive, None)
-        .unwrap_err();
-    assert!(matches!(missing, ServiceError::Config(_)));
-
-    svc.clear_archive_password().unwrap();
-    assert!(!svc.has_archive_password().unwrap());
-    let (tx, _rx) = mpsc::channel();
-    let error = svc.run_backup(&tx, None).unwrap_err();
-    assert!(matches!(error, ServiceError::Config(_)));
-}
-
-#[test]
-fn timestamped_snapshots_are_pruned_to_the_configured_count() {
-    let dir = tempfile::tempdir().unwrap();
-    let (svc, source, output, _cloud) = fixture(dir.path());
-    configure_plan(&svc, &output);
-    let mut config = svc.load_config().unwrap();
-    config.backup.archive_name = "Snapshot Test".into();
-    config.backup.format = ArchiveFormat::Zip;
-    config.backup.compression = CompressionLevel::None;
-    config.backup.allow_file_preload = false;
-    config.backup.keep_snapshots = 3;
-    config.upload.auto_upload = false;
+    config.backup.encrypt = false;
     svc.save_config(&config).unwrap();
-    svc.add_source(&source.to_string_lossy()).unwrap();
-    svc.add_exclusion("*.tmp").unwrap();
-
-    let mut paths = Vec::new();
-    for _ in 0..4 {
-        let (tx, _rx) = mpsc::channel();
-        let result = svc.run_backup(&tx, None).unwrap();
-        assert_eq!(result.status, RunStatus::Success);
-        let path = result.archive_path.unwrap();
-        assert!(path.is_file());
-        paths.push(path);
-    }
-    assert!(paths[0] != paths[1] && paths[1] != paths[2] && paths[2] != paths[3]);
-    for path in &paths {
-        let name = path.file_name().unwrap().to_string_lossy();
-        assert!(name.starts_with("Snapshot Test 20"), "{name}");
-        assert!(name.ends_with(".zip"), "{name}");
-    }
-    assert!(!paths[0].exists(), "oldest snapshot should be pruned");
-    for path in &paths[1..] {
-        assert!(path.is_file());
-    }
-    let on_disk: Vec<_> = fs::read_dir(&output)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .collect();
-    assert_eq!(on_disk.len(), 3);
-    assert!(
-        !config.archive_path().exists(),
-        "multi-snapshot mode must not use the fixed overwrite path"
-    );
-
-    // Lowered to one: the next backup removes the dated files.
-    config.backup.keep_snapshots = 1;
-    svc.save_config(&config).unwrap();
-    let (tx, _rx) = mpsc::channel();
-    svc.run_backup(&tx, None).unwrap();
-    let left: Vec<_> = fs::read_dir(&output)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .collect();
-    assert_eq!(left, vec![dated(&output, "Snapshot Test", "zip")]);
-    assert_eq!(
-        svc.list_backups(10, HistoryFilter::Success).unwrap().len(),
-        5
-    );
-
-    config.backup.keep_snapshots = 2;
-    svc.save_config(&config).unwrap();
-    let (tx, _rx) = mpsc::channel();
-    let fifth = svc.run_backup(&tx, None).unwrap();
-    assert_eq!(fifth.status, RunStatus::Success);
-    let remaining: Vec<_> = fs::read_dir(&output)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .collect();
-    assert_eq!(remaining.len(), 2);
-    assert!(fifth.archive_path.unwrap().is_file());
-    for path in &remaining {
-        svc.inspect_archive(path).unwrap();
-    }
+    assert_eq!(run().status, RunStatus::Success);
+    assert!(Archive::open(&backup, None).is_ok());
 }
 
 #[test]
@@ -828,99 +718,6 @@ fn one_failing_destination_does_not_stop_the_others() {
         .transfers
         .iter()
         .any(|copy| copy.connector_id == "local-folder" && copy.status == RunStatus::Success));
-}
-
-/// The newest "`stem` date-time.`ext`" file in `dir`.
-fn dated(dir: &std::path::Path, stem: &str, ext: &str) -> std::path::PathBuf {
-    let mut found: Vec<_> = std::fs::read_dir(dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| {
-            let name = path.file_name().unwrap().to_string_lossy();
-            name.starts_with(&format!("{stem} 20")) && name.ends_with(&format!(".{ext}"))
-        })
-        .collect();
-    found.sort();
-    found
-        .pop()
-        .unwrap_or_else(|| dir.join(format!("{stem} (missing).{ext}")))
-}
-
-#[test]
-fn cleared_history_is_still_counted_when_old_backups_are_removed() {
-    let dir = tempfile::tempdir().unwrap();
-    let (svc, source, output, _cloud) = fixture(dir.path());
-    configure_plan(&svc, &output);
-    let mut config = svc.load_config().unwrap();
-    config.backup.archive_name = "Kept".into();
-    config.backup.format = ArchiveFormat::Zip;
-    config.backup.keep_snapshots = 3;
-    config.upload.auto_upload = false;
-    svc.save_config(&config).unwrap();
-    svc.add_source(&source.to_string_lossy()).unwrap();
-    let run = || {
-        let (tx, _rx) = mpsc::channel();
-        let result = svc.run_backup(&tx, None).unwrap();
-        assert_eq!(result.status, RunStatus::Success);
-    };
-    run();
-    run();
-    svc.clear_history().unwrap();
-    assert!(svc.list_backups(10, HistoryFilter::All).unwrap().is_empty());
-
-    config.backup.keep_snapshots = 1;
-    svc.save_config(&config).unwrap();
-    run();
-    assert_eq!(fs::read_dir(&output).unwrap().count(), 1);
-    assert_eq!(svc.list_backups(10, HistoryFilter::All).unwrap().len(), 1);
-}
-
-#[test]
-fn copying_the_latest_backup_takes_this_plans_own() {
-    let temp = tempfile::tempdir().unwrap();
-    let service = service(temp.path());
-    let back_up = |service: &AppService, name: &str| {
-        let source = temp.path().join(format!("{name}.txt"));
-        std::fs::write(&source, name.repeat(50)).unwrap();
-        service.add_source(&source.to_string_lossy()).unwrap();
-        let mut config = service.load_config().unwrap();
-        config.backup.save_location = temp.path().join("out");
-        config.backup.archive_name = name.into();
-        config.upload.remote_name = name.into();
-        service.save_config(&config).unwrap();
-        let (events, _rx) = std::sync::mpsc::channel();
-        service.run_backup(&events, None).unwrap();
-    };
-    back_up(&service, "Mine");
-    let other = service.create_plan("Theirs", None).unwrap();
-    back_up(&service.for_plan(other).unwrap(), "Theirs");
-
-    let copies = temp.path().join("copies");
-    std::fs::create_dir_all(&copies).unwrap();
-    connect_local(&service, &copies);
-    let (events, _rx) = std::sync::mpsc::channel();
-    service
-        .run_upload_latest(Some("local-folder"), &events, Default::default())
-        .unwrap();
-    // The copy is named for this plan either way, so compare what is in it.
-    let only = |dir: &Path, start: &str| -> Vec<u8> {
-        let found: Vec<_> = std::fs::read_dir(dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| {
-                path.file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .starts_with(start)
-            })
-            .collect();
-        assert_eq!(found.len(), 1, "{found:?}");
-        std::fs::read(&found[0]).unwrap()
-    };
-    assert_eq!(
-        only(&copies, "Mine "),
-        only(&temp.path().join("out"), "Mine ")
-    );
 }
 
 #[test]

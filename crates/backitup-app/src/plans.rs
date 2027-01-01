@@ -85,6 +85,15 @@ impl BackitupApp {
                 return;
             }
         }
+        if std::mem::take(&mut self.delete_backup_too) {
+            let removed = self
+                .service
+                .for_plan(id)
+                .and_then(|theirs| theirs.delete_backup_file());
+            if let Err(err) = removed {
+                self.toast(ToastKind::Error, format!("Couldn't delete its backup: {err}"));
+            }
+        }
         if let Err(err) = self.service.delete_plan(id) {
             self.toast(ToastKind::Error, err.to_string());
         }
@@ -224,6 +233,7 @@ impl BackitupApp {
                 self.add_plan(&format!("{name} copy"), Some(id));
             }
             Some(Choice::Delete(id, name)) => {
+                self.delete_backup_too = false;
                 self.confirm = Some(ConfirmAction::DeletePlan { id, name });
             }
             Some(Choice::Save) => {

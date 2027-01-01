@@ -10,7 +10,7 @@ pub const DATABASE_FILE: &str = "backitup.db";
 pub const SCHEMA_VERSION: i64 = 4;
 /// Upper bound for retained snapshots per archive name. One means the
 /// historical single-file overwrite behaviour.
-pub const MAX_KEEP_SNAPSHOTS: u32 = 1000;
+pub const MAX_KEEP_DAYS: u32 = 365;
 /// The most times a day one plan can run: Windows allows a task this many.
 pub const MAX_TIMES: usize = 48;
 
@@ -176,30 +176,6 @@ impl WindowMaterial {
     }
 }
 
-/// What to do when a backup runs out of space while writing, and older
-/// snapshots of the same archive base are available to reclaim.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum DiskFullPolicy {
-    /// Leave every existing archive intact and report the failed run.
-    #[default]
-    Fail,
-    /// Remove the oldest retained snapshot(s) only after a write actually
-    /// fails with a storage-full error, then retry; never pre-emptively.
-    DeleteOldest,
-}
-
-impl DiskFullPolicy {
-    pub const ALL: [Self; 2] = [Self::Fail, Self::DeleteOldest];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Fail => "Fail current backup",
-            Self::DeleteOldest => "Delete oldest snapshot",
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HookConfig {
@@ -218,21 +194,19 @@ impl HookConfig {
 pub struct BackupConfig {
     pub save_location: PathBuf,
     pub archive_name: String,
+    /// Used by the Compress tool. Backups are always `.bku`.
     pub format: ArchiveFormat,
     pub compression: CompressionLevel,
     pub skip_files_on_error: bool,
     pub allow_file_preload: bool,
+    /// Memory for reading ahead. `0` means a quarter of what is installed.
     pub preload_cache_gb: f64,
     /// Respect the repository's `.gitignore` hierarchy and `.git/info/exclude`
     /// while walking folders. Explicit selected files are still included.
     pub respect_gitignore: bool,
-    /// Number of successful snapshots to keep for this archive base. `1`
-    /// overwrites one fixed name, matching the pre-snapshot behaviour.
-    pub keep_snapshots: u32,
-    /// Action to take if writing an archive or its encrypted container fails
-    /// because storage is full.
-    pub on_disk_full: DiskFullPolicy,
-    /// Wrap finished archives in a password-encrypted age container.
+    /// Restore points are kept for this many days, plus the one before.
+    pub keep_days: u32,
+    /// Protect the backup with a password.
     pub encrypt: bool,
     pub on_success: HookConfig,
     pub on_failure: HookConfig,
@@ -246,11 +220,10 @@ impl Default for BackupConfig {
             format: ArchiveFormat::Zip,
             compression: CompressionLevel::None,
             skip_files_on_error: false,
-            allow_file_preload: false,
-            preload_cache_gb: 1.0,
+            allow_file_preload: true,
+            preload_cache_gb: 0.0,
             respect_gitignore: false,
-            keep_snapshots: 1,
-            on_disk_full: DiskFullPolicy::Fail,
+            keep_days: 30,
             encrypt: false,
             on_success: HookConfig::default(),
             on_failure: HookConfig::default(),
@@ -373,12 +346,6 @@ pub struct UploadConfig {
     #[serde(alias = "connector_id", deserialize_with = "one_or_many")]
     pub connector_ids: Vec<String>,
     pub remote_name: String,
-    /// Destinations that keep their own number of copies. The others follow
-    /// the number of backups kept.
-    pub keep: std::collections::BTreeMap<String, u32>,
-    /// What a destination does when it is full. The others do what the backup
-    /// does when its drive is full.
-    pub on_full: std::collections::BTreeMap<String, DiskFullPolicy>,
     pub on_success: HookConfig,
     pub on_failure: HookConfig,
 }
@@ -389,8 +356,6 @@ impl Default for UploadConfig {
             auto_upload: false,
             connector_ids: Vec::new(),
             remote_name: DEFAULT_ARCHIVE_NAME.to_string(),
-            keep: Default::default(),
-            on_full: Default::default(),
             on_success: HookConfig::default(),
             on_failure: HookConfig::default(),
         }
@@ -400,16 +365,6 @@ impl Default for UploadConfig {
 impl UploadConfig {
     pub fn copies_to(&self, id: &str) -> bool {
         self.auto_upload && self.connector_ids.iter().any(|one| one == id)
-    }
-
-    /// How many copies `id` keeps, when `backups` backups are kept.
-    pub fn keep_for(&self, id: &str, backups: u32) -> u32 {
-        self.keep.get(id).copied().unwrap_or(backups)
-    }
-
-    /// What `id` does when full, when the backup's own drive does `backups`.
-    pub fn full_policy(&self, id: &str, backups: DiskFullPolicy) -> DiskFullPolicy {
-        self.on_full.get(id).copied().unwrap_or(backups)
     }
 
     /// Turn copying to one destination on or off, leaving the others alone.
@@ -457,7 +412,7 @@ impl AppConfig {
             ));
         }
         if !self.backup.preload_cache_gb.is_finite()
-            || self.backup.preload_cache_gb <= 0.0
+            || self.backup.preload_cache_gb < 0.0
             || self.backup.preload_cache_gb > 256.0
         {
             return Err(CoreError::InvalidConfig(
@@ -465,15 +420,9 @@ impl AppConfig {
             ));
         }
         self.schedule.check()?;
-        let kept = 1..=MAX_KEEP_SNAPSHOTS;
-        if self.upload.keep.values().any(|keep| !kept.contains(keep)) {
+        if !(1..=MAX_KEEP_DAYS).contains(&self.backup.keep_days) {
             return Err(CoreError::InvalidConfig(format!(
-                "copies to keep must be between 1 and {MAX_KEEP_SNAPSHOTS}"
-            )));
-        }
-        if self.backup.keep_snapshots == 0 || self.backup.keep_snapshots > MAX_KEEP_SNAPSHOTS {
-            return Err(CoreError::InvalidConfig(format!(
-                "snapshots to keep must be between 1 and {MAX_KEEP_SNAPSHOTS}"
+                "history must be kept for 1 to {MAX_KEEP_DAYS} days"
             )));
         }
         validate_archive_name(&self.upload.remote_name)?;
@@ -494,6 +443,13 @@ impl AppConfig {
         } else {
             base.to_string()
         }
+    }
+
+    /// The backup file of this plan.
+    pub fn backup_path(&self) -> PathBuf {
+        self.backup
+            .save_location
+            .join(format!("{}.bku", self.archive_stem()))
     }
 
     /// Absolute or relative path of the fixed local backup archive. For
@@ -564,7 +520,7 @@ pub fn version_stamp(name: &str, base: &str) -> Option<String> {
 
 pub fn strip_archive_extensions(name: &str) -> String {
     let lower = name.to_ascii_lowercase();
-    for suffix in [".tar.zst", ".tar.zstd", ".zip", ".tar", ".zst"] {
+    for suffix in [".bku", ".tar.zst", ".tar.zstd", ".zip", ".tar", ".zst"] {
         if lower.ends_with(suffix) && name.len() > suffix.len() {
             return name[..name.len() - suffix.len()].to_string();
         }
@@ -716,29 +672,33 @@ mod tests {
     fn new_defaults_preserve_old_behavior() {
         let config = AppConfig::default();
         assert!(!config.backup.respect_gitignore);
-        assert_eq!(config.backup.keep_snapshots, 1);
-        assert_eq!(config.backup.on_disk_full, DiskFullPolicy::Fail);
+        assert_eq!(config.backup.keep_days, 30);
+        assert!(config.backup.allow_file_preload);
         assert!(!config.backup.encrypt);
         assert!(config.general.allow_notifications);
         assert_eq!(config.general.window_material, WindowMaterial::Mica);
-        assert_eq!(config.archive_file_name(), "BackItUp Backup.zip");
+        assert!(config.backup_path().ends_with("BackItUp Backup.bku"));
+    }
+
+    #[test]
+    fn settings_that_are_gone_are_ignored() {
+        let old: AppConfig = serde_json::from_str(
+            r#"{"backup":{"keep_snapshots":10,"on_disk_full":"delete-oldest"},
+                "upload":{"keep":{"google-drive":2},"on_full":{}}}"#,
+        )
+        .unwrap();
+        assert_eq!(old.backup.keep_days, 30);
     }
 
     #[test]
     fn retention_and_material_settings_validate() {
         let mut config = AppConfig::default();
-        config.backup.keep_snapshots = 0;
+        config.backup.keep_days = 0;
         assert!(config.validate().is_err());
-        config.backup.keep_snapshots = MAX_KEEP_SNAPSHOTS + 1;
+        config.backup.keep_days = MAX_KEEP_DAYS + 1;
         assert!(config.validate().is_err());
-        config.backup.keep_snapshots = 5;
+        config.backup.keep_days = 5;
         assert!(config.validate().is_ok());
-        assert_eq!(config.upload.keep_for("google-drive", 5), 5);
-        config.upload.keep.insert("google-drive".into(), 2);
-        assert_eq!(config.upload.keep_for("google-drive", 5), 2);
-        config.upload.keep.insert("google-drive".into(), 0);
-        assert!(config.validate().is_err());
-        config.upload.keep.clear();
         let times: Vec<u16> = (0..=MAX_TIMES as u16).collect();
         config.schedule.set_times(&times);
         assert!(config.validate().is_err(), "one time too many");
@@ -747,10 +707,6 @@ mod tests {
         assert_eq!(
             WindowMaterial::ALL.map(WindowMaterial::label),
             ["Acrylic", "Mica", "Glass", "Solid"]
-        );
-        assert_eq!(
-            DiskFullPolicy::ALL.map(DiskFullPolicy::label),
-            ["Fail current backup", "Delete oldest snapshot"]
         );
     }
 }

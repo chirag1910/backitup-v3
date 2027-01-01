@@ -25,6 +25,9 @@ pub enum ServiceError {
     InvalidInput(String),
     #[error("scheduler: {0}")]
     Scheduler(String),
+    /// Writing would lose history that may not be anywhere else.
+    #[error("{0}")]
+    DifferentHistory(String),
 }
 
 pub type Result<T> = std::result::Result<T, ServiceError>;

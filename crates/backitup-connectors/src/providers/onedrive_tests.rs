@@ -240,6 +240,7 @@ fn a_large_file_goes_up_in_parts_and_a_failed_part_is_sent_again() {
                 source,
                 remote_name: "A b#.zip".into(),
                 settings: server.settings(),
+                replaces: None,
             },
             &CancelFlag::new(),
             quiet(),
@@ -286,6 +287,7 @@ fn a_refused_upload_says_why_and_is_cleaned_up() {
                 source,
                 remote_name: "a.zip".into(),
                 settings: server.settings(),
+                replaces: None,
             },
             &CancelFlag::new(),
             quiet(),
@@ -293,42 +295,4 @@ fn a_refused_upload_says_why_and_is_cleaned_up() {
         .unwrap_err();
     assert!(error.to_string().contains("Insufficient space"), "{error}");
     assert!(server.seen().iter().any(|r| r.method == "DELETE"));
-}
-
-#[test]
-fn only_the_oldest_copies_are_removed() {
-    let server = Server::start(Box::new(|request, base| {
-        if request.target.starts_with("/token") {
-            (200, token(1))
-        } else if request.method == "DELETE" {
-            (204, json!({}))
-        } else if request.target.contains("page=2") {
-            (
-                200,
-                json!({"value": [{"id": "old", "name": "Cloud 20261201-090000.zip"}]}),
-            )
-        } else {
-            (
-                200,
-                json!({
-                    "value": [
-                        {"id": "new", "name": "Cloud 20261229-090000.zip"},
-                        {"id": "mid", "name": "Cloud 20261228-090000.zip"},
-                        {"id": "other", "name": "photo.jpg"}
-                    ],
-                    "@odata.nextLink": format!("{base}/graph/children?page=2")
-                }),
-            )
-        }
-    }));
-    connected(&MemoryVault::new())
-        .prune(&server.settings(), "Cloud", "Cloud 20261229-090000.zip", 2)
-        .unwrap();
-    let deleted: Vec<_> = server
-        .seen()
-        .into_iter()
-        .filter(|r| r.method == "DELETE")
-        .map(|r| r.target)
-        .collect();
-    assert_eq!(deleted, ["/graph/me/drive/items/old"]);
 }

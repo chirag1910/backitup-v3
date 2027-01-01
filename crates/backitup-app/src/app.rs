@@ -3,8 +3,8 @@ use crate::theme::{self, Palette};
 use backitup_connectors::{CancelFlag, TransferProgress};
 use backitup_core::{
     format_bytes, format_duration, format_speed, ArchiveFormat, BackupConfig, CompressionLevel,
-    DiskFullPolicy, GraphicsApi, HookConfig, ThemePreference, UploadConfig, WindowMaterial,
-    MAX_KEEP_SNAPSHOTS, MAX_TIMES,
+    GraphicsApi, HookConfig, ThemePreference, UploadConfig, WindowMaterial, MAX_KEEP_DAYS,
+    MAX_TIMES,
 };
 use backitup_engine::{
     ArchiveInfo, BackupPhase, BackupProgress, ExtractOutcome, ExtractProgress, JobControl,
@@ -42,6 +42,7 @@ enum Page {
     Files,
     Backup,
     Destinations,
+    Restore,
     Tools,
     History,
     Settings,
@@ -54,6 +55,7 @@ impl Page {
             Self::Files => "Files",
             Self::Backup => "Backup",
             Self::Destinations => "Destinations",
+            Self::Restore => "Restore",
             Self::Tools => "Tools",
             Self::History => "History",
             Self::Settings => "Settings",
@@ -66,6 +68,7 @@ impl Page {
             Self::Files => Icon::Folder,
             Self::Backup => Icon::Shield,
             Self::Destinations => Icon::Cloud,
+            Self::Restore => Icon::Download,
             Self::Tools => Icon::Archive,
             Self::History => Icon::Clock,
             Self::Settings => Icon::Settings,
@@ -101,6 +104,10 @@ enum ConfirmAction {
     Disconnect { id: String, name: String },
     ResetSettings,
     DeletePlan { id: i64, name: String },
+    /// Keeping fewer days would drop dates that are there now.
+    ShortenHistory { days: u32, dropped: usize },
+    DeleteEverywhere { paths: Vec<String> },
+    Reencrypt,
     Quit,
 }
 
@@ -111,6 +118,8 @@ enum ActiveJobKind {
     Upload { connector_id: String },
     Verify,
     Extract,
+    /// Rewriting the backup file itself.
+    Rewrite,
     Connect { connector_id: String },
     Schedule,
 }
@@ -146,6 +155,12 @@ enum WorkerDone {
     Upload(std::result::Result<UploadJobResult, String>),
     Verify(std::result::Result<VerifyReport, String>),
     Extract(std::result::Result<ExtractOutcome, String>),
+    Restored {
+        result: std::result::Result<backitup_service::RestoreReport, String>,
+        folder: Option<PathBuf>,
+    },
+    Checked(std::result::Result<backitup_service::CheckReport, String>),
+    Rewritten(std::result::Result<&'static str, String>),
     Connect {
         connector_id: String,
         result: std::result::Result<ConnectorRecord, String>,
@@ -219,8 +234,17 @@ pub struct BackitupApp {
     /// Files page: 0 shows what is included, 1 what is excluded.
     sources_tab: usize,
     sizes: sizes::Sizes,
-    /// Tools page: restore, compress or extract.
+    /// Tools page: compress or extract.
     tool_tab: usize,
+    restore: restore::RestoreState,
+    /// Delete a plan's backup file along with the plan.
+    delete_backup_too: bool,
+    /// A password was changed, so copies elsewhere still have the old one.
+    password_changed: bool,
+    /// How each connected destination stands, and why the next backup
+    /// would stop, as of the last reload.
+    copy_states: Vec<(String, backitup_service::CopyState)>,
+    backup_conflict: Option<String>,
     backup_advanced: bool,
     copy_advanced: bool,
     /// Why the latest change could not be saved.
@@ -381,6 +405,11 @@ impl BackitupApp {
             sources_tab: 0,
             sizes: Default::default(),
             tool_tab: 0,
+            restore: Default::default(),
+            delete_backup_too: false,
+            password_changed: false,
+            copy_states: Vec::new(),
+            backup_conflict: None,
             backup_advanced: false,
             copy_advanced: false,
             save_error: None,
@@ -467,6 +496,7 @@ impl BackitupApp {
             app.start_update_check(ctx);
         }
         app.load_history(0);
+        app.check_backup_files();
         app.load_connector_draft();
         app.started_graphics = app.snapshot.config.general.graphics;
         // For a first run only; someone with files chosen knows the way.
@@ -553,6 +583,7 @@ impl BackitupApp {
         let upload_clean = !self.upload_dirty();
         self.snapshot = snapshot;
         self.load_history(self.history.page);
+        self.check_backup_files();
         if backup_clean {
             self.load_backup_draft();
         }
@@ -560,6 +591,23 @@ impl BackitupApp {
             self.upload_draft = self.snapshot.config.upload.clone();
         }
         Ok(())
+    }
+
+    /// Look at the backup file and what each destination has.
+    fn check_backup_files(&mut self) {
+        // A file that cannot be read says so when it is used.
+        self.backup_conflict = self.service.backup_conflict().ok().flatten();
+        self.copy_states = self
+            .snapshot
+            .connectors
+            .iter()
+            .filter(|view| view.status.connected)
+            .filter_map(|view| {
+                let id = view.descriptor.id.to_string();
+                let state = self.service.copy_state(&id).ok()?;
+                Some((id, state))
+            })
+            .collect();
     }
 
     /// Read the page of history now on screen.
@@ -635,9 +683,29 @@ impl BackitupApp {
             self.upload_draft.clone(),
         );
         if self.save_attempt.as_ref() != Some(&drafts) {
+            if self.asks_before_shortening() {
+                return;
+            }
             self.flush_drafts();
             self.save_attempt = Some(drafts);
         }
+    }
+
+    /// Fewer days drops dates for good, so that is asked about first. The
+    /// old number is put back until the answer.
+    fn asks_before_shortening(&mut self) -> bool {
+        let days = self.backup_draft.keep_days;
+        let saved = self.snapshot.config.backup.keep_days;
+        if days >= saved {
+            return false;
+        }
+        let dropped = self.service.dates_dropped(days).unwrap_or(0);
+        if dropped == 0 {
+            return false;
+        }
+        self.backup_draft.keep_days = saved;
+        self.confirm = Some(ConfirmAction::ShortenHistory { days, dropped });
+        true
     }
 
     /// The daily backup switch and time apply as soon as they change.
@@ -901,6 +969,37 @@ impl BackitupApp {
         }
     }
 
+    /// Run a job on a thread of its own, shown in the progress window.
+    fn spawn_task(
+        &mut self,
+        kind: ActiveJobKind,
+        work: impl FnOnce(mpsc::Sender<JobEvent>, Arc<JobControl>) -> WorkerDone + Send + 'static,
+    ) {
+        if self.is_busy() {
+            return;
+        }
+        let (event_tx, event_rx) = mpsc::channel::<JobEvent>();
+        let (done_tx, done_rx) = mpsc::channel::<WorkerDone>();
+        let control = Arc::new(JobControl::new());
+        let worker_control = Arc::clone(&control);
+        let spawned = std::thread::Builder::new()
+            .name("backitup-task".into())
+            .spawn(move || {
+                let _ = done_tx.send(work(event_tx, worker_control));
+            });
+        match spawned {
+            Ok(_) => {
+                self.event_rx = Some(event_rx);
+                self.done_rx = Some(done_rx);
+                self.job_control = Some(control);
+                self.upload_cancel = None;
+                self.job_hidden = false;
+                self.active_job = Some(ActiveJob::new(kind));
+            }
+            Err(err) => self.toast(ToastKind::Error, format!("Couldn't start: {err}")),
+        }
+    }
+
     fn last_run_summary(&self) -> String {
         self.snapshot
             .backups
@@ -908,8 +1007,8 @@ impl BackitupApp {
             .map(|run| {
                 format!(
                     "{}  ·  {}  ·  {}",
-                    plural(run.backed_up_files as usize, "file"),
-                    format_bytes(run.archive_bytes),
+                    plural(run.total_files as usize, "file"),
+                    size_or_unchanged(run.archive_bytes),
                     format_duration(Duration::from_millis(run.duration_ms))
                 )
             })
@@ -1463,6 +1562,15 @@ impl BackitupApp {
             self.job_hidden = false;
             self.show_window(ctx);
         }
+        let opened = self.snapshot.data_dir.join("open-request");
+        if opened.is_file() {
+            let file = fs::read_to_string(&opened).unwrap_or_default();
+            let _ = fs::remove_file(&opened);
+            if !file.trim().is_empty() {
+                self.restore_from(PathBuf::from(file.trim()), restore::At::Latest);
+                self.show_window(ctx);
+            }
+        }
         while let Some(asked) = self.tray.as_ref().and_then(tray::Tray::next) {
             // The icon brings back a progress window that was closed to it.
             self.job_hidden = false;
@@ -1902,6 +2010,29 @@ impl BackitupApp {
 
     fn handle_done(&mut self, done: WorkerDone, ctx: &Context) {
         match done {
+            WorkerDone::Restored { result, folder } => self.restored(result, folder),
+            WorkerDone::Checked(result) => self.checked(result),
+            WorkerDone::Rewritten(result) => {
+                if let Err(err) = self.reload() {
+                    self.toast(ToastKind::Error, err);
+                }
+                self.finished = Some(match result {
+                    Ok(done) => {
+                        // What was on screen is no longer what the file holds.
+                        if self.restore.loaded.is_some() {
+                            self.restore.ticked.clear();
+                            if let Some(file) = self.restore.file.clone() {
+                                self.restore = Default::default();
+                                let page = self.page;
+                                self.restore_from(file, restore::At::Latest);
+                                self.page = page;
+                            }
+                        }
+                        ended(RunStatus::Success, "Backup rewritten", done)
+                    }
+                    Err(err) => ended(RunStatus::Failed, "That didn't work", &friendly(&err)),
+                });
+            }
             WorkerDone::Backup(result) => {
                 if let Err(err) = self.reload() {
                     self.toast(ToastKind::Error, err);
@@ -2124,6 +2255,38 @@ impl BackitupApp {
 
     fn confirm_action(&mut self, ctx: &Context, action: ConfirmAction) {
         match action {
+            ConfirmAction::ShortenHistory { days, .. } => {
+                self.backup_draft.keep_days = days;
+                self.flush_drafts();
+                self.save_attempt = None;
+            }
+            ConfirmAction::DeleteEverywhere { paths } => {
+                let Some(service) = self.service_for_open_backup() else {
+                    return self.toast(
+                        ToastKind::Error,
+                        "Open a plan's own backup to remove things from it.",
+                    );
+                };
+                self.spawn_task(ActiveJobKind::Rewrite, move |_, control| {
+                    WorkerDone::Rewritten(
+                        service
+                            .delete_from_all_dates(&paths, &control)
+                            .map(|()| "Removed from every date.")
+                            .map_err(|err| err.to_string()),
+                    )
+                });
+            }
+            ConfirmAction::Reencrypt => {
+                let service = self.service.clone();
+                self.spawn_task(ActiveJobKind::Rewrite, move |_, control| {
+                    WorkerDone::Rewritten(
+                        service
+                            .reencrypt_backup(&control)
+                            .map(|()| "The backup has a new key. Copy it to your destinations.")
+                            .map_err(|err| err.to_string()),
+                    )
+                });
+            }
             ConfirmAction::Quit => {
                 self.cancel_active();
                 self.quit_when_stopped = Some(Instant::now());
@@ -2276,6 +2439,7 @@ impl eframe::App for BackitupApp {
             .unwrap_or_default();
         self.poll_picker(ctx);
         self.poll_inspect(ctx);
+        self.poll_restore(ctx);
         self.sizes.poll();
         self.poll_workers(ctx);
         self.poll_quit(ctx);
@@ -2501,6 +2665,15 @@ fn friendly(error: &str) -> String {
     }
 }
 
+/// A run that added nothing records no size.
+fn size_or_unchanged(bytes: u64) -> String {
+    if bytes == 0 {
+        "No changes".into()
+    } else {
+        format_bytes(bytes)
+    }
+}
+
 fn ended(state: RunStatus, title: &str, detail: &str) -> Finished {
     Finished {
         state,
@@ -2574,6 +2747,8 @@ mod guide;
 mod plans;
 #[path = "probe.rs"]
 mod probe;
+#[path = "restore.rs"]
+mod restore;
 #[path = "sizes.rs"]
 mod sizes;
 #[path = "tray.rs"]

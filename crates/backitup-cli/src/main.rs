@@ -1,15 +1,15 @@
 use backitup_connectors::{AuthEvent, CancelFlag};
 use backitup_core::{
     format_bytes, format_duration, format_speed, AppConfig, ArchiveFormat, CompressionLevel,
-    DiskFullPolicy, HookConfig, ThemePreference, WindowMaterial,
+    HookConfig, ThemePreference, WindowMaterial,
 };
 use backitup_engine::{BackupPhase, JobControl};
 use backitup_service::{
     maintenance, normalize_source_path, with_archive_suffix, AppService, BackupJobResult, JobEvent,
-    ServiceError, UploadJobResult,
+    Point, Restore, RestoreOptions, ServiceError, UploadJobResult,
 };
 use backitup_store::{HistoryFilter, RunStatus};
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Local, NaiveDate, NaiveDateTime};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::{json, Value};
 use std::fs;
@@ -98,10 +98,16 @@ enum Commands {
     },
     /// Check GitHub for a newer release
     CheckUpdate,
-    /// Safely extract a ZIP or TAR.ZST archive
+    /// Restore from a backup (.bku) or extract a ZIP or TAR.ZST archive
     Restore {
         archive: PathBuf,
         destination: PathBuf,
+        /// Backup files only: YYYY-MM-DD or "YYYY-MM-DD HH:MM" (default: latest)
+        #[arg(long)]
+        date: Option<String>,
+        /// Backup files only: a file or folder to restore; repeat for several
+        #[arg(long)]
+        path: Vec<String>,
         /// Replace existing files instead of preserving them
         #[arg(long)]
         overwrite: bool,
@@ -109,7 +115,15 @@ enum Commands {
         #[arg(long)]
         password_stdin: bool,
     },
-    /// Read and verify every entry in a ZIP or TAR.ZST archive
+    /// List the dates a backup can be restored to
+    Points {
+        /// The plan's own backup file when left out
+        file: Option<PathBuf>,
+        /// Read the password from the first line of standard input
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// Read and check everything in a backup, ZIP or TAR.ZST
     Verify {
         archive: PathBuf,
         /// Read the archive password from the first line of standard input
@@ -132,16 +146,13 @@ enum Commands {
 
 #[derive(Args, Debug)]
 struct BackupArgs {
-    /// Archive format for this run only (zip or tar-zst)
-    #[arg(long, value_enum)]
-    format: Option<FormatArg>,
-    /// Compression level for this run only
-    #[arg(long, value_enum)]
-    compression: Option<CompressionArg>,
-    /// Save the archive somewhere else for this run only
+    /// Continue a backup file that is there but was not made by this plan
+    #[arg(long)]
+    adopt: bool,
+    /// Write a separate backup file somewhere else for this run only
     #[arg(long)]
     output_dir: Option<PathBuf>,
-    /// Archive name for this run only
+    /// Write a separate backup file under this name
     #[arg(long)]
     name: Option<String>,
     /// Enable RAM preloading for this run
@@ -166,6 +177,9 @@ struct BackupArgs {
 
 #[derive(Args, Debug)]
 struct UploadArgs {
+    /// Replace a different or newer backup that is at the destination
+    #[arg(long)]
+    replace: bool,
     /// Connector id; defaults to the configured upload connector
     #[arg(long)]
     connector: Option<String>,
@@ -254,10 +268,6 @@ struct SettingsSetArgs {
     output_dir: Option<PathBuf>,
     #[arg(long)]
     name: Option<String>,
-    #[arg(long, value_enum)]
-    format: Option<FormatArg>,
-    #[arg(long, value_enum)]
-    compression: Option<CompressionArg>,
     #[arg(long)]
     skip_errors: Option<bool>,
     #[arg(long)]
@@ -267,13 +277,10 @@ struct SettingsSetArgs {
     /// Respect each repository's .gitignore hierarchy and .git/info/exclude
     #[arg(long)]
     gitignore: Option<bool>,
-    /// Number of successful snapshots to keep for this archive base
+    /// Days of history to keep (1 to 365)
     #[arg(long)]
-    keep: Option<u32>,
-    /// What to do if storage runs out while writing
-    #[arg(long, value_enum)]
-    on_disk_full: Option<DiskFullArg>,
-    /// Encrypt finished archives in a password-protected .age container
+    keep_days: Option<u32>,
+    /// Protect the backup with a password
     #[arg(long)]
     encrypt: Option<bool>,
     /// Store a new archive password read from the first stdin line
@@ -307,8 +314,6 @@ struct SettingsSetArgs {
     upload_connector: Vec<String>,
     #[arg(long, conflicts_with = "upload_connector")]
     clear_upload_connector: bool,
-    #[arg(long)]
-    remote_name: Option<String>,
     /// Daily backup time in 24-hour HH:MM; apply with `schedule apply`
     #[arg(long)]
     backup_time: Option<String>,
@@ -488,21 +493,6 @@ impl From<MaterialArg> for WindowMaterial {
             MaterialArg::Mica => Self::Mica,
             MaterialArg::Glass => Self::Glass,
             MaterialArg::Solid => Self::Solid,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum DiskFullArg {
-    Fail,
-    DeleteOldest,
-}
-
-impl From<DiskFullArg> for DiskFullPolicy {
-    fn from(value: DiskFullArg) -> Self {
-        match value {
-            DiskFullArg::Fail => Self::Fail,
-            DiskFullArg::DeleteOldest => Self::DeleteOldest,
         }
     }
 }
@@ -802,6 +792,8 @@ fn run(mut cli: Cli) -> CliResult<u8> {
         Commands::Restore {
             archive,
             destination,
+            date,
+            path,
             overwrite,
             password_stdin,
         } => cmd_restore(
@@ -810,8 +802,21 @@ fn run(mut cli: Cli) -> CliResult<u8> {
             &archive,
             &destination,
             overwrite,
+            date.as_deref(),
+            path,
             password_stdin,
         ),
+        Commands::Points {
+            file,
+            password_stdin,
+        } => {
+            let password = read_password_flag(password_stdin)?;
+            let file = match file {
+                Some(file) => file,
+                None => service.load_config()?.backup_path(),
+            };
+            print_points(&service, &cli, &file, password.as_deref())
+        }
         Commands::Verify {
             archive,
             password_stdin,
@@ -1122,18 +1127,6 @@ fn backup_summary(result: &BackupJobResult) -> Value {
                 "path": item.path.to_string_lossy(),
                 "reason": item.reason,
             })).collect::<Vec<_>>(),
-            "preload": {
-                "enabled": outcome.preload.enabled,
-                "max_file_bytes": outcome.preload.max_file_bytes,
-                "capacity_bytes": outcome.preload.capacity_bytes,
-                "candidate_files": outcome.preload.candidate_files,
-                "hit_files": outcome.preload.hit_files,
-                "hit_bytes": outcome.preload.hit_bytes,
-                "preloaded_files": outcome.preload.preloaded_files,
-                "preloaded_bytes": outcome.preload.preloaded_bytes,
-                "failed_files": outcome.preload.failed_files,
-                "peak_reserved_bytes": outcome.preload.peak_reserved_bytes,
-            }
         })
     });
     json!({
@@ -1162,30 +1155,21 @@ fn emit_backup_result(
     if result.status == RunStatus::Success {
         if !quiet {
             println!("Backup completed successfully.");
+            for warning in &result.warnings {
+                eprintln!("  warning: {warning}");
+            }
             if let Some(outcome) = &result.outcome {
-                println!("  Archive: {}", outcome.archive_path.display());
-                println!("  Archive size: {}", format_bytes(outcome.archive_bytes));
+                println!("  Backup file: {}", outcome.archive_path.display());
+                println!("  Size: {}", format_bytes(outcome.archive_bytes));
                 println!(
-                    "  Files: {} of {} ({} folders)",
-                    outcome.backed_up_files, outcome.total_files, outcome.total_directories
+                    "  Files: {} ({} read), {} folders",
+                    outcome.total_files, outcome.backed_up_files, outcome.total_directories
                 );
                 println!(
                     "  Input read: {} in {}",
                     format_bytes(outcome.bytes_processed),
                     format_duration(outcome.duration)
                 );
-                if outcome.preload.enabled {
-                    println!(
-                        "  RAM preload: {} files / {} served from memory ({} preloaded, peak {} of {} budget)",
-                        outcome.preload.hit_files,
-                        format_bytes(outcome.preload.hit_bytes),
-                        outcome.preload.preloaded_files,
-                        format_bytes(outcome.preload.peak_reserved_bytes),
-                        format_bytes(outcome.preload.capacity_bytes),
-                    );
-                } else {
-                    println!("  RAM preload: disabled");
-                }
                 for skipped in &outcome.skipped {
                     eprintln!("  skipped: {} ({})", skipped.path.display(), skipped.reason);
                 }
@@ -1232,11 +1216,8 @@ fn cmd_status(service: &AppService, cli: &Cli) -> CliResult<u8> {
     println!("  Exclusions:     {}", snapshot.exclusions.len());
     let backup = &snapshot.config.backup;
     println!(
-        "  Archive:        {} ({}, {}, compression {})",
-        dated_name(&snapshot.config),
-        backup.format.label(),
-        backup.archive_name,
-        backup.compression.label()
+        "  Backup file:    {}",
+        snapshot.config.backup_path().display()
     );
     println!(
         "  RAM preload:    {} ({} GB budget)",
@@ -1247,11 +1228,7 @@ fn cmd_status(service: &AppService, cli: &Cli) -> CliResult<u8> {
         },
         backup.preload_cache_gb
     );
-    println!(
-        "  Snapshots:      keep {} ({})",
-        backup.keep_snapshots,
-        backup.on_disk_full.label()
-    );
+    println!("  History:        keep {} days", backup.keep_days);
     println!(
         "  Respect .gitignore: {}",
         if backup.respect_gitignore {
@@ -1311,11 +1288,9 @@ fn cmd_status(service: &AppService, cli: &Cli) -> CliResult<u8> {
 
 fn cmd_backup(service: &AppService, cli: &Cli, args: BackupArgs) -> CliResult<u8> {
     let mut config = service.load_config()?;
-    if let Some(format) = args.format {
-        config.backup.format = format.into();
-    }
-    if let Some(compression) = args.compression {
-        config.backup.compression = compression.into();
+    // A separate file is not this plan's history, so it is not copied on.
+    if args.output_dir.is_some() || args.name.is_some() {
+        config.upload.auto_upload = false;
     }
     if let Some(dir) = args.output_dir {
         config.backup.save_location = std::path::absolute(dir)?;
@@ -1342,6 +1317,9 @@ fn cmd_backup(service: &AppService, cli: &Cli, args: BackupArgs) -> CliResult<u8
         config.upload.auto_upload = false;
     }
     config.validate()?;
+    if args.adopt {
+        service.adopt_backup_file()?;
+    }
     let control = Arc::new(JobControl::new());
     install_job_cancel(Arc::clone(&control))?;
     let result = run_with_events(cli.quiet, |tx| {
@@ -1361,6 +1339,21 @@ fn cmd_upload(service: &AppService, cli: &Cli, args: UploadArgs) -> CliResult<u8
     let cancel = CancelFlag::new();
     install_upload_cancel(cancel.clone())?;
     let connector = args.connector.clone();
+    if args.replace {
+        let chosen = connector
+            .clone()
+            .or_else(|| {
+                service
+                    .load_config()
+                    .ok()?
+                    .upload
+                    .connector_ids
+                    .first()
+                    .cloned()
+            })
+            .ok_or_else(|| ServiceError::InvalidInput("pass --connector".into()))?;
+        service.replace_copy(&chosen)?;
+    }
     let result = run_with_events(cli.quiet, |tx| {
         service.run_upload_latest(connector.as_deref(), tx, cancel)
     })?;
@@ -1740,12 +1733,6 @@ fn cmd_settings(service: &AppService, cli: &Cli, command: SettingsCmd) -> CliRes
             if let Some(name) = args.name {
                 config.backup.archive_name = name;
             }
-            if let Some(format) = args.format {
-                config.backup.format = format.into();
-            }
-            if let Some(compression) = args.compression {
-                config.backup.compression = compression.into();
-            }
             if let Some(value) = args.skip_errors {
                 config.backup.skip_files_on_error = value;
             }
@@ -1758,11 +1745,8 @@ fn cmd_settings(service: &AppService, cli: &Cli, command: SettingsCmd) -> CliRes
             if let Some(value) = args.gitignore {
                 config.backup.respect_gitignore = value;
             }
-            if let Some(value) = args.keep {
-                config.backup.keep_snapshots = value;
-            }
-            if let Some(value) = args.on_disk_full {
-                config.backup.on_disk_full = value.into();
+            if let Some(value) = args.keep_days {
+                config.backup.keep_days = value;
             }
             if let Some(value) = args.encrypt {
                 config.backup.encrypt = value;
@@ -1803,9 +1787,6 @@ fn cmd_settings(service: &AppService, cli: &Cli, command: SettingsCmd) -> CliRes
             }
             if args.clear_upload_connector {
                 config.upload.connector_ids.clear();
-            }
-            if let Some(name) = args.remote_name {
-                config.upload.remote_name = name;
             }
             if let Some(value) = args.backup_time {
                 config.schedule.time_minutes = parse_time(&value)?;
@@ -1848,12 +1829,7 @@ fn cmd_settings(service: &AppService, cli: &Cli, command: SettingsCmd) -> CliRes
                 println!("{}", serde_json::to_string_pretty(&config)?);
             } else {
                 println!("Settings saved.");
-                println!(
-                    "  Archive: {} ({}, compression {})",
-                    dated_name(&config),
-                    config.backup.format.label(),
-                    config.backup.compression.label()
-                );
+                println!("  Backup file: {}", config.backup_path().display());
                 println!(
                     "  RAM preload: {} ({} GB)",
                     if config.backup.allow_file_preload {
@@ -1863,11 +1839,7 @@ fn cmd_settings(service: &AppService, cli: &Cli, command: SettingsCmd) -> CliRes
                     },
                     config.backup.preload_cache_gb
                 );
-                println!(
-                    "  Snapshots: keep {} ({})",
-                    config.backup.keep_snapshots,
-                    config.backup.on_disk_full.label()
-                );
+                println!("  History: keep {} days", config.backup.keep_days);
                 println!(
                     "  Respect .gitignore: {}",
                     if config.backup.respect_gitignore {
@@ -2191,6 +2163,8 @@ fn cmd_history(service: &AppService, cli: &Cli, args: HistoryArgs) -> CliResult<
     );
     for run in &history {
         let detail = match run.status {
+            // A run that found nothing to add records no size.
+            RunStatus::Success if run.archive_bytes == 0 => "No changes".into(),
             RunStatus::Success if run.skipped_files_count > 0 => {
                 format!("{} skipped", run.skipped_files_count)
             }
@@ -2256,6 +2230,40 @@ fn cmd_verify(
     let control = Arc::new(JobControl::new());
     install_job_cancel(Arc::clone(&control))?;
     let password = read_password_flag(password_stdin)?;
+    if is_backup_file(archive) {
+        let mut backup = service.open_backup(archive, password.as_deref())?;
+        let report = backup.check(&control, &mut |_, _| {})?;
+        let valid = report.damaged.is_empty();
+        if cli.json {
+            println!(
+                "{}",
+                json!({
+                    "archive": archive,
+                    "valid": valid,
+                    "points": backup.points().len(),
+                    "bytes_checked": report.bytes_checked,
+                    "damaged": report.damaged.iter().map(|(point, files)| json!({
+                        "time_ms": point.time_ms,
+                        "files": files,
+                    })).collect::<Vec<_>>(),
+                })
+            );
+        } else if valid {
+            println!(
+                "Backup checked: {} dates, {} read, no damage.",
+                backup.points().len(),
+                format_bytes(report.bytes_checked)
+            );
+        } else {
+            for (point, files) in &report.damaged {
+                eprintln!(
+                    "damaged: {} has {files} files that cannot be read",
+                    format_time_ms(point.time_ms)
+                );
+            }
+        }
+        return Ok(u8::from(!valid));
+    }
     let report = run_with_events(cli.quiet, |tx| {
         service.verify_archive_with_password(archive, password.as_deref(), tx, control)
     })?;
@@ -2306,6 +2314,9 @@ fn cmd_inspect(
     password_stdin: bool,
 ) -> CliResult<u8> {
     let password = read_password_flag(password_stdin)?;
+    if is_backup_file(archive) {
+        return print_points(service, cli, archive, password.as_deref());
+    }
     let info = service.inspect_archive_with_password(archive, password.as_deref())?;
     if cli.json {
         println!(
@@ -2336,17 +2347,71 @@ fn cmd_inspect(
     Ok(0)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_restore(
     service: &AppService,
     cli: &Cli,
     archive: &Path,
     destination: &Path,
     overwrite: bool,
+    date: Option<&str>,
+    paths: Vec<String>,
     password_stdin: bool,
 ) -> CliResult<u8> {
     let control = Arc::new(JobControl::new());
     install_job_cancel(Arc::clone(&control))?;
     let password = read_password_flag(password_stdin)?;
+    if is_backup_file(archive) {
+        let mut backup = service.open_backup(archive, password.as_deref())?;
+        let point = point_on(backup.points(), date)?;
+        let report = backup.restore(
+            &RestoreOptions {
+                point,
+                paths,
+                to: Restore::Folder(std::path::absolute(destination)?),
+                overwrite,
+            },
+            &control,
+            &mut |_| {},
+        )?;
+        if cli.json {
+            println!(
+                "{}",
+                json!({
+                    "restored": report.restored,
+                    "bytes": report.bytes,
+                    "skipped_existing": report.kept_existing,
+                    "renamed": report.renamed,
+                    "failed": report.failed,
+                })
+            );
+        } else {
+            println!(
+                "Restored {} files ({}) to {}",
+                report.restored,
+                format_bytes(report.bytes),
+                destination.display()
+            );
+            if report.kept_existing > 0 {
+                println!(
+                    "  Preserved {} existing files (use --overwrite to replace them)",
+                    report.kept_existing
+                );
+            }
+            for name in &report.renamed {
+                println!("  renamed, as its name differs only in case: {name}");
+            }
+            for (name, reason) in &report.failed {
+                eprintln!("  not restored: {name} ({reason})");
+            }
+        }
+        return Ok(u8::from(!report.failed.is_empty()));
+    }
+    if date.is_some() || !paths.is_empty() {
+        return Err(Box::new(ServiceError::InvalidInput(
+            "--date and --path are for .bku backups".into(),
+        )));
+    }
     let outcome = run_with_events(cli.quiet, |tx| {
         service.extract_archive_with_password(
             archive,
@@ -2386,6 +2451,69 @@ fn cmd_restore(
             );
         }
         println!("  Time: {}", format_duration(outcome.duration));
+    }
+    Ok(0)
+}
+
+fn is_backup_file(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("bku"))
+}
+
+/// The latest restore point up to the given date, or the latest of all.
+fn point_on(points: &[Point], date: Option<&str>) -> CliResult<u64> {
+    let limit = match date.map(str::trim) {
+        Some(text) => {
+            let parsed = NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M")
+                // A day alone means anything up to its end.
+                .map(|time| time + chrono::Duration::seconds(59))
+                .or_else(|_| {
+                    NaiveDate::parse_from_str(text, "%Y-%m-%d")
+                        .map(|day| day.and_hms_opt(23, 59, 59).unwrap_or_default())
+                })
+                .map_err(|_| {
+                    ServiceError::InvalidInput(
+                        "--date must look like 2026-12-31 or \"2026-12-31 18:00\"".into(),
+                    )
+                })?;
+            parsed
+                .and_local_timezone(Local)
+                .latest()
+                .map_or(i64::MAX, |time| time.timestamp_millis() + 999)
+        }
+        None => i64::MAX,
+    };
+    points
+        .iter()
+        .rev()
+        .find(|point| point.time_ms <= limit)
+        .map(|point| point.id)
+        .ok_or_else(|| {
+            Box::new(ServiceError::NotFound(
+                "the backup has nothing from that date or earlier".into(),
+            )) as Box<dyn std::error::Error>
+        })
+}
+
+fn print_points(
+    service: &AppService,
+    cli: &Cli,
+    file: &Path,
+    password: Option<&str>,
+) -> CliResult<u8> {
+    let backup = service.open_backup(file, password)?;
+    if cli.json {
+        println!("{}", serde_json::to_string_pretty(backup.points())?);
+        return Ok(0);
+    }
+    println!("{:<19} {:>9} {:>12}", "DATE", "FILES", "SIZE");
+    for point in backup.points() {
+        println!(
+            "{:<19} {:>9} {:>12}",
+            format_time_ms(point.time_ms),
+            point.files,
+            format_bytes(point.bytes)
+        );
     }
     Ok(0)
 }
@@ -2466,18 +2594,4 @@ fn cmd_schedule(service: &AppService, cli: &Cli, command: ScheduleCmd) -> CliRes
         }
     }
     Ok(0)
-}
-
-/// Where backups go, with the date and time shown as placeholders.
-fn dated_name(config: &AppConfig) -> String {
-    config
-        .backup
-        .save_location
-        .join(format!(
-            "{} YYYYMMDD-HHMMSS.{}",
-            config.archive_stem(),
-            config.archive_extension()
-        ))
-        .display()
-        .to_string()
 }

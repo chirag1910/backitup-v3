@@ -1,5 +1,5 @@
 use crate::providers::oauth::{open_browser, pkce_challenge, random_token, wait_for_code};
-use crate::providers::util::{copies_to_remove, expired_versions, validate_remote_name};
+use crate::providers::util::validate_remote_name;
 use crate::types::{
     AuthEvent, CancelFlag, Connector, ConnectorDescriptor, ConnectorIcon, ConnectorStatus,
     TransferProgress, UploadReceipt, UploadRequest,
@@ -8,7 +8,6 @@ use crate::vault::SecretVault;
 use crate::{ConnectorError, GOOGLE_DRIVE_ID};
 use reqwest::blocking::{Body, Client, Response};
 use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, LOCATION};
-use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::Read;
@@ -163,10 +162,6 @@ fn ensure_success(response: Response) -> Result<Response, ConnectorError> {
     }
 }
 
-fn escape_query_value(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('\'', "\\'")
-}
-
 fn mime_type(remote_name: &str) -> &'static str {
     let lower = remote_name.to_ascii_lowercase();
     if lower.ends_with(".zip") {
@@ -245,14 +240,6 @@ struct DriveAbout {
 struct DriveQuota {
     limit: Option<String>,
     usage: Option<String>,
-}
-
-impl DriveQuota {
-    /// Below zero when the account holds more than it may.
-    fn free(&self) -> Option<i64> {
-        let number = |text: &Option<String>| text.as_deref()?.parse::<i64>().ok();
-        Some(number(&self.limit)?.saturating_sub(number(&self.usage)?))
-    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -559,79 +546,6 @@ impl GoogleDriveConnector {
         })
     }
 
-    fn find_existing(
-        &self,
-        settings: &GoogleSettings,
-        access_token: &str,
-        folder_id: &str,
-        remote_name: &str,
-    ) -> Result<Option<DriveFile>, ConnectorError> {
-        let q = format!(
-            "name = '{}' and '{}' in parents and trashed = false",
-            escape_query_value(remote_name),
-            escape_query_value(folder_id)
-        );
-        let response = self
-            .http
-            .get(format!("{}/files", settings.api_base()))
-            .bearer_auth(access_token)
-            .query(&[
-                ("q", q.as_str()),
-                ("spaces", "drive"),
-                ("fields", "files(id,name)"),
-                ("pageSize", "10"),
-                ("orderBy", "modifiedTime desc"),
-            ])
-            .send()?;
-        let response = ensure_success(response)?;
-        let list: DriveFileList = response.json()?;
-        Ok(list.files.into_iter().next())
-    }
-
-    /// Name, size and id of every file in the BackItUp folder.
-    fn list_copies(
-        &self,
-        settings: &GoogleSettings,
-        token: &str,
-    ) -> Result<Vec<(String, u64, String)>, ConnectorError> {
-        let folder_id = self.ensure_folder(settings, token)?;
-        let query = format!(
-            "'{}' in parents and trashed = false",
-            escape_query_value(&folder_id)
-        );
-        let mut files = Vec::new();
-        let mut page = String::new();
-        loop {
-            let mut params = vec![
-                ("q", query.as_str()),
-                ("spaces", "drive"),
-                ("fields", "nextPageToken,files(id,name,size)"),
-                ("pageSize", "1000"),
-            ];
-            if !page.is_empty() {
-                params.push(("pageToken", page.as_str()));
-            }
-            let response = self
-                .http
-                .get(format!("{}/files", settings.api_base()))
-                .bearer_auth(token)
-                .query(&params)
-                .send()?;
-            let list: DriveFileList = ensure_success(response)?.json()?;
-            files.extend(list.files.into_iter().filter_map(|file| {
-                let size = file
-                    .size
-                    .as_ref()
-                    .and_then(|size| size.as_str()?.parse().ok());
-                Some((file.name?, size.unwrap_or(0), file.id?))
-            }));
-            match list.next_page_token {
-                Some(next) => page = next,
-                None => return Ok(files),
-            }
-        }
-    }
-
     /// Deleted outright: the trash would still count against the quota.
     fn delete_file(
         &self,
@@ -799,41 +713,21 @@ impl Connector for GoogleDriveConnector {
         emit("Preparing", 0, &progress);
         let token = self.access_token(&settings)?;
         let folder_id = self.ensure_folder(&settings, &token)?;
-        let existing = self.find_existing(&settings, &token, &folder_id, &remote)?;
         cancel.checkpoint()?;
 
-        let metadata = if existing.is_some() {
-            serde_json::json!({"name": remote})
-        } else {
-            serde_json::json!({
-                "name": remote,
-                "parents": [folder_id],
-                "description": "BackItUp backup archive"
-            })
-        };
+        let metadata = serde_json::json!({
+            "name": remote,
+            "parents": [folder_id],
+            "description": "BackItUp backup"
+        });
         let mime = mime_type(&remote);
         let fields = "id,name,size,webViewLink";
-        let (method, url) = match existing.as_ref().and_then(|file| file.id.as_deref()) {
-            Some(file_id) => (
-                // Drive v3 replaces a file with PATCH; PUT is answered with 404.
-                Method::PATCH,
-                format!(
-                    "{}/files/{}?uploadType=resumable&fields={fields}",
-                    settings.upload_base(),
-                    file_id
-                ),
-            ),
-            None => (
-                Method::POST,
-                format!(
-                    "{}/files?uploadType=resumable&fields={fields}",
-                    settings.upload_base()
-                ),
-            ),
-        };
         let response = self
             .http
-            .request(method, url)
+            .post(format!(
+                "{}/files?uploadType=resumable&fields={fields}",
+                settings.upload_base()
+            ))
             .bearer_auth(&token)
             .header(CONTENT_TYPE, "application/json; charset=utf-8")
             .header("X-Upload-Content-Type", mime)
@@ -881,60 +775,35 @@ impl Connector for GoogleDriveConnector {
             message: "Google Drive did not return the uploaded file id".into(),
         })?;
         emit("Finishing", total, &progress);
+        let stored: Option<u64> = uploaded
+            .size
+            .as_ref()
+            .and_then(|size| size.as_str()?.parse().ok());
+        if stored.is_some_and(|stored| stored != total) {
+            let _ = self.delete_file(&settings, &token, &id);
+            return Err(ConnectorError::Remote {
+                status: 200,
+                message: "Google Drive did not keep the whole file, so the older copy stays".into(),
+            });
+        }
+        let mut note = String::new();
+        if let Some(old) = request.replaces.as_deref().filter(|old| *old != id) {
+            match self.delete_file(&settings, &token, old) {
+                // Already gone is as good as removed.
+                Ok(()) | Err(ConnectorError::Remote { status: 404, .. }) => {}
+                Err(err) => note = format!(". The older copy could not be removed: {err}"),
+            }
+        }
         Ok(UploadReceipt {
             remote_id: Some(id),
             remote_url: uploaded.web_view_link,
             bytes_sent: total,
             sha256: None,
             provider_message: Some(format!(
-                "Uploaded {} to Google Drive",
+                "Uploaded {} to Google Drive{note}",
                 uploaded.name.unwrap_or(remote)
             )),
         })
-    }
-
-    fn prune(
-        &self,
-        settings: &serde_json::Value,
-        base: &str,
-        current: &str,
-        keep: u32,
-    ) -> Result<(), ConnectorError> {
-        let settings = parse_settings(settings)?;
-        let token = self.access_token(&settings)?;
-        let files = self.list_copies(&settings, &token)?;
-        let files = files.into_iter().map(|(name, _, id)| (name, id));
-        for id in expired_versions(files, base, current, keep) {
-            self.delete_file(&settings, &token, &id)?;
-        }
-        Ok(())
-    }
-
-    fn make_room(
-        &self,
-        settings: &serde_json::Value,
-        base: &str,
-        current: &str,
-        needed: u64,
-        free: Option<i64>,
-        removed: &mut dyn FnMut(&str),
-    ) -> Result<bool, ConnectorError> {
-        let settings = parse_settings(settings)?;
-        let token = self.access_token(&settings)?;
-        // Gmail and Photos share the space, so ask how much is left.
-        let free = match free {
-            Some(free) => Some(free),
-            None => self.fetch_about(&settings, &token)?.storage_quota.free(),
-        };
-        let files = self.list_copies(&settings, &token)?;
-        let Some(picked) = copies_to_remove(files, base, current, needed, free) else {
-            return Ok(false);
-        };
-        for (name, id) in picked {
-            self.delete_file(&settings, &token, &id)?;
-            removed(&name);
-        }
-        Ok(true)
     }
 
     fn disconnect(&self, settings: &serde_json::Value) -> Result<(), ConnectorError> {
@@ -992,7 +861,6 @@ mod tests {
         assert_eq!(pkce_challenge(verifier).len(), 43);
         assert_ne!(pkce_challenge(verifier), verifier);
         assert_eq!(random_token(24).len(), 32);
-        assert_eq!(escape_query_value("Bob's \\ backup"), "Bob\\'s \\\\ backup");
         assert_eq!(mime_type("BACKUP.ZIP"), "application/zip");
         assert_eq!(mime_type("backup.tar.zst"), "application/zstd");
         assert_eq!(mime_type("backup.tar.zstd"), "application/zstd");
@@ -1127,6 +995,7 @@ mod tests {
                 source: std::path::PathBuf::from("missing.zip"),
                 remote_name: "../bad.zip".into(),
                 settings: serde_json::json!({"client_id": "cid"}),
+                replaces: None,
             },
             &CancelFlag::new(),
             Arc::new(|_| {}),
@@ -1140,6 +1009,7 @@ mod tests {
                 source: dir.path().to_path_buf(),
                 remote_name: "backup.zip".into(),
                 settings: serde_json::json!({"client_id": "cid"}),
+                replaces: None,
             },
             &CancelFlag::new(),
             Arc::new(|_| {}),

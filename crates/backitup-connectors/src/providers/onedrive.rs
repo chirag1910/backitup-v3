@@ -2,7 +2,7 @@
 //! (Apps/BackItUp), the only part of the drive the sign-in gives access to.
 
 use crate::providers::oauth::{open_browser, pkce_challenge, random_token, wait_for_code};
-use crate::providers::util::{expired_versions, validate_remote_name};
+use crate::providers::util::validate_remote_name;
 use crate::types::{
     AuthEvent, CancelFlag, Connector, ConnectorDescriptor, ConnectorIcon, ConnectorStatus,
     TransferProgress, UploadReceipt, UploadRequest,
@@ -114,14 +114,6 @@ struct Item {
     id: Option<String>,
     name: Option<String>,
     web_url: Option<String>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct Items {
-    value: Vec<Item>,
-    #[serde(rename = "@odata.nextLink")]
-    next: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -626,39 +618,6 @@ impl Connector for OneDriveConnector {
         })
     }
 
-    fn prune(
-        &self,
-        settings: &serde_json::Value,
-        base: &str,
-        current: &str,
-        keep: u32,
-    ) -> Result<(), ConnectorError> {
-        enabled()?;
-        let settings = parse(settings)?;
-        let token = self.access_token(&settings)?;
-        let mut next = Some(format!(
-            "{}/me/drive/special/approot/children?$select=id,name&$top=200",
-            settings.graph()
-        ));
-        let mut files = Vec::new();
-        while let Some(url) = next {
-            let response = ensure_success(self.http.get(url).bearer_auth(&token).send()?)?;
-            let page: Items = response.json()?;
-            files.extend(
-                page.value
-                    .into_iter()
-                    .filter_map(|item| Some((item.name?, item.id?))),
-            );
-            next = page.next;
-        }
-        for id in expired_versions(files, base, current, keep) {
-            let url = format!("{}/me/drive/items/{}", settings.graph(), escape(&id));
-            ensure_success(self.http.delete(url).bearer_auth(&token).send()?)?;
-        }
-        Ok(())
-    }
-
-    /// Microsoft has no call to revoke a sign-in; forgetting it is all there is.
     fn disconnect(&self, _settings: &serde_json::Value) -> Result<(), ConnectorError> {
         *self.access.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.delete_secret(0)

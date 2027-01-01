@@ -238,6 +238,8 @@ impl AppService {
             // Two plans can't share a backup name, so each keeps its own.
             config.backup.archive_name = current.backup.archive_name;
             config.upload.remote_name = current.upload.remote_name;
+            // A reset must not drop history.
+            config.backup.keep_days = current.backup.keep_days;
             theirs.save_config(&config)?;
         }
         Ok(())
