@@ -3,7 +3,7 @@
 //! is replaced only after the new file has been read back completely.
 
 use super::format::{self, damaged, Header, CHUNK, HEADER_LEN};
-use super::read::{within, Archive};
+use super::read::Archive;
 use super::write::{append, append_list, open_for_writing};
 use super::{Catalog, Chunk};
 use crate::{temp_output_path, EngineError, JobControl};
@@ -18,8 +18,6 @@ pub struct Rewrite<'a> {
     /// Encrypt with this password, or not at all. `None` keeps things as
     /// they are.
     pub encryption: Option<Option<&'a str>>,
-    /// Paths on the PC to remove from every date.
-    pub remove: Vec<String>,
     /// Keep only this many days, or keep every date.
     pub keep_days: Option<(u32, i64)>,
     /// Only do it when more than a quarter of the file is unused.
@@ -71,14 +69,7 @@ pub fn rewrite(
     let mut used: HashSet<String> = HashSet::new();
     for point in &points {
         control.checkpoint()?;
-        let mut list = old.list(point.id)?;
-        if !options.remove.is_empty() {
-            let shape = list.clone();
-            list.entries.retain(|entry| {
-                let original = shape.original(entry);
-                !options.remove.iter().any(|gone| within(&original, gone))
-            });
-        }
+        let list = old.list(point.id)?;
         for entry in &list.entries {
             used.extend(entry.c.iter().cloned());
         }
@@ -125,13 +116,7 @@ pub fn rewrite(
     let mut catalog = Catalog {
         next_id: old.catalog.next_id,
         checked_ms: old.catalog.checked_ms,
-        names: old
-            .catalog
-            .names
-            .iter()
-            .filter(|root| !options.remove.iter().any(|gone| within(&root.path, gone)))
-            .cloned()
-            .collect(),
+        names: old.catalog.names.clone(),
         ..Default::default()
     };
 

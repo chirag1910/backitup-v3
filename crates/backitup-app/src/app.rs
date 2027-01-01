@@ -116,9 +116,6 @@ enum ConfirmAction {
         days: u32,
         dropped: usize,
     },
-    DeleteEverywhere {
-        paths: Vec<String>,
-    },
     Reencrypt,
     Quit,
 }
@@ -2292,22 +2289,6 @@ impl BackitupApp {
                 self.backup_draft.keep_days = days;
                 self.flush_drafts();
                 self.save_attempt = None;
-            }
-            ConfirmAction::DeleteEverywhere { paths } => {
-                let Some(service) = self.service_for_open_backup() else {
-                    return self.toast(
-                        ToastKind::Error,
-                        "Open a plan's own backup to remove things from it.",
-                    );
-                };
-                self.spawn_task(ActiveJobKind::Rewrite, move |_, control| {
-                    WorkerDone::Rewritten(
-                        service
-                            .delete_from_all_dates(&paths, &control)
-                            .map(|()| "Removed from every date.")
-                            .map_err(|err| err.to_string()),
-                    )
-                });
             }
             ConfirmAction::Reencrypt => {
                 let service = self.service.clone();

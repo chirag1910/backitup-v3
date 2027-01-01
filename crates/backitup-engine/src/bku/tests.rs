@@ -482,7 +482,6 @@ fn clean(lab: &Lab) -> Rewrite<'_> {
     Rewrite {
         password: lab.password.as_deref(),
         encryption: None,
-        remove: Vec::new(),
         keep_days: None,
         only_if_wasteful: false,
         log_n: FAST_KDF,
@@ -541,27 +540,6 @@ fn encryption_can_be_turned_on_and_off() {
     lab.password = None;
     assert!(!lab.open().encrypted());
     assert_eq!(lab.restored(lab.latest()), snapshot(&lab.source()));
-}
-
-#[test]
-fn something_can_be_removed_from_every_date() {
-    let lab = Lab::new();
-    lab.write("passwords.txt", &noise(1, 3000));
-    lab.write("a.bin", &noise(2, 3000));
-    lab.run(0);
-    lab.write("a.bin", &noise(3, 3000));
-    lab.run(1);
-    let mut options = clean(&lab);
-    options.remove = vec![lab.source().join("passwords.txt").to_string_lossy().into()];
-    rewrite(&lab.file(), &options, &JobControl::new()).unwrap();
-    let ids: Vec<u64> = lab.open().points().iter().map(|p| p.id).collect();
-    assert_eq!(ids.len(), 2);
-    for id in ids {
-        assert!(!lab.restored(id).contains_key("passwords.txt"));
-    }
-    let bytes = fs::read(lab.file()).unwrap();
-    let secret = noise(1, 3000);
-    assert!(!bytes.windows(64).any(|w| w == &secret[..64]));
 }
 
 #[test]

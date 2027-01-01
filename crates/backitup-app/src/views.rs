@@ -761,14 +761,6 @@ impl BackitupApp {
                 ),
                 "Keep fewer",
             ),
-            ConfirmAction::DeleteEverywhere { paths } => (
-                "Delete from all dates?",
-                format!(
-                    "{} will be removed from every date in this backup. Your files on this PC are not touched. Copies elsewhere change at their next copy.",
-                    plural(paths.len(), "item")
-                ),
-                "Delete",
-            ),
             ConfirmAction::Reencrypt => (
                 "Re-encrypt everything?",
                 "The whole backup is rewritten with a new key. This needs free space about its size."

@@ -1009,7 +1009,6 @@ impl BackitupApp {
         let mut ask = false;
         let mut cancel = false;
         let mut clear = false;
-        let mut forget = false;
         card(ui, p, |ui, card| {
             if asking {
                 if own {
@@ -1057,11 +1056,6 @@ impl BackitupApp {
                             let kind = ButtonKind::Quiet;
                             if ticked > 0 && only.is_none() && !asking {
                                 clear = button(ui, p, "Clear", None, kind, true).clicked();
-                                if own {
-                                    let kind = ButtonKind::Danger;
-                                    let label = "Delete from all dates";
-                                    forget = button(ui, p, label, None, kind, idle).clicked();
-                                }
                             }
                         },
                     );
@@ -1115,48 +1109,6 @@ impl BackitupApp {
         if go {
             self.spawn_restore();
         }
-        if forget {
-            let paths = self.ticked_originals();
-            if !paths.is_empty() {
-                self.confirm = Some(ConfirmAction::DeleteEverywhere { paths });
-            }
-        }
-    }
-
-    /// Where on this PC the ticked rows were.
-    pub(super) fn ticked_originals(&self) -> Vec<String> {
-        let Some(loaded) = &self.restore.loaded else {
-            return Vec::new();
-        };
-        let mut originals = BTreeSet::new();
-        for ticked in &self.restore.ticked {
-            let inside = format!("{ticked}/");
-            let found = loaded
-                .items
-                .iter()
-                .find(|item| item.path == *ticked || item.path.starts_with(&inside));
-            let Some(item) = found else {
-                continue;
-            };
-            // A folder known only by what is in it: cut the rest off.
-            let below = item.path[ticked.len()..].matches('/').count();
-            let mut original = Path::new(&item.original);
-            for _ in 0..below {
-                original = original.parent().unwrap_or(original);
-            }
-            originals.insert(original.to_string_lossy().to_string());
-        }
-        originals.into_iter().collect()
-    }
-
-    /// The plan whose own backup is open.
-    pub(super) fn service_for_open_backup(&self) -> Option<AppService> {
-        let path = &self.restore.loaded.as_ref()?.path;
-        self.snapshot.plans.iter().find_map(|plan| {
-            let service = self.service.for_plan(plan.id).ok()?;
-            let theirs = service.backup_file().ok()??;
-            (theirs == *path).then_some(service)
-        })
     }
 
     pub(super) fn spawn_restore(&mut self) {

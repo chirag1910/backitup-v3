@@ -540,14 +540,6 @@ fn backup_then_history_then_restore() {
     h.done("Restore finished");
     assert_eq!(fs::read(&original).unwrap(), b"first file");
 
-    h.click("Delete from all dates");
-    h.click_last("Delete");
-    h.finish_job();
-    h.done("Backup rewritten");
-    h.finish_opening();
-    let loaded = h.app.restore.loaded.as_ref().unwrap();
-    assert!(!loaded.items.iter().any(|item| item.path == "files/a.txt"));
-
     h.open("History");
     h.click("Backups");
     h.click("Clear history");

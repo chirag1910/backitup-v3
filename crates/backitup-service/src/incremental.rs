@@ -192,7 +192,6 @@ impl AppService {
             let change = bku::Rewrite {
                 password: old,
                 encryption: Some(new),
-                remove: Vec::new(),
                 keep_days: None,
                 only_if_wasteful: false,
                 log_n: bku::KDF_LOG_N,
@@ -287,7 +286,6 @@ impl AppService {
         let change = bku::Rewrite {
             password: password.as_deref(),
             encryption: Some(password.as_deref()),
-            remove: Vec::new(),
             keep_days: None,
             only_if_wasteful: false,
             log_n: bku::KDF_LOG_N,
@@ -443,7 +441,6 @@ impl AppService {
         let change = bku::Rewrite {
             password,
             encryption: None,
-            remove: Vec::new(),
             keep_days: None,
             only_if_wasteful: true,
             log_n: bku::KDF_LOG_N,
@@ -476,27 +473,6 @@ impl AppService {
     pub fn is_own_backup(&self, path: &Path) -> Result<bool> {
         let (id, _, _) = Archive::identity(path)?;
         Ok(self.store()?.get_meta(&format!("bku-file-{id}"))?.is_some())
-    }
-
-    /// Remove files or folders, by where they are on this PC, from every date.
-    pub fn delete_from_all_dates(&self, paths: &[String], control: &JobControl) -> Result<()> {
-        let Some(_idle) = crate::run_lock::idle(self.data_dir()) else {
-            return Err(ServiceError::Config(
-                "wait for the running backup to finish".into(),
-            ));
-        };
-        let path = self.load_config()?.backup_path();
-        let password = self.resolve_archive_password(None)?;
-        let change = bku::Rewrite {
-            password: password.as_deref(),
-            encryption: None,
-            remove: paths.to_vec(),
-            keep_days: None,
-            only_if_wasteful: false,
-            log_n: bku::KDF_LOG_N,
-        };
-        bku::rewrite(&path, &change, control)?;
-        self.remember(&path)
     }
 
     /// Give every plan's backup file the new password. Any that cannot be
