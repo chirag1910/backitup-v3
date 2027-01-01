@@ -101,12 +101,23 @@ enum ConfirmAction {
     ClearHistory,
     ClearSources,
     ClearExclusions,
-    Disconnect { id: String, name: String },
+    Disconnect {
+        id: String,
+        name: String,
+    },
     ResetSettings,
-    DeletePlan { id: i64, name: String },
+    DeletePlan {
+        id: i64,
+        name: String,
+    },
     /// Keeping fewer days would drop dates that are there now.
-    ShortenHistory { days: u32, dropped: usize },
-    DeleteEverywhere { paths: Vec<String> },
+    ShortenHistory {
+        days: u32,
+        dropped: usize,
+    },
+    DeleteEverywhere {
+        paths: Vec<String>,
+    },
     Reencrypt,
     Quit,
 }
@@ -115,12 +126,16 @@ enum ConfirmAction {
 enum ActiveJobKind {
     Backup,
     Compress,
-    Upload { connector_id: String },
+    Upload {
+        connector_id: String,
+    },
     Verify,
     Extract,
     /// Rewriting the backup file itself.
     Rewrite,
-    Connect { connector_id: String },
+    Connect {
+        connector_id: String,
+    },
     Schedule,
 }
 

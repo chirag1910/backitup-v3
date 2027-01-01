@@ -403,8 +403,8 @@ impl BackitupApp {
                         width,
                         true,
                     );
-                    let entered = field.lost_focus()
-                        && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    let entered =
+                        field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
                     let ready = !self.restore.password.is_empty();
                     let kind = ButtonKind::Primary;
                     go = button(ui, p, "Open", None, kind, ready).clicked() || entered && ready;
@@ -489,10 +489,8 @@ impl BackitupApp {
                             }
                             if open_day == Some(*day) {
                                 for point in points.iter().rev() {
-                                    let label = format!(
-                                        "      {}",
-                                        local(point.time_ms).format("%H:%M")
-                                    );
+                                    let label =
+                                        format!("      {}", local(point.time_ms).format("%H:%M"));
                                     if point_row(ui, p, &label, point, point.id == selected) {
                                         choose = Some(point.id);
                                     }
@@ -577,7 +575,11 @@ impl BackitupApp {
             }
             for row in &rows {
                 let mut detail = if row.folder {
-                    format!("{}  ·  {}", plural(row.files, "file"), format_bytes(row.size))
+                    format!(
+                        "{}  ·  {}",
+                        plural(row.files, "file"),
+                        format_bytes(row.size)
+                    )
                 } else {
                     format_bytes(row.size)
                 };
@@ -598,11 +600,7 @@ impl BackitupApp {
                 for label in &labels {
                     width += button_width(ui, label, None) + 8.0;
                 }
-                let icon = if row.folder {
-                    Icon::Folder
-                } else {
-                    Icon::File
-                };
+                let icon = if row.folder { Icon::Folder } else { Icon::File };
                 let color = p.text_muted;
                 card.item(
                     ui,
@@ -702,16 +700,14 @@ impl BackitupApp {
                     } else {
                         format!("Restore {}", plural(ticked, "item"))
                     };
-                    let ready = idle
-                        && (place == 1 || !self.restore_dest_draft.trim().is_empty());
+                    let ready = idle && (place == 1 || !self.restore_dest_draft.trim().is_empty());
                     let kind = ButtonKind::Primary;
                     go = button(ui, p, &label, Some(Icon::Download), kind, ready).clicked();
                     let kind = ButtonKind::Secondary;
                     check = button(ui, p, "Check backup", Some(Icon::Shield), kind, idle).clicked();
                     if own && ticked > 0 {
                         let kind = ButtonKind::Danger;
-                        forget =
-                            button(ui, p, "Delete from all dates", None, kind, idle).clicked();
+                        forget = button(ui, p, "Delete from all dates", None, kind, idle).clicked();
                     }
                 });
             });
@@ -822,7 +818,12 @@ impl BackitupApp {
     }
 
     fn spawn_check(&mut self) {
-        let Some(path) = self.restore.loaded.as_ref().map(|loaded| loaded.path.clone()) else {
+        let Some(path) = self
+            .restore
+            .loaded
+            .as_ref()
+            .map(|loaded| loaded.path.clone())
+        else {
             return;
         };
         let service = self.service.clone();
@@ -876,8 +877,7 @@ impl BackitupApp {
                 report.failed.len()
             ));
             for (name, why) in &report.failed {
-                self.service
-                    .log_error("restore", &format!("{name}: {why}"));
+                self.service.log_error("restore", &format!("{name}: {why}"));
             }
             RunStatus::Interrupted
         } else {
@@ -978,7 +978,10 @@ mod browsing {
         assert_eq!((top[0].files, top[0].size), (2, 5));
         let inside = children(&items, "docs");
         assert_eq!(
-            inside.iter().map(|row| row.path.as_str()).collect::<Vec<_>>(),
+            inside
+                .iter()
+                .map(|row| row.path.as_str())
+                .collect::<Vec<_>>(),
             ["docs/sub", "docs/b.txt"]
         );
         assert_eq!(matching(&items, "C.TXT")[0].path, "docs/sub/c.txt");

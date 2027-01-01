@@ -91,7 +91,10 @@ impl BackitupApp {
                 .for_plan(id)
                 .and_then(|theirs| theirs.delete_backup_file());
             if let Err(err) = removed {
-                self.toast(ToastKind::Error, format!("Couldn't delete its backup: {err}"));
+                self.toast(
+                    ToastKind::Error,
+                    format!("Couldn't delete its backup: {err}"),
+                );
             }
         }
         if let Err(err) = self.service.delete_plan(id) {

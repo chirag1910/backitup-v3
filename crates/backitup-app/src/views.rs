@@ -1485,12 +1485,12 @@ impl BackitupApp {
         });
 
         section(ui, p, "History", |ui, card| {
-            let hint = "Every backup from these days can be restored, and the last one before them.";
+            let hint =
+                "Every backup from these days can be restored, and the last one before them.";
             card.row(ui, "Keep history for (days)", hint, 88.0, |ui| {
                 ui.spacing_mut().interact_size = Vec2::new(88.0, CONTROL);
                 ui.add(
-                    egui::DragValue::new(&mut self.backup_draft.keep_days)
-                        .range(1..=MAX_KEEP_DAYS),
+                    egui::DragValue::new(&mut self.backup_draft.keep_days).range(1..=MAX_KEEP_DAYS),
                 );
             });
         });
@@ -2861,7 +2861,11 @@ fn copy_status(
     replace: &mut Option<&'static str>,
 ) {
     use backitup_service::CopyState;
-    match states.iter().find(|(known, _)| known == id).map(|(_, state)| state) {
+    match states
+        .iter()
+        .find(|(known, _)| known == id)
+        .map(|(_, state)| state)
+    {
         Some(CopyState::Conflict(why)) => {
             let width = button_width(ui, "Replace it", None);
             card.row(ui, "Not copied", why, width, |ui| {
@@ -2874,7 +2878,10 @@ fn copy_status(
             let (title, hint) = match state {
                 CopyState::UpToDate => ("Up to date", "It has the latest backup."),
                 CopyState::Behind => ("Behind", "The latest backup is not there yet."),
-                _ => ("Nothing there yet", "The first copy sends the whole backup."),
+                _ => (
+                    "Nothing there yet",
+                    "The first copy sends the whole backup.",
+                ),
             };
             card.row(ui, title, hint, 0.0, |_| {});
         }
